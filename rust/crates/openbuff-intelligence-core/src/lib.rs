@@ -20,6 +20,10 @@ pub const IPC_PROTOCOL_V2: u32 = 2;
 pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "open_generation",
     "query",
+    "lookup_files",
+    "embedding_inputs",
+    "submit_vectors",
+    "submit_precise",
     "read_evidence",
     "apply_mutations",
     "reconcile",

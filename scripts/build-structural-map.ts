@@ -24,15 +24,26 @@
  *   --check-stale       false (omit flag to rebuild; pass it for a read-only pre-flight)
  *   --max-age-minutes   30 (only meaningful with --check-stale; 0 = always stale)
  *
- * The script reads the indexer's MetadataIndex (building it if stale) and
- * renders the map. It does NOT modify the index.
+ * The script renders the selected source controller's snapshot. Native Rust
+ * builds use bounded lookups and never hydrate the full graph into TypeScript;
+ * embedded builds retain the full-index compatibility renderer.
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
-import { IndexManager, loadIndex } from '@codebuff/indexer'
-import { inspectCodebaseStructure } from '../sdk/src/services/audit-intelligence'
 import type { IndexedFile, MetadataIndex } from '@codebuff/indexer'
+import { closeIndexStorage } from '@codebuff/indexer'
+import { closeRepositoryIntelligenceV2Sessions } from '@codebuff/indexer/repository-service-client'
+import { sanitizeIndexCacheDir } from '../packages/indexer/src/index-store'
+import { createSourceIndex } from '../packages/indexer/src/source-index'
+import { getSystemProcessEnv } from '../sdk/src/env'
+import { loadProviderConfigSync } from '../sdk/src/provider-config'
+import { inspectCodebaseStructure } from '../sdk/src/services/audit-intelligence'
+import {
+  dataFromNativeSource,
+  type GraphStats,
+  type StructuralMapData,
+} from './structural-map-native'
 
 interface CliArgs {
   root: string
@@ -186,7 +197,7 @@ interface DirSummary {
 }
 
 function summarizeByDir(
-  files: Record<string, IndexedFile>,
+  files: Record<string, Pick<IndexedFile, 'size' | 'symbols'>>,
 ): Map<string, DirSummary> {
   const byDir = new Map<string, DirSummary>()
   for (const [relPath, info] of Object.entries(files)) {
@@ -229,9 +240,15 @@ function summarizeByDir(
   )
 }
 
-interface GraphStats {
-  mostImportedFiles: Array<{ path: string; inDegree: number }>
-  crossDirEdges: Array<{ from: string; to: string; count: number }>
+function dataFromEmbeddedIndex(index: MetadataIndex): StructuralMapData {
+  return {
+    builtAt: index.builtAt,
+    fileCount: index.fileCount,
+    files: index.files,
+    graphStats: computeGraphStats(index),
+    graphDescription: `${Object.keys(index.graph.nodes).length} nodes, ${index.graph.edges.length} edges`,
+    entryPoints: Object.keys(index.files).filter(isEntryPoint).sort(),
+  }
 }
 
 function computeGraphStats(index: MetadataIndex): GraphStats {
@@ -274,26 +291,32 @@ function computeGraphStats(index: MetadataIndex): GraphStats {
   return { mostImportedFiles, crossDirEdges }
 }
 
-function renderMap(index: MetadataIndex, root: string): string {
+function renderMap(data: StructuralMapData, root: string): string {
   const lines: string[] = []
-  const builtAt = new Date(index.builtAt).toISOString()
-  const byDir = summarizeByDir(index.files)
-  const { mostImportedFiles, crossDirEdges } = computeGraphStats(index)
-  const entryPoints = Object.keys(index.files).filter(isEntryPoint).sort()
+  const builtAt = new Date(data.builtAt).toISOString()
+  const byDir = summarizeByDir(data.files)
+  const { mostImportedFiles, crossDirEdges } = data.graphStats
+  const entryPoints = data.entryPoints
+  const totalBytes = [...byDir.values()].reduce(
+    (acc, summary) => acc + summary.totalBytes,
+    0,
+  )
 
   lines.push(`# Structural Map — ${path.basename(root)}`)
   lines.push('')
   lines.push(`- **Project root:** \`${root}\``)
   lines.push(`- **Built at:** ${builtAt}`)
-  lines.push(`- **Total files indexed:** ${index.fileCount}`)
-  lines.push(
-    `- **Graph:** ${Object.keys(index.graph.nodes).length} nodes, ${index.graph.edges.length} edges`,
-  )
+  lines.push(`- **Total files indexed:** ${data.fileCount}`)
+  lines.push(`- **Graph:** ${data.graphDescription}`)
   lines.push('')
   lines.push(
     '> Pin this file in context. Every audit shard navigates from here instead of doing fuzzy round-trip discovery.',
   )
   lines.push('')
+  if (data.nativeNote) {
+    lines.push(data.nativeNote)
+    lines.push('')
+  }
 
   // Entry points
   lines.push('## Entry points')
@@ -362,10 +385,6 @@ function renderMap(index: MetadataIndex, root: string): string {
   lines.push('')
 
   // Shard-sizing hint
-  const totalBytes = [...byDir.values()].reduce(
-    (acc, s) => acc + s.totalBytes,
-    0,
-  )
   lines.push('## Shard sizing hint')
   lines.push('')
   lines.push(
@@ -390,27 +409,51 @@ async function main(): Promise<void> {
     process.exit(runStalenessCheck(out, maxAgeMinutes))
   }
 
-  const manager = IndexManager.getInstance(root, {})
-  process.stderr.write('Building/loading codebase index...\n')
-  manager.ensureBuilt()
-  await manager.waitUntilReady()
-  // The manager exposes search via query(); for the raw MetadataIndex we read
-  // the cached index file directly through the index-store loader, which the
-  // manager just finished writing via saveIndex() during _build().
-  const index = await loadIndex(root)
-  if (!index) {
-    throw new Error(
-      'Index not found after build. Ensure the indexer ran successfully (check .codebuff-index/metadata.json).',
-    )
+  // The controller selects one backend for this run. Only its embedded
+  // compatibility adapter exposes a full MetadataIndex snapshot; native
+  // rendering uses bounded symbol/file lookups and sampled neighborhoods.
+  const env = { ...getSystemProcessEnv() }
+  const { config: loaded } = loadProviderConfigSync({ cwd: root, env })
+  const indexing = loaded.indexing
+  const source = createSourceIndex({ root, config: indexing, intelligence: loaded.intelligence, env })
+  const cacheDir = sanitizeIndexCacheDir(indexing.cacheDir)
+  try {
+    process.stderr.write('Building/loading codebase index...\n')
+    if (!(await source.reconcile())) {
+      throw new Error('Source index did not reconcile successfully')
+    }
+
+    const manager = await source.embedded()
+    let data: StructuralMapData
+    let inventory: ReturnType<typeof inspectCodebaseStructure>
+    if (manager) {
+      const index = manager.getSnapshot()
+      if (!index) {
+        throw new Error(
+          'Index not found after build. Ensure the indexer ran successfully (check .codebuff-index/metadata.json).',
+        )
+      }
+      data = dataFromEmbeddedIndex(index)
+      inventory = inspectCodebaseStructure(root)
+    } else {
+      const native = await dataFromNativeSource(source, root, indexing)
+      data = native.data
+      data.entryPoints = Object.keys(data.files).filter(isEntryPoint).sort()
+      inventory = native.inventory
+    }
+
+    process.stderr.write(`Rendering map from ${data.fileCount} files...\n`)
+    const map = `${renderMap(data, root)}\n## Native audit inventory\n\n- **Snapshot ID:** \`${inventory.snapshotId}\`\n- **Subsystems:** ${inventory.subsystems.map((item) => `\`${item.id}\``).join(', ')}\n- **Languages:** ${inventory.capabilityPacket.languages.join(', ') || '(none detected)'}\n- **Frameworks:** ${inventory.capabilityPacket.frameworks.join(', ') || '(none detected)'}\n\nThis file is a human-readable rendering. The CLI uses \`inspect_codebase_structure\` and \`evaluate_audit_coverage\` as the authoritative audit control plane.\n`
+
+    fs.mkdirSync(path.dirname(out), { recursive: true })
+    fs.writeFileSync(out, map, 'utf8')
+    process.stderr.write(`Structural map written to: ${out}\n`)
+  } finally {
+    await Promise.all([
+      closeRepositoryIntelligenceV2Sessions(root),
+      closeIndexStorage(root, cacheDir),
+    ])
   }
-
-  process.stderr.write(`Rendering map from ${index.fileCount} files...\n`)
-  const inventory = inspectCodebaseStructure(root)
-  const map = `${renderMap(index, root)}\n## Native audit inventory\n\n- **Snapshot ID:** \`${inventory.snapshotId}\`\n- **Subsystems:** ${inventory.subsystems.map((item) => `\`${item.id}\``).join(', ')}\n- **Languages:** ${inventory.capabilityPacket.languages.join(', ') || '(none detected)'}\n- **Frameworks:** ${inventory.capabilityPacket.frameworks.join(', ') || '(none detected)'}\n\nThis file is a human-readable rendering. The CLI uses \`inspect_codebase_structure\` and \`evaluate_audit_coverage\` as the authoritative audit control plane.\n`
-
-  fs.mkdirSync(path.dirname(out), { recursive: true })
-  fs.writeFileSync(out, map, 'utf8')
-  process.stderr.write(`Structural map written to: ${out}\n`)
 }
 
 main().catch((err) => {

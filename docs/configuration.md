@@ -570,14 +570,17 @@ legacy top-level `contextWindowTokens` field.)
 
 The `indexing` config (see the shipped `openbuff.d.example/indexing.json`
 example, or an `indexing.json` fragment in your own `openbuff.d/`) controls
-the
-local repository index used by `query_index`. Lexical and graph metadata stay
-on the local machine. Semantic indexing is opt-in and sends a bounded sample of
-each eligible file (path, symbols, headings, concepts, and up to 4,000
-characters of implementation text) to the embedding model configured by the
-user. That can incur provider cost and disclose source to that provider, so do
-not enable it for a repository whose source may not be sent to the selected
-BYOK provider.
+the local repository index used by `query_index`. Lexical and graph search run
+locally. Semantic indexing is opt-in. It can send queries and eligible source
+metadata to the configured embedding model. The embedded backend can include
+up to 4,000 characters of implementation text per file. Enable this only when
+the provider may receive this data and you accept the associated cost.
+
+`intelligence.backend` defaults to `auto`. Selecting `rust-sqlite` or `embedded`
+requires `intelligence.authorizedMigration: true`. An existing repository
+authority still determines who can publish. `intelligence.watchBudget.maxWatches`
+limits monitored directories independently of the file cap. Inspect `/index status`
+for gaps. The weights in the following example apply to embedded ranking.
 
 ```jsonc
 {

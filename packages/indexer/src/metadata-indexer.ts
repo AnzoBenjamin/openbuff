@@ -45,7 +45,7 @@ import type {
   MetadataIndex,
   ParseDiagnostic,
 } from './types'
-import type { ParseCoverage, ParsedFileTokens } from '@codebuff/code-map'
+import type { ParseBudget, ParseCoverage, ParsedFileTokens } from '@codebuff/code-map'
 import type { WalkedFile, WalkProjectResult } from './file-walker'
 import type { TsModuleResolver } from './ts-module-resolver'
 import {
@@ -432,6 +432,7 @@ function getParsedCache(projectRoot: string): Record<string, ParsedFileTokens> {
 export async function buildMetadataIndex(
   projectRoot: string,
   config: IndexingConfig = {},
+  parseBudget?: Partial<ParseBudget>,
 ): Promise<MetadataIndex> {
   tsAliasCacheByRoot.delete(projectRoot)
   const walked = await walkProjectDetailed(
@@ -464,6 +465,8 @@ export async function buildMetadataIndex(
           parsedSourceHashes.set(filePath, hashContent(content))
           return content
         },
+        undefined,
+        parseBudget,
       )
       tokenScores = data.tokenScores
       tokenCallers = data.tokenCallers
@@ -550,42 +553,30 @@ export async function updateMetadataIndex(
   mutationDelta?: IndexMutationDelta,
 ): Promise<MetadataIndex> {
   tsAliasCacheByRoot.delete(projectRoot)
-  if (
-    mutationDelta?.complete === true &&
-    mutationDelta.revision !== undefined &&
-    existing.workspaceRevision !== undefined &&
-    compareRevisions(mutationDelta.revision, existing.workspaceRevision) < 0
-  )
-    return { ...existing, builtAt: Date.now() }
-
-  const preciseDelta =
+  // Revision order does not guarantee path coverage. Even a late delete
+  // may refer to a file already recreated at the same path.
+  const changedDeltaPaths = new MutationPathSet([
+    ...(mutationDelta?.changedPaths ?? []),
+    ...(mutationDelta?.deletedPaths ?? []),
+  ])
+  const preciseWalk =
     mutationDelta?.complete === true && !mutationDelta.coverageGap
-  const walked = preciseDelta
-    ? await collectPreciseWalk(existing, projectRoot, mutationDelta!, config)
-    : await walkProjectDetailed(
-        projectRoot,
-        getIndexExcludes(config),
-        config.maxFiles,
-      )
+      ? await collectPreciseWalk(existing, projectRoot, changedDeltaPaths, config)
+      : null
+  const preciseDelta = preciseWalk !== null
+  const walked = preciseWalk ?? await walkProjectDetailed(
+    projectRoot,
+    getIndexExcludes(config),
+    config.maxFiles,
+  )
   const files = walked.files
   const yieldToEventLoop = createEventLoopYieldGate()
   const currentByPath = new Map(files.map((file) => [file.relativePath, file]))
-  const changedDeltaPaths = new Set(
-    (mutationDelta?.changedPaths ?? []).map(normalizeMutationPath),
+  // The precise walk already carries forward every unaffected file. Diff its
+  // actual paths so a directory tombstone removes each descendant's facts.
+  const deletedPaths = new Set(
+    Object.keys(existing.files).filter((filePath) => !currentByPath.has(filePath)),
   )
-  const deletedPaths = preciseDelta
-    ? new Set((mutationDelta?.deletedPaths ?? []).map(normalizeMutationPath))
-    : new Set(
-        Object.keys(existing.files).filter(
-          (filePath) => !currentByPath.has(filePath),
-        ),
-      )
-  if (preciseDelta) {
-    for (const filePath of changedDeltaPaths) {
-      if (!currentByPath.has(filePath) && existing.files[filePath])
-        deletedPaths.add(filePath)
-    }
-  }
   const updatedFiles = { ...existing.files }
   const changedFiles: typeof files = []
   const hashByPath = new Map<string, string>()
@@ -1594,52 +1585,44 @@ function createIndexCoverage(
 async function collectPreciseWalk(
   existing: MetadataIndex,
   projectRoot: string,
-  mutationDelta: IndexMutationDelta,
+  dirtyPaths: ReadonlySet<string>,
   config: IndexingConfig,
-): Promise<WalkProjectResult> {
-  const deletedPathList = (mutationDelta.deletedPaths ?? [])
-    .map(normalizeMutationPath)
-    .filter(Boolean)
-  const deletedPaths = new Set(deletedPathList)
-  const isDeletedFileOrUnderDir = (relPath: string): boolean => {
-    if (deletedPaths.has(relPath)) return true
-    for (const del of deletedPathList) {
-      if (relPath.startsWith(`${del}/`)) return true
-    }
-    return false
-  }
-  const changedPaths = (mutationDelta.changedPaths ?? []).map(
-    normalizeMutationPath,
-  )
-  const changedPathSet = new Set(changedPaths)
+): Promise<WalkProjectResult | null> {
   const stated = await statProjectFiles(
     projectRoot,
-    changedPaths,
+    Array.from(dirtyPaths),
     getIndexExcludes(config),
   )
   const statedByPath = new Map(stated.map((file) => [file.relativePath, file]))
+  // Only a live directory can contain unreported children. Use the regular
+  // walker for those events to preserve ignore precedence and the file budget.
+  for (const file of dirtyPaths) {
+    if (statedByPath.has(file) || path.isAbsolute(file) || file.split('/').includes('..'))
+      continue
+    try {
+      if ((await fs.promises.lstat(path.join(projectRoot, file))).isDirectory())
+        return null
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    }
+  }
 
   const files: WalkedFile[] = []
   for (const [relativePath, indexed] of Object.entries(existing.files)) {
-    if (isDeletedFileOrUnderDir(relativePath)) continue
+    // A recreated child observed on disk supersedes its parent's tombstone.
     const overlay = statedByPath.get(relativePath)
     if (overlay) {
       files.push(overlay)
       continue
     }
-    // Invariant: changedPaths without a successful stat overlay must be omitted
-    // so updateMetadataIndex can add them to deletedPaths.
-    if (changedPathSet.has(relativePath)) continue
+    // Omit missing and newly excluded files so the diff removes their facts.
+    if (dirtyPaths.has(relativePath)) continue
     files.push(walkedFileFromIndexed(projectRoot, indexed))
   }
 
   for (const file of stated) {
-    if (
-      !existing.files[file.relativePath] &&
-      !isDeletedFileOrUnderDir(file.relativePath)
-    ) {
-      files.push(file)
-    }
+    if (!Object.hasOwn(existing.files, file.relativePath)) files.push(file)
   }
 
   const coverage = existing.coverage
@@ -1668,8 +1651,24 @@ function walkedFileFromIndexed(
   }
 }
 
-function normalizeMutationPath(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/^\.\//, '')
+export function normalizeMutationPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+}
+
+/** Match whole path segments without expanding directory events over the index. */
+export class MutationPathSet extends Set<string> {
+  constructor(paths: readonly string[] = []) {
+    super(paths.map(normalizeMutationPath).filter(Boolean))
+  }
+
+  override has(file: string): boolean {
+    if (!this.size) return false
+    if (super.has(file)) return true
+    for (let end = file.lastIndexOf('/'); end > 0; end = file.lastIndexOf('/', end - 1)) {
+      if (super.has(file.slice(0, end))) return true
+    }
+    return false
+  }
 }
 
 function createParseDiagnostic(

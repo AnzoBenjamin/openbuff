@@ -1,3 +1,5 @@
+import { stripVTControlCharacters } from 'node:util'
+
 export const WORKSPACE_EXTENSION_API_VERSION = 1
 
 export type WorkspaceExtensionCapability =
@@ -61,6 +63,24 @@ export type ExtensionRegistrationResult =
 const MAX_PANEL_LINES = 200
 const MAX_DIAGNOSTICS = 200
 const MAX_DOCUMENT_BYTES = 256 * 1024
+
+function sanitizeExtensionError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  const cleaned = stripVTControlCharacters(raw)
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
+    .replace(/ +/g, ' ')
+    .trim()
+    .slice(0, 240)
+  return cleaned || 'unknown extension error'
+}
+
+function truncateUtf8CodepointSafe(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, 'utf8')
+  if (buf.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString('utf8')
+}
 
 export function createWorkspaceExtensionRegistry(
   hostApiVersion: number = WORKSPACE_EXTENSION_API_VERSION,
@@ -139,7 +159,7 @@ export function createWorkspaceExtensionRegistry(
         return {
           ok: true,
           title: result.title,
-          text: Buffer.from(result.text, 'utf8').subarray(0, MAX_DOCUMENT_BYTES).toString('utf8'),
+          text: truncateUtf8CodepointSafe(result.text, MAX_DOCUMENT_BYTES),
           truncated: true,
         }
       }
@@ -147,7 +167,7 @@ export function createWorkspaceExtensionRegistry(
     } catch (error) {
       return {
         ok: false,
-        reason: `Extension "${extensionId}" document provider failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `Extension "${extensionId}" document provider failed: ${sanitizeExtensionError(error)}`,
       }
     }
   }
@@ -171,7 +191,7 @@ export function createWorkspaceExtensionRegistry(
       } catch (error) {
         errors.push({
           extensionId: id,
-          reason: error instanceof Error ? error.message : String(error),
+          reason: sanitizeExtensionError(error),
         })
       }
     }
@@ -201,7 +221,7 @@ export function createWorkspaceExtensionRegistry(
     } catch (error) {
       return {
         ok: false,
-        reason: `Extension "${extensionId}" panel failed: ${error instanceof Error ? error.message : String(error)}`,
+        reason: `Extension "${extensionId}" panel failed: ${sanitizeExtensionError(error)}`,
       }
     }
   }

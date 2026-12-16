@@ -269,6 +269,11 @@ export function QueueScreen(props: QueueScreenProps) {
     if (props.updateQueuedMessage(editing.id, { content: savedText })) {
       setEditing(null)
       setNotice('Queued prompt saved · mode and attachments retained')
+    } else if (props.queuedMessages.some((item) => item.id === editing.id)) {
+      setNotice(
+        props.queueError ??
+          'Could not save queued review prompt · previous version retained',
+      )
     } else {
       setNotice('Prompt is no longer queued · edit retained here for copying')
     }
@@ -388,11 +393,17 @@ export function QueueScreen(props: QueueScreenProps) {
         const saved = props.updateQueuedMessage(modeTarget.id, {
           agentMode: mode,
         })
+        const stillQueued = props.queuedMessages.some(
+          (item) => item.id === modeTarget.id,
+        )
         setModeTarget(null)
         setNotice(
           saved
             ? `Queued mode saved · ${modeLabel(mode)} · other prompts retained`
-            : 'Prompt is no longer queued · mode was not changed',
+            : stillQueued
+              ? (props.queueError ??
+                'Could not save queued review mode · previous mode retained')
+              : 'Prompt is no longer queued · mode was not changed',
         )
       } else return
       key.preventDefault()

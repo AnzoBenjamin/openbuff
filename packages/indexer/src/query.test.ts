@@ -171,6 +171,16 @@ describe('queryIndex', () => {
     )
   })
 
+  test('an exact identifier outranks a file matching only the expanded words', () => {
+    const files = Object.fromEntries(['parseJobQueue', 'parseJobQueueLegacy'].map((name, i) => {
+      const path = i ? 'parse-job-queue.ts' : 'worker.ts'
+      return [path, { ...index.files['src/db.ts']!, path, symbols: [name] }]
+    }))
+    const fixture: MetadataIndex = { ...index, files, fileCount: 2, graph: { nodes: {}, edges: [] } }
+    expect(queryIndex(fixture, 'parseJobQueue')[0]?.path).toBe('worker.ts')
+    expect(queryIndex(fixture, 'parse job queue')[0]?.path).toBe('parse-job-queue.ts')
+  })
+
   test('prefers query terms co-occurring in one focused heading', () => {
     const focusedHeading = {
       ...index.files['docs/authentication.md']!,

@@ -23,7 +23,15 @@ const schema = z.strictObject({
     revision: z.string().max(2048), selection: z.strictObject({ anchor: integer, head: integer }), dirtyId: hash.optional(),
   })).max(32),
   activeTab: relative.optional(),
-  split: z.strictObject({ direction: z.enum(['horizontal','vertical']), ratio: z.number().positive().max(100), secondary: relative, line: integer }).optional(),
+  split: z.strictObject({
+    direction: z.enum(['horizontal', 'vertical']),
+    ratio: z.number().positive().max(100),
+    secondary: relative,
+    line: integer,
+    secondFocused: z.boolean().optional(),
+    wrap: z.boolean().optional(),
+    horizontal: integer.optional(),
+  }).optional(),
 })
 export type WorkspaceView = Omit<z.infer<typeof schema>, 'draft'> & { draft: WorkspaceDraft }
 

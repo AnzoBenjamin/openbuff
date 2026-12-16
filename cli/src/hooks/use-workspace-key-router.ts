@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
+import { useWorkspaceChrome } from '../components/workspace/workspace-chrome'
 import { useChatStore } from '../state/chat-store'
 import { useOutputReaderStore } from '../state/output-reader-store'
 import { usePermissionsStore } from '../state/permissions-store'
@@ -13,6 +14,7 @@ const defaultStarters = new Set<string>(Object.values(WORKSPACE_COMMANDS).map(it
 
 /** Bare-Chat navigation only. A printable key belongs to the composer unless it completes a valid prefix. */
 export function useWorkspaceKeyRouter(scope: string) {
+  const { t } = useWorkspaceChrome()
   const [bindings, setBindings] = useState(loadWorkspaceKeymap)
   const map = useRef(bindings)
   const [hint, setHint] = useState<string>()
@@ -47,7 +49,7 @@ export function useWorkspaceKeyRouter(scope: string) {
     if (old && match.kind === 'none') match = matchWorkspaceKey(map.current, stroke)
     if (match.kind === 'prefix') {
       pending.current = { prefix: match.prefix, expires: performance.now() + CHORD_TIMEOUT, timer: setTimeout(cancel, CHORD_TIMEOUT) }
-      setHint(`${match.prefix.toUpperCase()} … finish shortcut or Esc`)
+      setHint(t('{0} … finish shortcut or Esc', match.prefix.toUpperCase()))
       return true
     }
     if (match.kind === 'dispatch') {

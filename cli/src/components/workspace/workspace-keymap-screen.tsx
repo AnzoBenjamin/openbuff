@@ -96,9 +96,9 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
   }, [])
   const interrupt = useCallback(() => {
     if (!state.current.mode) return
-    const notice = state.current.mode.kind === 'review' ? 'Input interrupted. Review again before saving.' : 'Key capture interrupted.'
+    const notice = t(state.current.mode.kind === 'review' ? 'Input interrupted. Review again before saving.' : 'Key capture interrupted.')
     update({ mode: undefined, notice })
-  }, [update])
+  }, [t, update])
 
   // Zustand listeners run during the actual ownership transition, even when
   // opening and closing the blocking overlay produces no intermediate render.
@@ -159,12 +159,12 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
   const reload = () => {
     if (!editing()) return
     const next = readWorkspaceKeymapSettings()
-    update({ snapshot: next, draft: { ...next.overrides }, notice: next.issue ?? 'Reloaded; pending changes cleared.' })
+    update({ snapshot: next, draft: { ...next.overrides }, notice: next.issue ?? t('Reloaded; pending changes cleared.') })
   }
   const beginReview = () => {
     if (!editing()) return
     const next = makeReview(state.current, t, binding)
-    update({ mode: next, scroll: 0, notice: next ? undefined : 'No pending changes.' })
+    update({ mode: next, scroll: 0, notice: next ? undefined : t('No pending changes.') })
   }
   const save = (review: Review) => {
     // The exact preview must have been rendered and still be armed at activation.
@@ -172,9 +172,9 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
     update({ mode: undefined })
     try {
       const next = saveReviewedWorkspaceKeymap(review.snapshot, review.overrides)
-      update({ snapshot: next, draft: { ...next.overrides }, notice: next.issue ?? 'Keymap saved.' })
+      update({ snapshot: next, draft: { ...next.overrides }, notice: next.issue ?? t('Keymap saved.') })
     } catch (error) {
-      update({ notice: settingsErrorMessage(error, 'Could not save keymap. Reload and review again.') })
+      update({ notice: settingsErrorMessage(error, t('Could not save keymap. Reload and review again.')) })
     }
   }
   const move = (key: string) => {
@@ -207,7 +207,7 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
           if (plain && /^f[1-9]\d*$/.test(key)) update({ mode: { ...current, proposal: key }, notice: undefined })
           else if (stroke && /^f\d+$/.test(current.proposal ?? '')) {
             update({ mode: { ...current, proposal: `${current.proposal} ${stroke}` }, notice: undefined })
-          } else update({ notice: 'Use an F-key and at most one printable non-space key.' })
+          } else update({ notice: t('Use an F-key and at most one printable non-space key.') })
         }
       }
     } else if (!plain) return

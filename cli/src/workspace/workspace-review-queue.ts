@@ -46,7 +46,7 @@ function validate(value: unknown, root: string): QueuedMessage[] {
 
 const norm = (value: string) => {
   if (process.platform !== 'win32') return value
-  const dos = value.replace(/^\\\\\?\\/, '')
+  const dos = value.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
   const rooted = /^[a-z]:$/i.test(dos) ? `${dos}\\` : dos
   return path.resolve(rooted).replaceAll('/', '\\').replace(/[\\]+$/, '').toLowerCase()
 }
@@ -170,6 +170,7 @@ export function openWorkspaceReviewQueue({ root, profile, chatId }: ReviewQueueS
     }
     const db = new Database(physicalFile, { readwrite: true, create: false, strict: true })
     try {
+      db.run('PRAGMA busy_timeout = 1000')
       db.run('PRAGMA trusted_schema = OFF')
       db.run('PRAGMA synchronous = FULL')
       db.run('PRAGMA secure_delete = ON')

@@ -1,22 +1,23 @@
 import { deriveMemorySessionId, deriveTaskId } from './memory-v2/event-factory'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
-import { IndexManager } from '@codebuff/indexer'
+import { createSourceIndex, type SourceIndexReader } from '@codebuff/indexer/source-index'
 import { getExactContentHash } from '@codebuff/common/util/content-hash'
 import { sanitizeUntrustedMemoryText } from '@codebuff/common/types/memory-six-layer'
-import { memorySelectorKey } from '@codebuff/common/util/memory-selector-key'
+import { queryActorMemory, readVisibility, recallEpisodes, type ActiveQuery } from './memory-v2/actor-retrieval'
 import { classifyMemoryArtifactPath } from '@codebuff/common/util/memory-artifact-policy'
 import {
   isPlaybookApplicable,
   unsupportedPlaybookScope,
 } from '@codebuff/common/util/playbook-applicability'
 import {
-  MemoryQueryOutcomeSchema,
   MemoryRetrievalRequestSchema,
   ProjectIdSchema,
 } from '@codebuff/common/types/memory-v2'
 import type {
   MemorySelector,
+  MemoryRetrievalRequest,
+  TaskId,
   MemoryRetrievalResult,
 } from '@codebuff/common/types/memory-v2'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
@@ -36,7 +37,7 @@ const MAX_BRIEFING = 12_000
 
 async function withinContextBudget<T>(
   operation: Promise<T>,
-  request: PrepareRepositoryContextRequest,
+  request: Pick<PrepareRepositoryContextRequest, 'deadlineMs' | 'signal'>,
 ): Promise<T> {
   const duration = Math.max(
     0,
@@ -129,10 +130,11 @@ export function requestFocusPaths(
     .slice(0, MAX_FOCUSED_FILES)
 }
 
-/** Default local source. It shares the same durable IndexManager used by tools. */
+/** The host shares the admitted source engine with tools and affected-test discovery. */
 export function createRepositoryIntelligenceSource(
   cwd: string,
   config: IndexingConfig,
+  source: SourceIndexReader = createSourceIndex({root:cwd, config}),
 ): RepositoryIntelligenceSource {
   return {
     locality: 'local',
@@ -143,45 +145,17 @@ export function createRepositoryIntelligenceSource(
           candidates: [],
           reasons: ['indexing-disabled'],
         }
-      const manager = IndexManager.getInstance(cwd, config)
-      // Healthy warm snapshots pin directly without eager ensureBuilt() work.
-      const alreadyReady =
-        typeof manager.getStatus === 'function'
-          ? manager.getStatus().ready
-          : false
-      if (!alreadyReady) {
-        manager.ensureBuilt()
-        await manager.waitUntilReady(
-          Math.max(
-            0,
-            Math.min(
-              2_500,
-              (request.deadlineMs ?? Date.now() + 3_000) - Date.now() - 500,
-            ),
-          ),
-        )
-      }
-      const result = manager.query(request.query, { limit: request.limit })
-      const neededPaths = [
-        ...request.focusPaths,
-        ...result.results.map((item) => item.path),
-      ]
-      const files =
-        typeof manager.lookupFiles === 'function'
-          ? manager.lookupFiles(neededPaths)
-          : (manager.getSnapshot()?.files ?? {})
-      const requested = request.focusPaths
-        .filter((p) => files[p])
-        .map((p) => ({
-          path: p,
-          indexedHash: files[p]!.hash,
-          symbols: files[p]!.symbols,
-          reasons: ['explicit-path'],
-        }))
+      const timeoutMs = Math.max(0,Math.min(2500,(request.deadlineMs ?? Date.now()+3000)-Date.now()-500))
+      const result = await withinContextBudget(source.query(request.query, {
+        limit: request.limit, focusPaths:request.focusPaths, discovery:true, timeoutMs, signal:request.signal,
+      }),{deadlineMs:Date.now()+timeoutMs,signal:request.signal})
+      const requested = (result.focusFiles ?? []).map(({path,indexedHash,symbols})=>({
+        path,indexedHash,symbols,reasons:['explicit-path'],
+      }))
       const retrieved = result.results.map((item) => ({
         path: item.path,
-        indexedHash: files[item.path]?.hash,
-        symbols: files[item.path]?.symbols,
+        indexedHash: item.indexedHash,
+        symbols: item.symbols,
         reasons: item.matchedOn,
         relatedFiles: item.relatedFiles?.map((related) => related.path),
         snippets: item.matchedSnippets?.slice(0, 3),
@@ -200,7 +174,7 @@ export function createRepositoryIntelligenceSource(
             : 'current'
           : 'degraded',
         candidates,
-        reasons: result.ready ? [] : ['index-unavailable'],
+        reasons: !result.ready ? ['index-unavailable'] : result.status.coverage?.truncated || result.status.state === 'degraded' ? ['index-partial'] : [],
       }
     },
   }
@@ -214,6 +188,8 @@ export class RepositoryIntelligenceService {
       cwd: string
       fs: CodebuffFileSystem
       memory?: MemoryV2ClientConfig
+      rootTaskId?: TaskId
+      takeRootQuery?: () => ActiveQuery | undefined
       source?: RepositoryIntelligenceSource
       validationEvidence?: (
         actor: PrepareRepositoryContextRequest['actor'],
@@ -224,6 +200,19 @@ export class RepositoryIntelligenceService {
       now?: () => number
     },
   ) {}
+
+  /** Called by the coordinator only for the admitted root read view. */
+  async prepareRootQuery(request: MemoryRetrievalRequest, signal?: AbortSignal): Promise<ActiveQuery> {
+    const repository = this.options.memory?.repository
+    if (!repository) throw Error('Missing memory repository')
+    const deadlineMs = Date.now() + 3000
+    const budget = {deadlineMs, signal}
+    const visibilityRevision = await withinContextBudget(readVisibility(repository, request.projectId), budget)
+    const basis: MemoryRetrievalRequest = {...request, includeHistorical:false, maxResultsPerCategory:12,
+      selectors: requestFocusPaths(request.query).map(path=>({kind:'file',path}))}
+    const outcome = await withinContextBudget(queryActorMemory(repository, basis, selector=>this.attest(selector)), budget)
+    return { request:basis, visibilityRevision, outcome }
+  }
 
   async prepare(
     request: PrepareRepositoryContextRequest,
@@ -272,6 +261,10 @@ export class RepositoryIntelligenceService {
     reasons.push(...(discovery.reasons ?? []))
     const repository = this.options.memory?.repository
     let memory: MemoryRetrievalResult | undefined
+    const isRoot = request.actor.runId === request.actor.rootRunId
+    const identity = {projectId,userInputId:request.userInputId}
+    const taskId = (isRoot && this.options.rootTaskId) || deriveTaskId({...identity,sessionId:deriveMemorySessionId(identity)})
+    let visibilityRevision: number | undefined
     const queryId = `context-${hash(`${request.actor.runId}:${request.userInputId}:${query}`).slice(0, 40)}`
     const workspace = this.options.currentWorkspace?.()
     const queryRequest = MemoryRetrievalRequestSchema.parse({
@@ -297,57 +290,20 @@ export class RepositoryIntelligenceService {
         'sqlite-v2-opt-in'
     if (repository && injectMemory) {
       try {
-        const preliminary = MemoryQueryOutcomeSchema.parse(
-          await withinContextBudget(
-            repository.queryActive
-              ? repository.queryActive(queryRequest)
-              : repository.query(queryRequest),
-            request,
-          ),
-        )
-        if (preliminary.outcome === 'result') {
-          const selectors = [
-            ...preliminary.result.verifiedKnowledge.flatMap((k) =>
-              k.verifiedEvidence.map((e) => e.selector),
-            ),
-            ...preliminary.result.reusableDiscovery.flatMap((k) =>
-              k.observation.evidence.map((e) => e.selector),
-            ),
-            ...preliminary.result.rereadRequired.map((k) => k.selector),
-          ]
-          const distinct = [
-            ...new Map(
-              selectors.map((selector) => [
-                memorySelectorKey(selector),
-                selector,
-              ]),
-            ).values(),
-          ].slice(0, MAX_FOCUSED_FILES)
-          const dependencyDigests: Record<string, string | null> = {}
-          await withinContextBudget(
-            Promise.all(
-              distinct.map(async (selector) => {
-                dependencyDigests[memorySelectorKey(selector)] =
-                  await this.attest(selector)
-              }),
-            ),
-            request,
-          )
-          const final = MemoryQueryOutcomeSchema.parse(
-            await withinContextBudget(
-              repository.queryActive
-                ? repository.queryActive({ ...queryRequest, dependencyDigests })
-                : repository.query({ ...queryRequest, dependencyDigests }),
-              request,
-            ),
-          )
-          if (
-            final.outcome === 'result' &&
-            final.result.projectId === projectId &&
-            final.result.queryId === queryId
-          )
-            memory = final.result
-          else reasons.push('knowledge-query-unavailable')
+        visibilityRevision = await withinContextBudget(readVisibility(repository,projectId),request)
+        const cached = isRoot ? this.options.takeRootQuery?.() : undefined
+        const reusable = cached && cached.visibilityRevision === visibilityRevision &&
+          cached.request.query === query && cached.request.projectId === projectId &&
+          cached.request.workspaceRevision === queryRequest.workspaceRevision &&
+          cached.request.workspaceSnapshotId === queryRequest.workspaceSnapshotId &&
+          JSON.stringify(cached.request.selectors) === JSON.stringify(queryRequest.selectors)
+        const final = reusable ? cached.outcome : await withinContextBudget(
+          queryActorMemory(repository,queryRequest,(selector)=>this.attest(selector)), request)
+        if (final.outcome === 'result' && final.result.projectId === projectId &&
+            final.result.queryId === (reusable ? cached.request.queryId : queryId) &&
+            !final.result.historicalContext.length &&
+            !(final.result.degradation.state === 'degraded' && final.result.degradation.reasons.some(r=>['authority-unavailable','backend-unavailable','resource-budget'].includes(r.code)))) {
+          memory = final.result
         } else reasons.push('knowledge-query-unavailable')
       } catch {
         reasons.push('knowledge-query-failed')
@@ -406,13 +362,14 @@ export class RepositoryIntelligenceService {
       }
     }
     const workingBand: string[] = []
-    if (repository?.querySixLayerRecords && injectMemory && request.actor.runId === request.actor.rootRunId) {
+    let episodicBand: string[] = []
+    if (repository?.querySixLayerRecords && memory && injectMemory) {
       try {
-        const identity = { projectId, userInputId: request.userInputId }
-        const taskId = deriveTaskId({
-          ...identity,
-          sessionId: deriveMemorySessionId(identity),
-        })
+        episodicBand = await withinContextBudget(recallEpisodes(repository,queryRequest,request.agentType,now,selector=>this.attest(selector)),request)
+      } catch { reasons.push('episode-load-failed') }
+    }
+    if (repository?.querySixLayerRecords && injectMemory && isRoot) {
+      try {
         const working = await withinContextBudget(
           repository.querySixLayerRecords({
             projectId,
@@ -470,6 +427,7 @@ export class RepositoryIntelligenceService {
       `Project: ${this.options.cwd}; role: ${request.agentType}; source generation: ${discovery.snapshotId ?? 'embedded'}; freshness: ${discovery.freshness}.`,
       ...userBand,
       ...workingBand,
+      ...episodicBand,
       ...discovery.candidates.map(
         (item) =>
           `${item.path}${item.symbols?.length ? ` — ${item.symbols.slice(0, 8).join(', ')}` : ''}${item.relatedFiles?.length ? `; related: ${item.relatedFiles.slice(0, 4).join(', ')}` : ''}; selected: ${(item.reasons ?? ['task-query']).join(', ')}${item.indexedHash ? `; indexed dependency: ${item.indexedHash}` : ''}${item.snippets?.length ? `; commands/source: ${item.snippets.join('; ')}` : ''}`,
@@ -536,12 +494,14 @@ export class RepositoryIntelligenceService {
       userInputId: request.userInputId,
       queryHash: hash(query),
       generatedAt: now,
+      ...(visibilityRevision !== undefined ? { visibilityRevision } : {}),
       freshness: reasons.length ? 'degraded' : discovery.freshness,
       briefing,
       sourceBriefing,
       bands: {
         user: userBand,
         working: workingBand,
+        episodic: episodicBand,
         claim: claimBand,
         procedure: procedureBand,
       },
@@ -552,8 +512,7 @@ export class RepositoryIntelligenceService {
               schemaVersion: 2,
               userInputId: request.userInputId.slice(0, 128),
               queryId: memory.queryId,
-              taskId:
-                `task-${hash(request.userInputId).slice(0, 32)}` as import('@codebuff/common/types/memory-v2').TaskId,
+              taskId,
               result: memory,
             },
           }

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { realpathSync, statSync } from 'node:fs'
+import { realpathSync, rmSync, statSync } from 'node:fs'
 import { hostname } from 'node:os'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
@@ -42,6 +42,13 @@ export function activeWorkspaceHost() {
   return activeHost
 }
 
+function cleanupEndedGate(dir: string, generation: string) {
+  const base = path.join(dir, 'ob-' + generation + '.sqlite')
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    try { rmSync(base + suffix, { force: true }) } catch { /* best-effort gate cleanup */ }
+  }
+}
+
 // Only the initial Openbuff pane can acknowledge its own normal exit.
 // A missing socket, signal or failed exit leaves custody unconfirmed.
 export function trackWorkspaceHostExit(marker: string) {
@@ -55,7 +62,8 @@ export function trackWorkspaceHostExit(marker: string) {
     { encoding: 'utf8', timeout: 3000 },
   )
   if (pane.status !== 0 || pane.stdout.trim() !== String(process.pid)) return
-  const store = createWorkspaceLifecycleStore(path.join(getConfigDir(), 'state', 'workspace-sessions'))
+  const dir = path.join(getConfigDir(), 'state', 'workspace-sessions')
+  const store = createWorkspaceLifecycleStore(dir)
   const current = store.load(name!)
   if (!current.ok || !current.record.ownedJobs.some((job) =>
     job.jobId === 'workspace-host' && job.generation === generation)) return
@@ -63,7 +71,10 @@ export function trackWorkspaceHostExit(marker: string) {
   process.once('exit', (code) => {
     if (code === 0) {
       try {
-        store.confirmHostExit(name!, generation!)
+        if (store.confirmHostExit(name!, generation!)) {
+          const settled = store.load(name!)
+          if (settled.ok && settled.record.state === 'stopped') cleanupEndedGate(dir, generation!)
+        }
       } catch {
         /* retain unconfirmed custody */
       }
@@ -320,6 +331,8 @@ function host(request: WorkspaceRequest): void | Promise<void> {
     throw error
   } finally {
     gate.close()
+    const after = store.load(request.name)
+    if (after.ok && after.record.state === 'stopped') cleanupEndedGate(dir, owner.generation)
   }
 }
 

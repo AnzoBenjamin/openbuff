@@ -1294,7 +1294,23 @@ async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): 
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
       let status: 'live' | 'dead' | 'unknown'
       try {
-        status = lockOwnerStatus(await fs.promises.readFile(lockPath, 'utf8'))
+        const rdHandle = await fs.promises.open(
+          lockPath,
+          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+        )
+        let lockText: string
+        try {
+          const rdStat = await rdHandle.stat()
+          if (!rdStat.isFile() || rdStat.nlink !== 1 || rdStat.size > 4096) {
+            status = 'unknown'
+            lockText = ''
+          } else {
+            lockText = await rdHandle.readFile('utf8')
+            status = lockOwnerStatus(lockText)
+          }
+        } finally {
+          await rdHandle.close()
+        }
       } catch (readError) {
         if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue
         status = 'unknown'
@@ -1313,7 +1329,12 @@ async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): 
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
   }
-  const ownerToken = `${process.pid}:${randomUUID()}`
+  const selfStartTicks = readLinuxProcStartTicks(process.pid)
+  const tokenSuffix =
+    selfStartTicks !== undefined
+      ? `st${selfStartTicks}_${randomUUID()}`
+      : randomUUID()
+  const ownerToken = `${process.pid}:${tokenSuffix}`
   let initialized = false
   activeLocalLockDirs.add(path.resolve(dir))
   try {
@@ -1331,13 +1352,39 @@ async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): 
   }
 }
 
+function readLinuxProcStartTicks(pid: number): string | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    const statLine = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const closeParen = statLine.lastIndexOf(')')
+    if (closeParen < 0) return undefined
+    const fields = statLine
+      .slice(closeParen + 2)
+      .trim()
+      .split(/\s+/)
+    // Field 22 in /proc/<pid>/stat (1-based) is index 19 after "(comm) "
+    const startTicks = fields[19]
+    return startTicks && /^\d+$/.test(startTicks) ? startTicks : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function lockOwnerStatus(content: string): 'live' | 'dead' | 'unknown' {
-  const match = /^(\d+):[A-Za-z0-9_-]{1,128}\n\d{1,16}\n$/.exec(content)
+  const match = /^(\d+):([A-Za-z0-9_-]{1,128})\n\d{1,16}\n$/.exec(content)
   if (!match) return 'unknown'
   const pid = Number(match[1])
+  const tokenPart = match[2] ?? ''
   if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown'
   try {
     process.kill(pid, 0)
+    const startMatch = /^st(\d+)_/.exec(tokenPart)
+    if (startMatch && process.platform === 'linux') {
+      const currentStartTicks = readLinuxProcStartTicks(pid)
+      if (currentStartTicks !== undefined && currentStartTicks !== startMatch[1]) {
+        return 'dead'
+      }
+    }
     return 'live'
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
@@ -1452,24 +1499,66 @@ export async function diagnoseIndexLock(
   const dir = getIndexDir(projectRoot, opts.cacheDir)
   const resolvedDir = path.resolve(dir)
   let lockPath = path.join(dir, LOCK_FILE)
-  const writerLockPath = path.join(dir, 'storage-v1', '.writer.lock')
+  let inspectedDir = dir
+  const candidateLocks: Array<{ lock: string; container: string }> = [
+    { lock: path.join(dir, LOCK_FILE), container: dir },
+    { lock: path.join(dir, 'storage-v1', '.writer.lock'), container: path.join(dir, 'storage-v1') },
+  ]
   try {
-    await fs.promises.lstat(lockPath)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      try {
-        await fs.promises.lstat(writerLockPath)
-        lockPath = writerLockPath
-      } catch {
-        // Keep primary lockPath when neither exists.
+    const dotGitPath = path.join(canonicalWorktree, '.git')
+    const gitStat = await fs.promises.lstat(dotGitPath)
+    let gitCommonDir: string | undefined
+    if (gitStat.isDirectory() && !gitStat.isSymbolicLink()) {
+      gitCommonDir = dotGitPath
+    } else if (gitStat.isFile() && !gitStat.isSymbolicLink()) {
+      const gitPtr = (await fs.promises.readFile(dotGitPath, 'utf8')).trim()
+      if (gitPtr.startsWith('gitdir:')) {
+        const gitDir = path.resolve(canonicalWorktree, gitPtr.slice('gitdir:'.length).trim())
+        try {
+          const commonRel = (await fs.promises.readFile(path.join(gitDir, 'commondir'), 'utf8')).trim()
+          gitCommonDir = path.resolve(gitDir, commonRel)
+        } catch {
+          gitCommonDir = gitDir
+        }
+      }
+    }
+    if (gitCommonDir) {
+      const sharedIndexDir = path.join(gitCommonDir, 'openbuff-index')
+      candidateLocks.push(
+        {
+          lock: path.join(sharedIndexDir, 'storage-v1', '.writer.lock'),
+          container: path.join(sharedIndexDir, 'storage-v1'),
+        },
+        {
+          lock: path.join(sharedIndexDir, LOCK_FILE),
+          container: sharedIndexDir,
+        },
+      )
+    }
+  } catch {
+    // Non-git workspace: keep cacheDir candidates only.
+  }
+  for (const candidate of candidateLocks) {
+    try {
+      await fs.promises.lstat(candidate.lock)
+      lockPath = candidate.lock
+      inspectedDir = candidate.container
+      break
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        lockPath = candidate.lock
+        inspectedDir = candidate.container
+        break
       }
     }
   }
-  const registeredWriterActive = activeLocalLockDirs.has(resolvedDir)
+  const registeredWriterActive =
+    activeLocalLockDirs.has(resolvedDir) ||
+    activeLocalLockDirs.has(path.resolve(inspectedDir))
 
-  // No-follow containment check on the cache directory itself.
+  // No-follow containment check on the lock's container directory itself.
   try {
-    const dirStat = await fs.promises.lstat(dir)
+    const dirStat = await fs.promises.lstat(inspectedDir)
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
       return {
         lockPath,
@@ -1540,7 +1629,9 @@ export async function diagnoseIndexLock(
 
   let rawBytes: Buffer
   try {
-    await assertCacheOwnership(dir)
+    if (inspectedDir === dir) {
+      await assertCacheOwnership(dir)
+    }
     const handle = await fs.promises.open(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
     try {
       const actual = await handle.stat()
@@ -1717,6 +1808,7 @@ async function quarantineIndexLock(
   ttlMs: number,
 ): Promise<IndexLockRecoveryResult> {
   const dir = getIndexDir(projectRoot, opts.cacheDir)
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 })
   const maintenanceLockPath = path.join(dir, MAINTENANCE_LOCK_FILE)
   const maintenanceToken = randomUUID()
   let maintHandle: fs.promises.FileHandle

@@ -200,6 +200,7 @@ export const queryIndexParams = {
       ),
       kind: z.literal('query_index_result'),
       schemaVersion: z.literal(1),
+      indexMutationEpoch: z.number().int().nonnegative().optional(),
       totalIndexed: z.number(),
       indexAge: z.number(),
       snapshot: z
@@ -224,6 +225,9 @@ export const queryIndexParams = {
             'failed',
             'empty',
           ]),
+          backend: z.string().optional(),
+          freshness: z.enum(['verified', 'dirty', 'unverified']).optional(),
+          activity: z.enum(['idle', 'pending', 'reconciling']).optional(),
           ready: z.boolean(),
           stale: z.boolean(),
           refreshing: z.boolean(),
@@ -249,6 +253,12 @@ export const queryIndexParams = {
               maxFiles: z.number(),
               skippedFiles: z.number(),
               skippedPrefixes: z.array(z.string()),
+              watch: z.object({
+                active: z.boolean(),
+                complete: z.boolean(),
+                watchedDirectories: z.number().int().nonnegative(),
+                uncoveredRootCount: z.number().int().nonnegative(),
+              }).optional(),
               parser: z
                 .object({
                   requestedFiles: z.number(),

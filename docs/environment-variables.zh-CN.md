@@ -1,4 +1,4 @@
-<!-- translation-source: docs/environment-variables.md; sha256: 58586ac26a796267bc0aad498e30f08565e24b9cbfe2cb6db2550eb79adb0301 -->
+<!-- translation-source: docs/environment-variables.md; sha256: 803d6211919dc8dc2e760610d612c06d6edc030d5aceabd78aa8924dc27eefe7 -->
 <a id="environment-variables"></a><!-- translation-anchor -->
 
 # 环境变量
@@ -12,6 +12,9 @@
 - 公共客户端环境变量：仅限 `NEXT_PUBLIC_*`，在 `common/src/env-schema.ts` 中验证（通过 `@codebuff/common/env` 使用）。
 - LLM 提供商密钥：在 `packages/internal/src/env-schema.ts` 中验证（通过 `@codebuff/internal/env` 使用）。托管后端的数据库、身份验证和邮件服务器机密已从本仓库移除。
 - 运行时/操作系统环境变量：传递带类型的快照，避免在整个代码库中到处读取 `process.env`。
+- `OPENBUFF_ASCII=1` 或 `TERM=dumb` 会让工作区标题使用 ASCII 分隔符与截断标记，并在工作区扩展视图中使用 ASCII 截断标记。文件内容和其他视图仍可使用 Unicode。
+- `OPENBUFF_WORKSPACE_HOST` 是仅为初始持久工作区窗格设置的内部身份标记，Openbuff 启动时会读取并移除它。
+- `OPENBUFF_WORKSPACE_BENCHMARKS=1` 启用工作区延迟、清单与磁盘夹具测试。
 - `OPENBUFF_REDUCED_MOTION=true`（或 `1`）使 CLI 光标和活动标签保持静止。运行状态和 Stop 仍然可用。
 - `IPINFO_TOKEN` 仅与旧版/上游托管流程有关。Openbuff 本地/BYOK CLI 使用不需要它。
 - `CODEBUFF_FULL_TELEMETRY=true` 或 `CODEBUFF_FULL_TELEMETRY_IDS=user-id,email@example.com`
@@ -46,7 +49,9 @@ Bun 按以下顺序加载（最后加载的优先级最高）：
 
 - `OPENBUFF_LOCAL_MODE` 控制本地/BYOK 模式。**不支持** `CODEBUFF_LOCAL_MODE`（已在 BYOK 清理中移除）。
 - `OPENBUFF_PROVIDER_CONFIG` 指向提供商配置 JSON。**不支持** `CODEBUFF_PROVIDER_CONFIG`（已在 BYOK 清理中移除）。
-- `OPENBUFF_REPOSITORY_AUTHORITY_SOCKET` 为具有原生守护进程存储绑定的工作树选择绝对 Unix 套接字路径。SDK 从捕获的宿主环境中读取它。切换之前，SDK 运行及其分离工作会一直保持守护进程登记，直到清理完成，而 TS 变更代理会为各次写入单独登记。切换之后，SDK 文件变更、规范化索引发布和私有轮次快照都使用守护进程。托管工作树面板使用同一个套接字来承担工作器的管辖、保存验证回执，以及发布到专用本地 Git 引用。
+- `OPENBUFF_INTELLIGENCE_BINARY` 在受支持的宿主上指定可信本地索引可执行文件的绝对路径。`OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1` 要求自动选择时原生后端可用。
+- `OPENBUFF_BENCH_QWEN3_EMBEDDING_SHA256` 为仓库基准测试启用本地混合检索测量。请设置本地 Ollama 服务中已安装的 `qwen3-embedding:0.6b` 模型的小写摘要。基准测试会检查模型身份，并记录缺失或降级的测量结果。
+- `OPENBUFF_REPOSITORY_AUTHORITY_SOCKET` 为具有原生守护进程存储绑定的工作树选择绝对 Unix 套接字路径或本地 Windows 命名管道（`\\.\pipe\openbuff-authority-<name>`）。SDK 从捕获的宿主环境中读取它。切换之前，SDK 运行及其分离工作会一直保持守护进程登记，直到清理完成，而 TS 变更代理会为各次写入单独登记。切换之后，SDK 文件变更、规范化索引发布和私有轮次快照都使用守护进程。托管工作树面板使用同一个套接字来承担工作器的管辖、保存验证回执，以及发布到专用本地 Git 引用。
 - `OPENBUFF_WORKTREE_VALIDATION_COMMAND` 是宿主为托管 Worktrees 面板提供的 JSON argv 数组。第一个元素是可执行文件的绝对路径。确认发布时，Openbuff 会在每个选定的检出目录中以同一份捕获的契约运行该命令，并要求具有匹配的成功回执。
 - `OPENBUFF_TELEMETRY=0`（也接受 `false` 或 `off`）禁用运行时分析。也支持以 `DO_NOT_TRACK=1` 作为标准兼容退出方式。交互式本地 CLI 目前不发送分析数据，但这些控制项也涵盖集成所使用的共享运行时代码。
 - `CODEBUFF_API_KEY` 是用于 Codebuff API 身份验证以及仍测试该兼容路径的在线测试的旧版上游兼容名称。Openbuff 本地/BYOK 提供商模式不需要 Codebuff API 密钥。

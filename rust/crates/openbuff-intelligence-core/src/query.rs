@@ -2,22 +2,28 @@
 //! recovery engine (`N1`, `N2`, `R1`, `R2`) shared by `openbuff-intelligence`
 //! and `openbuff-native`.
 
+mod graph;
+mod pending;
+mod precise;
+#[cfg(test)]
+mod recovery_tests;
+mod vectors;
+mod view;
+
 use crate::dependency_graph::DependencyGraph;
-use crate::journal::{
-    append_journal_event, ensure_journal_schema, list_unresolved_gaps, read_unconsumed_events,
-};
+use crate::journal::{ensure_journal_schema, list_unresolved_gaps, read_unconsumed_events};
 use crate::kv_store::ensure_kv_schema;
+#[cfg(test)]
+use crate::lexical::search_lexical;
 use crate::lexical::{
-    delete_file_lexical, ensure_lexical_schema, optimize_lexical, search_lexical,
-    tokenize_code_text, upsert_file_lexical,
+    delete_file_lexical, ensure_lexical_schema, index_parsed_file, optimize_lexical,
+    search_lexical_filtered, tokenize_code_text, LEXICAL_PRODUCER,
 };
-use crate::overlay::{
-    EditorBufferDraft, EditorOverlayAdmission, WatchEventKind, WorkspaceOverlay,
-};
+use crate::overlay::{EditorBufferDraft, EditorOverlayAdmission, WatchEventKind, WorkspaceOverlay};
 use crate::publication::{
-    collect_unreachable_objects, ensure_publication_schema, publish_in_transaction, read_head_manifest,
-    recover_worktree, write_synced_artifact, GenerationManifest, ReaderPinRegistry,
-    VectorCoverageSummary,
+    collect_unreachable_objects, ensure_publication_schema, publish_in_transaction,
+    read_head_manifest, recover_worktree, write_synced_artifact, FileCoverage, GenerationManifest,
+    ReaderPinRegistry, VectorCoverageSummary,
 };
 use crate::rank::{rank_candidates, ChannelCandidate, LinearRankerModel};
 use crate::ranking::FusionWeights;
@@ -25,8 +31,8 @@ use crate::symbols::{
     content_sha256, ensure_symbols_schema, package_of_path, parse_file_cached, ParsedFileFacts,
     StableSymbolKey, PRODUCER_STRUCTURAL_VERSION,
 };
-use crate::vector::LocalVectorStore;
 use crate::watch::{IgnoreMatcher, NativeWorkspaceWatcher};
+use graph::ImportIndex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,7 +63,7 @@ pub struct OperationRecord {
     pub updated_at_ms: i64,
 }
 
-type MatcherStamp = Vec<(PathBuf, Option<(u64, u128, u64)>)>;
+type MatcherStamp = (Vec<(PathBuf, Option<(u64, u128, u64)>)>, Vec<String>);
 
 fn stat_matcher_stamp_entry(path: &Path) -> Option<(u64, u128, u64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
@@ -80,52 +86,60 @@ fn stat_matcher_stamp_entry(path: &Path) -> Option<(u64, u128, u64)> {
 fn load_or_refresh_matcher(
     root: &Path,
     cached: &mut Option<(MatcherStamp, IgnoreMatcher)>,
+    excludes: &[String],
+    trust_watched_policy: bool,
+    walks: &mut u64,
 ) -> IgnoreMatcher {
-    if let Some((stamp, matcher)) = cached.as_ref() {
-        if stamp
-            .iter()
-            .all(|(p, expected)| stat_matcher_stamp_entry(p) == *expected)
+    if let Some(((stamp, cached_excludes), matcher)) = cached.as_ref() {
+        if cached_excludes == excludes
+            && (trust_watched_policy
+                || stamp
+                    .iter()
+                    .all(|(p, expected)| stat_matcher_stamp_entry(p) == *expected))
         {
             return matcher.clone();
         }
     }
-    let matcher = IgnoreMatcher::from_workspace_root(root);
-    let mut stamp: MatcherStamp = Vec::new();
-    stamp.push((root.to_path_buf(), stat_matcher_stamp_entry(root)));
-    let root_gi = root.join(".gitignore");
-    stamp.push((root_gi.clone(), stat_matcher_stamp_entry(&root_gi)));
-    let default_excluded: BTreeSet<&str> = crate::watch::DEFAULT_POLICY_EXCLUDED_DIRS
+    *walks += 1;
+    let matcher = IgnoreMatcher::workspace(root, excludes);
+    let stamp = matcher
+        .controls()
         .iter()
-        .copied()
+        .map(|p| (p.clone(), stat_matcher_stamp_entry(p)))
         .collect();
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let sub_name = entry.file_name();
-            let Some(sub_str) = sub_name.to_str() else {
-                continue;
-            };
-            if default_excluded.contains(sub_str) {
-                continue;
-            }
-            let gi_path = entry.path().join(".gitignore");
-            stamp.push((gi_path.clone(), stat_matcher_stamp_entry(&gi_path)));
-        }
-    }
-    *cached = Some((stamp, matcher.clone()));
+    *cached = Some(((stamp, excludes.to_vec()), matcher.clone()));
     matcher
+}
+
+fn trusts_watched_policy(
+    watcher: Option<&NativeWorkspaceWatcher>,
+    cached: &Option<(MatcherStamp, IgnoreMatcher)>,
+) -> bool {
+    let (Some(watcher), Some((_, matcher))) = (watcher, cached.as_ref()) else {
+        return false;
+    };
+    watcher.has_synchronous_coverage() && watcher.matcher().policy_hash() == matcher.policy_hash()
 }
 
 #[derive(Default)]
 struct WorktreeRuntime {
     overlay: WorkspaceOverlay,
+    overlay_synced: bool,
+    pending_watch: pending::PendingWatch,
     graph: DependencyGraph,
+    imports: ImportIndex,
     watcher: Option<NativeWorkspaceWatcher>,
     cached_matcher: Option<(MatcherStamp, IgnoreMatcher)>,
+    file_excludes: Vec<String>,
+    max_files: Option<usize>,
     hydrated: bool,
+    graph_generation: Option<i64>,
+    full_graph_hydrations: u64,
     indexed_generation: Option<i64>,
+    walks: u64,
+    vector_requests: u64,
+    hashed_files_count: u64,
+    parse_attempts: u64,
     parsed_files_count: u64,
     skipped_unchanged_count: u64,
 }
@@ -138,14 +152,13 @@ pub struct IntelligenceEngine {
     conn: Connection,
     handles: BTreeMap<String, ScopedHandle>,
     pins: ReaderPinRegistry,
-    operations: BTreeMap<String, OperationRecord>,
+    operations: BTreeMap<(String, String, String), OperationRecord>,
     worktrees: BTreeMap<(String, String), WorktreeRuntime>,
-    vector_store: LocalVectorStore,
+    vector_cache: vectors::VectorCache,
     linear_model: Option<LinearRankerModel>,
     next_handle_seq: u64,
     restart_count: u64,
     dropped_work: u64,
-    full_graph_hydrations: u64,
     shutdown_flag: bool,
 }
 
@@ -170,6 +183,7 @@ impl IntelligenceEngine {
         ensure_publication_schema(&conn)?;
         ensure_symbols_schema(&conn)?;
         ensure_lexical_schema(&conn)?;
+        vectors::ensure_schema(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_symbol_occ_lookup
                ON symbol_occurrences (
@@ -190,6 +204,11 @@ impl IntelligenceEngine {
                operation_id TEXT PRIMARY KEY,
                request_hash TEXT NOT NULL,
                result_json TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS operation_scopes (
+               operation_id TEXT PRIMARY KEY, repository_id TEXT NOT NULL,
+               worktree_id TEXT NOT NULL, method TEXT NOT NULL,
+               generation INTEGER NOT NULL, cursor INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS engine_counters (
                key TEXT PRIMARY KEY,
@@ -215,12 +234,11 @@ impl IntelligenceEngine {
             pins: ReaderPinRegistry::new(),
             operations: BTreeMap::new(),
             worktrees: BTreeMap::new(),
-            vector_store: LocalVectorStore::new(),
+            vector_cache: vectors::VectorCache::default(),
             linear_model: None,
             next_handle_seq: 0,
             restart_count: restart_count as u64,
             dropped_work: 0,
-            full_graph_hydrations: 0,
             shutdown_flag: false,
         })
     }
@@ -237,8 +255,12 @@ impl IntelligenceEngine {
         Ok(())
     }
 
+    /// Successful restores of persisted graphs across all worktrees in this engine.
     pub fn full_graph_hydrations(&self) -> u64 {
-        self.full_graph_hydrations
+        self.worktrees
+            .values()
+            .map(|wt| wt.full_graph_hydrations)
+            .sum()
     }
 
     pub fn issue_scoped_handle(
@@ -279,25 +301,46 @@ impl IntelligenceEngine {
             self.handles.remove(handle_id);
             return Err("Scoped handle expired due to idle timeout".into());
         }
-        let root:Option<String> = self.conn.query_row(
-            "SELECT root FROM worktree_roots WHERE repository_id=?1 AND worktree_id=?2",
-            params![h.repository_id,h.worktree_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let root: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root FROM worktree_roots WHERE repository_id=?1 AND worktree_id=?2",
+                params![h.repository_id, h.worktree_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         if root.is_none() {
-            self.conn.execute("INSERT OR IGNORE INTO worktree_roots VALUES (?1,?2,?3)",
-                params![h.repository_id,h.worktree_id,h.canonical_root]).map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO worktree_roots VALUES (?1,?2,?3)",
+                    params![h.repository_id, h.worktree_id, h.canonical_root],
+                )
+                .map_err(|e| e.to_string())?;
         }
-        if root.as_ref().is_some_and(|r| *r != h.canonical_root) || (root.is_none() && self.conn.changes() == 0) {
+        if root.as_ref().is_some_and(|r| *r != h.canonical_root)
+            || (root.is_none() && self.conn.changes() == 0)
+        {
             return Err("Root mismatch for bound worktree".into());
         }
         h.expires_at_ms = now.saturating_add(300_000);
         Ok(h.clone())
     }
 
-    /// Executes any of the 13 v2 IPC methods.
+    /// Executes a scoped v2 IPC method.
     pub fn dispatch_v2(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "open_generation" => self.op_open_generation(&params),
+            "submit_precise" => self.op_precise(&params),
+            "embedding_inputs" | "submit_vectors" => self.op_vectors(method, &params),
             "query" => self.op_query(&params),
+            "lookup_files" => {
+                let mut lookup = params;
+                if let Some(fields) = lookup.as_object_mut() {
+                    fields.insert("mode".into(), json!("lookup_files"));
+                }
+                self.op_query(&lookup)
+            }
             "read_evidence" => self.op_read_evidence(&params),
             "apply_mutations" => self.op_apply_mutations(&params),
             "reconcile" => self.op_reconcile(&params),
@@ -329,15 +372,18 @@ impl IntelligenceEngine {
             .worktrees
             .entry((h.repository_id.clone(), h.worktree_id.clone()))
             .or_default();
-        ensure_worktree_hydrated(&self.conn, &h.repository_id, &h.worktree_id, wt)?;
+        let matcher = wt.observe_watch(&h);
+        wt.sync_overlay(&self.conn, &h, &matcher)?;
         Ok(json!({
             "state": "completed",
             "pinHandle": pin.handle_id,
             "generation": gen_num,
-            "overlayRevision": wt.overlay.current_revision(),
+            "sourceDigest": head.as_ref().map(|m| &m.source_digest),
+            "retrievalDigest": head.as_ref().map(|m| &m.retrieval_digest),
+            "overlayRevision": wt.overlay_revision(),
             "cursor": wt.overlay.committed_cursor(),
+            "producerVersions": head.as_ref().map(|m| &m.producer_hashes),
             "manifest": head,
-            "producerVersions": { "structural": PRODUCER_STRUCTURAL_VERSION },
         }))
     }
 
@@ -355,25 +401,45 @@ impl IntelligenceEngine {
             .unwrap_or(4096) as usize;
 
         let root = Path::new(&h.canonical_root);
-        let matcher = IgnoreMatcher::from_workspace_root(root);
         let request = RequestReceipt::new(&h, "apply_mutations", params)?;
-        {
+        let matcher = {
             let wt_init = self
                 .worktrees
                 .entry((h.repository_id.clone(), h.worktree_id.clone()))
                 .or_default();
-            ensure_worktree_hydrated(&self.conn, &h.repository_id, &h.worktree_id, wt_init)?;
+            wt_init.journal_watch(&mut self.conn, &h, Vec::new(), now, false)?;
+            let trust_watched_policy =
+                trusts_watched_policy(wt_init.watcher.as_ref(), &wt_init.cached_matcher);
+            let matcher = load_or_refresh_matcher(
+                root,
+                &mut wt_init.cached_matcher,
+                &wt_init.file_excludes,
+                trust_watched_policy,
+                &mut wt_init.walks,
+            );
+            wt_init.sync_overlay(&self.conn, &h, &matcher)?;
+            matcher
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if let Some(result) = request.replay(&tx)? {
+            return Ok(result);
         }
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        if let Some(result) = request.replay(&tx)? { return Ok(result); }
-        let wt = self.worktrees.entry((h.repository_id.clone(), h.worktree_id.clone())).or_default();
+        let wt = self
+            .worktrees
+            .entry((h.repository_id.clone(), h.worktree_id.clone()))
+            .or_default();
         let mut overlay = wt.overlay.clone();
         // Optional unsaved editor draft updates (never persisted to SQLite!)
         if let Some(drafts) = params.get("editorDrafts").and_then(Value::as_array) {
-
             for d in drafts {
                 let discard = d.get("discard").and_then(Value::as_bool).unwrap_or(false);
-                let buffer_id = d.get("bufferId").and_then(Value::as_str).unwrap_or("default");
+                let buffer_id = d
+                    .get("bufferId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
                 if discard {
                     overlay.discard_editor_buffer(&h.client_id, buffer_id);
                     continue;
@@ -382,8 +448,10 @@ impl IntelligenceEngine {
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or("editorDraft missing path")?;
-                checked_path(root,path)?;
-                if matcher.is_excluded(path) { return Err("Excluded draft path".into()); }
+                checked_path(root, path)?;
+                if matcher.is_excluded(path) {
+                    return Err("Excluded draft path".into());
+                }
                 let content = d.get("content").and_then(Value::as_str).unwrap_or("");
                 if content.len() > 2 * 1024 * 1024 {
                     return Err("Editor draft exceeds 2 MiB limit".into());
@@ -440,32 +508,28 @@ impl IntelligenceEngine {
                     _ => WatchEventKind::Modified,
                 };
                 if !matches!(kind, WatchEventKind::Gap { .. }) {
-                    checked_path(root,path)?;
-                    if matcher.is_excluded(path) { return Err("Excluded mutation path".into()); }
+                    checked_path(root, path)?;
+                    if matcher.is_excluded(path) {
+                        return Err("Excluded mutation path".into());
+                    }
                 }
                 if let WatchEventKind::Renamed { from } = &kind {
-                    checked_path(root,from)?;
+                    checked_path(root, from)?;
                 }
                 let inline_content = ch.get("content").and_then(Value::as_str);
                 if inline_content.is_some_and(|c| c.len() > 2 * 1024 * 1024) {
                     return Err("Inline mutation content exceeds 2 MiB limit".into());
                 }
-                let disk_bytes = if inline_content.is_none() && matches!(kind, WatchEventKind::Modified | WatchEventKind::Renamed { .. }) {
-                    let abs = checked_path(root, path)?;
-                    match std::fs::symlink_metadata(&abs) {
-                        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= 2 * 1024 * 1024 => {
-                            std::fs::read(&abs).ok()
-                        }
-                        _ => None,
-                    }
+                let disk_text = if inline_content.is_none()
+                    && matches!(
+                        kind,
+                        WatchEventKind::Modified | WatchEventKind::Renamed { .. }
+                    ) {
+                    pending::disk_text(root, path)
                 } else {
                     None
                 };
-                let body_str = inline_content.or_else(|| {
-                    disk_bytes
-                        .as_deref()
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                });
+                let body_str = inline_content.or(disk_text.as_deref());
                 let digest = body_str.map(|s| content_sha256(s.as_bytes()));
                 let idem = ch.get("idempotencyKey").and_then(Value::as_str);
                 let outcome = crate::journal::append_in_transaction(
@@ -480,7 +544,9 @@ impl IntelligenceEngine {
                     max_pending,
                 )?;
                 last_seq = last_seq.max(outcome.seq);
-                if outcome.deduplicated || outcome.coalesced { continue; }
+                if outcome.deduplicated || outcome.coalesced {
+                    continue;
+                }
                 overlay.align_journal(outcome.seq);
                 applied += 1;
                 if outcome.collapsed_to_gap {
@@ -488,32 +554,9 @@ impl IntelligenceEngine {
                     overlay.add_gap(".");
                 }
 
-
-                let (tokens, symbols) = if let Some(text) = body_str {
-                    let toks = tokenize_code_text(text);
-                    let facts = crate::symbols::extract_structural_facts(
-                        path,
-                        crate::symbols::detect_language(path),
-                        "live-overlay",
-                        text,
-                    );
-                    let syms = facts.symbols.into_iter().map(|s| s.name).collect();
-                    (toks, syms)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                overlay.record_event_with_policy(
-                    &h.worktree_id,
-                    "default",
-                    path,
-                    kind,
-                    digest,
-                    tokens,
-                    symbols,
-                );
+                overlay.record_live_event(&h.worktree_id, path, kind, digest, body_str);
             }
         }
-
 
         let result = json!({
             "state": "completed",
@@ -524,25 +567,12 @@ impl IntelligenceEngine {
             "overlayRevision": overlay.current_revision(),
             "unresolvedGaps": overlay.unresolved_gaps(),
         });
-        let generation = read_head_manifest(&tx, &h.repository_id, &h.worktree_id)?.map_or(0, |m| m.generation);
-        request.persist(&tx, &result)?;
+        let generation =
+            read_head_manifest(&tx, &h.repository_id, &h.worktree_id)?.map_or(0, |m| m.generation);
+        request.persist(&tx, &result, generation, last_seq)?;
         tx.commit().map_err(|e| e.to_string())?;
         wt.overlay = overlay;
         self.dropped_work += collapsed as u64;
-
-
-        self.operations.insert(
-            op_id.clone(),
-            OperationRecord {
-                operation_id: op_id.clone(),
-                method: "apply_mutations".into(),
-                state: "completed".into(),
-                generation,
-                cursor: last_seq,
-                cancelled: false,
-                updated_at_ms: now,
-            },
-        );
 
         Ok(result)
     }
@@ -550,12 +580,25 @@ impl IntelligenceEngine {
     fn op_reconcile(&mut self, params: &Value) -> Result<Value, String> {
         let h = self.require_handle(params)?;
         let now = now_ms();
-        let expected_epoch = params.get("expectedEpoch").and_then(Value::as_i64).unwrap_or(1);
+        let expected_epoch = params
+            .get("expectedEpoch")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
         let op_id = params
             .get("operationId")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| format!("reconcile-{}-{}-{}", std::process::id(), self.next_handle_seq, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+            .unwrap_or_else(|| {
+                format!(
+                    "reconcile-{}-{}-{}",
+                    std::process::id(),
+                    self.next_handle_seq,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                )
+            });
         let request = RequestReceipt::new(&h, "reconcile", params)?;
         if let Some(result) = request.replay(&self.conn)? {
             return Ok(result);
@@ -563,51 +606,134 @@ impl IntelligenceEngine {
         let max_watchers = params
             .get("maxWatchers")
             .and_then(Value::as_u64)
-            .unwrap_or(4096) as usize;
+            .unwrap_or(4096)
+            .max(1) as usize;
 
+        let max_files = match params.get("maxFiles") {
+            Some(limit) => limit
+                .as_u64()
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or("Invalid maxFiles")? as usize,
+            None => 20_000,
+        };
+        let excludes = params
+            .get("exclude")
+            .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+            .transpose()
+            .map_err(|_| "Invalid exclude list")?
+            .unwrap_or_default();
         let root_path = PathBuf::from(&h.canonical_root);
-        let matcher = IgnoreMatcher::from_workspace_root(&root_path);
-        let policy_hash = matcher.policy_hash().to_string();
 
-        let wt = self.worktrees.entry((h.repository_id.clone(), h.worktree_id.clone())).or_default();
-        ensure_worktree_hydrated(&self.conn, &h.repository_id, &h.worktree_id, wt)?;
-        let mut startup_events = Vec::new();
-        if wt.watcher.as_ref().is_none_or(|w| w.matcher().policy_hash() != policy_hash || w.health().max_watchers != max_watchers) {
+        let wt = self
+            .worktrees
+            .entry((h.repository_id.clone(), h.worktree_id.clone()))
+            .or_default();
+        if params["force"] == true
+            || wt.file_excludes != excludes
+            || wt.max_files != Some(max_files)
+        {
+            wt.cached_matcher = None;
+            wt.file_excludes = excludes.clone();
+            wt.max_files = Some(max_files);
+        }
+        // Drain the old subscription before choosing the policy for this barrier.
+        wt.journal_watch(&mut self.conn, &h, Vec::new(), now, params["force"] == true)?;
+        let trust_watched_policy = trusts_watched_policy(wt.watcher.as_ref(), &wt.cached_matcher);
+        let matcher = load_or_refresh_matcher(
+            &root_path,
+            &mut wt.cached_matcher,
+            &excludes,
+            trust_watched_policy,
+            &mut wt.walks,
+        );
+        let policy_hash = matcher.policy_hash().to_owned();
+        if wt.watcher.as_ref().is_none_or(|w| {
+            w.matcher().policy_hash() != policy_hash || w.health().max_watchers != max_watchers
+        }) {
             wt.indexed_generation = None;
+            wt.walks += 1;
             let (new_watcher, initial_events) =
                 NativeWorkspaceWatcher::start(&root_path, matcher.clone(), max_watchers)?;
-            startup_events = initial_events;
             wt.watcher = Some(new_watcher);
+            wt.journal_watch(
+                &mut self.conn,
+                &h,
+                initial_events,
+                now,
+                params["force"] == true,
+            )?;
         }
-        let watcher = wt.watcher.as_mut().unwrap();
-        for ev in startup_events.into_iter().chain(watcher.poll_events()) {
-            if let Err(e) = append_journal_event(&mut self.conn, &h.repository_id, &h.worktree_id,
-                &ev.relative_path, &ev.kind, None, None, now, 8192) {
-                wt.indexed_generation = None;
-                return Err(e);
-            }
-        }
-        let health = watcher.health();
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        let health = wt.watcher.as_ref().unwrap().health();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         if let Some(result) = request.replay(&tx)? {
             return Ok(result);
         }
         let head = read_head_manifest(&tx, &h.repository_id, &h.worktree_id)?;
         let curr_gen = head.as_ref().map(|m| m.generation).unwrap_or(0);
+        ensure_worktree_hydrated(
+            &tx,
+            &h.repository_id,
+            &h.worktree_id,
+            wt,
+            &self.objects_dir,
+            head.as_ref(),
+        )?;
         let (committed_cursor, unconsumed) =
             read_unconsumed_events(&tx, &h.repository_id, &h.worktree_id, 50_000)?;
         let gaps = list_unresolved_gaps(&tx, &h.repository_id, &h.worktree_id)?;
-        let full_scan = curr_gen == 0 || wt.indexed_generation != Some(curr_gen)
-            || !gaps.is_empty() || !health.complete || params["force"] == true
-            || head.as_ref().is_some_and(|m| m.policy_hash != policy_hash);
-        if !full_scan && unconsumed.is_empty() && head.as_ref().is_some_and(|m| m.epoch == expected_epoch) {
+        let rebuild_chunks = head.as_ref().is_some_and(|m| !vectors::compatible(m));
+        // Equal source bytes can have different definitions, ranges and imports
+        // after a parser upgrade. Rebuild all dependent records together.
+        let rebuild_facts = head.as_ref().is_some_and(|m| {
+            m.producer_hashes.get("structural").map(String::as_str)
+                != Some(PRODUCER_STRUCTURAL_VERSION)
+        });
+        // An unchanged coverage limit remains uncertain, but its last integrity
+        // scan already covered the committed cursor. A new loss (including a
+        // collapsed journal entry) or restored coverage needs another barrier.
+        let new_loss = !gaps.is_empty() && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal_gaps WHERE repository_id=?1 AND worktree_id=?2 AND recorded_seq>?3)",
+            params![h.repository_id, h.worktree_id, committed_cursor as i64], |row| row.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())?;
+        let rebuild_lexical = head.as_ref().is_some_and(|m| {
+            m.producer_hashes.get("lexical").map(String::as_str) != Some(LEXICAL_PRODUCER)
+        });
+        let full_scan = rebuild_chunks
+            || rebuild_facts
+            || rebuild_lexical
+            || curr_gen == 0
+            || wt.indexed_generation != Some(curr_gen)
+            || new_loss
+            || params["force"] == true
+            || head.as_ref().is_some_and(|m| {
+                m.coverage
+                    .as_ref()
+                    .is_none_or(|coverage| coverage.max_files != max_files)
+                    || m.policy_hash != policy_hash
+                    || m.unresolved_gaps != health.unobserved_by_limit
+            });
+        if !full_scan
+            && unconsumed.is_empty()
+            && head.as_ref().is_some_and(|m| m.epoch == expected_epoch)
+        {
             let result = json!({
                 "state": "completed", "noOp": true, "generation": curr_gen,
                 "filesParsed": 0, "filesHashed": 0, "cursor": committed_cursor,
+                "uncertainty": !health.complete || head.as_ref().and_then(|m| m.coverage.as_ref()).is_some_and(|c| c.truncated),
+                "unresolvedGaps": health.unobserved_by_limit,
+                "coverage": head.as_ref().and_then(|m| m.coverage.clone()),
+                "sourceDigest": head.as_ref().map(|m| &m.source_digest),
+                "retrievalDigest": head.as_ref().map(|m| &m.retrieval_digest),
                 "overlayRevision": wt.overlay.current_revision(),
             });
-            request.persist(&tx, &result)?;
+            // An SDK query barrier has no durable outcome when it didn't publish.
+            // Explicit reconciliation IDs and all publications retain their receipts.
+            if params["queryBarrier"] != true {
+                request.persist(&tx, &result, curr_gen, committed_cursor)?;
+            }
             tx.commit().map_err(|e| e.to_string())?;
             return Ok(result);
         }
@@ -637,27 +763,74 @@ impl IntelligenceEngine {
             }
         }
 
-        let mut known_files = {
-            let mut stmt = tx.prepare("SELECT path FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2")
-                .map_err(|e| e.to_string())?;
-            let paths = stmt.query_map(params![h.repository_id,h.worktree_id], |r| r.get::<_,String>(0))
-                .map_err(|e| e.to_string())?;
-            paths.collect::<rusqlite::Result<BTreeSet<_>>>().map_err(|e| e.to_string())?
-        };
+        // Edits to existing files leave the fair selection unchanged. Refill
+        // only on a membership change at capacity or an integrity barrier.
+        let mut file_coverage =
+            head.as_ref()
+                .and_then(|m| m.coverage.clone())
+                .unwrap_or(FileCoverage {
+                    max_files,
+                    skipped_files: 0,
+                    skipped_prefixes: Vec::new(),
+                    truncated: false,
+                });
+        let mut additions = 0;
+        let mut removals = !deleted_paths.is_empty();
+        if !full_scan {
+            for path in &candidate_paths {
+                if !wt.imports.contains(path) {
+                    additions += 1;
+                } else if !checked_path(&root_path, path)
+                    .ok()
+                    .and_then(|p| std::fs::symlink_metadata(p).ok())
+                    .is_some_and(|m| m.is_file() && eligible_size(path, m.len()))
+                {
+                    removals = true;
+                }
+            }
+        }
+        let reselect = full_scan
+            || (file_coverage.truncated && (removals || additions > 0))
+            || wt.imports.len() + additions > max_files;
+        if reselect {
+            wt.walks += 1;
+            let (selected, coverage) = walk_eligible_files(&root_path, &matcher, max_files)?;
+            file_coverage = coverage;
+            let selected: BTreeSet<_> = selected.into_iter().collect();
+            deleted_paths = wt
+                .imports
+                .paths()
+                .filter(|p| !selected.contains(*p))
+                .cloned()
+                .collect();
+            if full_scan {
+                candidate_paths = selected;
+            } else {
+                candidate_paths.extend(deleted_paths.iter().cloned());
+                candidate_paths.retain(|p| selected.contains(p));
+                candidate_paths.extend(selected.into_iter().filter(|p| !wt.imports.contains(p)));
+            }
+        }
         if full_scan {
-            // Overflow can advance next_seq without retaining an event. The walk
-            // covers exactly this checkpoint, including deletes while offline.
-            max_seq = tx.query_row("SELECT next_seq FROM journal_state WHERE repository_id=?1 AND worktree_id=?2",
-                params![h.repository_id,h.worktree_id], |r| r.get::<_,i64>(0).map(|s| s as u64)).optional()
-                .map_err(|e| e.to_string())?.unwrap_or(max_seq);
-            candidate_paths = walk_eligible_files(&root_path, &matcher)?.into_iter().collect();
-            deleted_paths = known_files.difference(&candidate_paths).cloned().collect();
+            // Overflow can advance next_seq without retaining an event. This
+            // bounded source walk covers exactly the acknowledged journal tail.
+            max_seq = tx
+                .query_row(
+                    "SELECT next_seq FROM journal_state WHERE repository_id=?1 AND worktree_id=?2",
+                    params![h.repository_id, h.worktree_id],
+                    |r| r.get::<_, i64>(0).map(|s| s as u64),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(max_seq);
         }
 
         let mut files_hashed = 0usize;
         let mut files_parsed = 0usize;
         let mut changed_for_closure = Vec::new();
         let mut imports = BTreeMap::new();
+        #[cfg(all(unix, any(test, target_os = "macos")))]
+        let mut published_stamps: Vec<(String, crate::watch::StartupStamp)> = Vec::new();
         // 2. Process modified / discovered files incrementally
         for rel_path in &candidate_paths {
             if matcher.is_excluded(rel_path) {
@@ -666,7 +839,7 @@ impl IntelligenceEngine {
             }
             let abs_path = checked_path(&root_path, rel_path)?;
             let meta = match std::fs::symlink_metadata(&abs_path) {
-                Ok(m) if m.is_file() && m.len() <= 2 * 1024 * 1024 => m,
+                Ok(m) if m.is_file() && eligible_size(rel_path, m.len()) => m,
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
                 _ => {
                     deleted_paths.insert(rel_path.clone());
@@ -697,20 +870,44 @@ impl IntelligenceEngine {
                 continue;
             };
             files_hashed += 1;
+            wt.hashed_files_count += 1;
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            published_stamps.push((
+                rel_path.clone(),
+                crate::watch::StartupStamp::from_metadata(&meta),
+            ));
             let digest = content_sha256(&bytes);
 
-            if let Some((_, _, ref prev_sha)) = prev_meta {
-                if prev_sha == &digest {
-                    if full_scan {
+            if let Some((_, prev_mtime, ref prev_sha)) = prev_meta {
+                if prev_sha == &digest && !rebuild_facts {
+                    // The import index was hydrated at this transaction's head.
+                    // Only producer upgrades need the unchanged file's full facts.
+                    if rebuild_lexical || rebuild_chunks {
                         let json: String = tx.query_row("SELECT parsed_json FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2 AND path=?3", params![h.repository_id, h.worktree_id, rel_path], |r| r.get(0)).map_err(|e| e.to_string())?;
-                        imports.insert(rel_path.clone(), serde_json::from_str::<ParsedFileFacts>(&json).map_err(|e| e.to_string())?.imports);
+                        let facts = serde_json::from_str::<ParsedFileFacts>(&json)
+                            .map_err(|e| e.to_string())?;
+                        if rebuild_lexical {
+                            index_parsed_file(
+                                &tx,
+                                &h.repository_id,
+                                &h.worktree_id,
+                                rel_path,
+                                text,
+                                &facts,
+                            )?;
+                        }
+                        if rebuild_chunks {
+                            vectors::inventory(&tx, &h, rel_path, &digest, text, &facts)
+                                .map_err(|e| e.to_string())?;
+                        }
                     }
-                    tx
-                        .execute(
+                    if prev_mtime != mtime_ns {
+                        tx.execute(
                             "UPDATE worktree_files SET mtime_ns=?1 WHERE repository_id=?2 AND worktree_id=?3 AND path=?4",
                             params![mtime_ns, h.repository_id, h.worktree_id, rel_path],
                         )
                         .map_err(|e| e.to_string())?;
+                    }
                     continue;
                 }
             }
@@ -718,6 +915,7 @@ impl IntelligenceEngine {
             let (facts, cache_hit) = parse_file_cached(&tx, rel_path, text, &policy_hash, now)?;
             if !cache_hit {
                 files_parsed += 1;
+                wt.parse_attempts += 1;
             }
             changed_for_closure.push(rel_path.clone());
 
@@ -754,69 +952,64 @@ impl IntelligenceEngine {
                 )
                 .map_err(|e| e.to_string())?;
             let pkg = package_of_path(rel_path);
-            let mut sym_names = Vec::new();
-            for (disamb, sym) in facts.symbols.iter().enumerate() {
-                sym_names.push(sym.name.clone());
+            // Disambiguate only repeated declarations with identical signatures.
+            // Inserting a different declaration must not renumber later symbols.
+            let mut symbol_disambiguators = BTreeMap::new();
+            for sym in &facts.symbols {
+                let identity = (&sym.qualified_owner, &sym.kind, &sym.name, &sym.signature);
+                let next = symbol_disambiguators.entry(identity).or_insert(0u32);
+                let disambiguator = *next;
+                *next = next.saturating_add(1);
                 let sk = StableSymbolKey {
                     repository_id: h.repository_id.clone(),
                     language: facts.language.clone(),
                     package: pkg.clone(),
                     qualified_owner: sym.qualified_owner.clone(),
-                    normalized_signature: format!("{}:{}", sym.kind, sym.name),
-                    disambiguator: disamb as u32,
+                    normalized_signature: format!("{}:{}:{}", sym.kind, sym.name, sym.signature),
+                    disambiguator,
                 };
-                tx
-                    .execute(
-                        "INSERT OR REPLACE INTO symbol_occurrences (
+                tx.execute(
+                    "INSERT OR REPLACE INTO symbol_occurrences (
                            repository_id, worktree_id, stable_key, symbol_name, kind, path,
                            content_digest, start_line, end_line, producer, confidence
                          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            h.repository_id,
-                            h.worktree_id,
-                            sk.canonical_id(),
-                            sym.name,
-                            sym.kind,
-                            rel_path,
-                            digest,
-                            sym.start_line as i64,
-                            sym.end_line as i64,
-                            PRODUCER_STRUCTURAL_VERSION,
-                            0.95_f64
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                    params![
+                        h.repository_id,
+                        h.worktree_id,
+                        sk.canonical_id(),
+                        sym.name,
+                        sym.kind,
+                        rel_path,
+                        digest,
+                        sym.start_line as i64,
+                        sym.end_line as i64,
+                        PRODUCER_STRUCTURAL_VERSION,
+                        0.95_f64
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
             }
 
-            let cmd_strings: Vec<String> = facts
-                .commands
-                .iter()
-                .map(|c| format!("{} {}", c.name, c.command))
-                .collect();
-            let mut sym_and_headings = sym_names.clone();
-            sym_and_headings.extend(facts.headings.iter().cloned());
-            upsert_file_lexical(
+            index_parsed_file(
                 &tx,
                 &h.repository_id,
                 &h.worktree_id,
                 rel_path,
-                &sym_and_headings,
                 text,
-                &facts.comments,
-                &cmd_strings,
+                &facts,
             )?;
 
+            vectors::inventory(&tx, &h, rel_path, &digest, text, &facts)
+                .map_err(|e| e.to_string())?;
             imports.insert(rel_path.clone(), facts.imports);
-            known_files.insert(rel_path.clone());
         }
         // 1. Apply deletions
         for del in &deleted_paths {
-            tx
-                .execute(
-                    "DELETE FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
-                    params![h.repository_id, h.worktree_id, del],
-                )
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
+                params![h.repository_id, h.worktree_id, del],
+            )
+            .map_err(|e| e.to_string())?;
             tx
                 .execute(
                     "DELETE FROM symbol_occurrences WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
@@ -825,37 +1018,28 @@ impl IntelligenceEngine {
                 .map_err(|e| e.to_string())?;
             delete_file_lexical(&tx, &h.repository_id, &h.worktree_id, del)?;
             changed_for_closure.push(del.clone());
-            known_files.remove(del);
         }
 
-        let pre_closure = wt.graph.invalidated_closure(&changed_for_closure);
-        let mut staged_graph = if full_scan {
-            DependencyGraph::new()
-        } else {
-            wt.graph.clone()
-        };
-        for del in &deleted_paths {
-            staged_graph.remove_file(del);
-        }
-        for (path, specs) in &imports {
-            staged_graph.set_file_imports(path, resolve_file_imports(path, specs, &known_files));
-        }
-        let post_closure = staged_graph.invalidated_closure(&changed_for_closure);
-        let mut closure_set: BTreeSet<String> = pre_closure.into_iter().collect();
-        closure_set.extend(post_closure);
-        let invalidated_dependents: Vec<String> = closure_set.into_iter().collect();
-        staged_graph.purge_stale_precise_edges(&invalidated_dependents);
+        // Stage only changed import specifiers. The published graph stays
+        // intact through CAS, receipt persistence and any rollback.
+        let invalidated_dependents = wt.imports.invalidated(&wt.graph, &changed_for_closure);
+        let (precise_sha, precise_edges) = precise::reconcile(
+            &tx,
+            &self.objects_dir,
+            head.as_ref(),
+            &invalidated_dependents,
+            now,
+        )?;
 
         // Compute deterministic source digest across `worktree_files`
-        let source_digest = compute_worktree_source_digest(
-            &tx,
-            &h.repository_id,
-            &h.worktree_id,
-        )?;
+        let source_digest = compute_worktree_source_digest(&tx, &h.repository_id, &h.worktree_id)?;
         let summary_blob = serde_json::to_vec(&json!({
             "repositoryId": h.repository_id,
             "worktreeId": h.worktree_id,
             "sourceDigest": source_digest,
+            "policyHash": policy_hash,
+            "coverage": file_coverage,
+            "producerVersions": { "structural": PRODUCER_STRUCTURAL_VERSION, "lexical": LEXICAL_PRODUCER },
             "cursor": max_seq,
         }))
         .map_err(|e| e.to_string())?;
@@ -867,9 +1051,13 @@ impl IntelligenceEngine {
             now,
         )?;
 
-        let mut cleared_gap_scopes: Vec<String> = gaps.into_iter().map(|(s, _)| s).collect();
         let watch_unobserved = health.unobserved_by_limit;
-        let manifest = GenerationManifest {
+        let mut cleared_gap_scopes: Vec<String> = gaps
+            .into_iter()
+            .map(|(s, _)| s)
+            .filter(|scope| watch_unobserved.binary_search(scope).is_err())
+            .collect();
+        let mut manifest = GenerationManifest {
             schema: 2,
             repository_id: h.repository_id.clone(),
             worktree_id: h.worktree_id.clone(),
@@ -879,161 +1067,155 @@ impl IntelligenceEngine {
             source_digest: source_digest.clone(),
             retrieval_digest: artifact_sha.clone(),
             policy_hash,
-            producer_hashes: BTreeMap::from([(
-                "structural".into(),
-                PRODUCER_STRUCTURAL_VERSION.into(),
-            )]),
+            producer_hashes: BTreeMap::from([
+                ("structural".into(), PRODUCER_STRUCTURAL_VERSION.into()),
+                ("lexical".into(), LEXICAL_PRODUCER.into()),
+                ("semantic".into(), vectors::PRODUCER.into()),
+            ]),
             journal_cursor: max_seq,
-            unresolved_gaps: watch_unobserved,
+            unresolved_gaps: watch_unobserved.clone(),
             segment_checksums: BTreeMap::from([("summary".into(), artifact_sha.clone())]),
-            vector_coverage: VectorCoverageSummary {
-                enabled: self
-                    .vector_store
-                    .active_segment(crate::vector::VectorNamespace::Source)
-                    .is_some(),
-                model_fingerprint: self
-                    .vector_store
-                    .active_segment(crate::vector::VectorNamespace::Source)
-                    .map(|s| s.spec().fingerprint()),
-                indexed_chunks: self
-                    .vector_store
-                    .active_segment(crate::vector::VectorNamespace::Source)
-                    .map(|s| s.len())
-                    .unwrap_or(0),
-                total_eligible_chunks: known_files.len(),
-            },
+            coverage: Some(file_coverage.clone()),
+            vector_coverage: vectors::coverage(&tx, &h).map_err(|e| e.to_string())?,
             published_at_ms: now,
         };
 
+        precise::bind(&mut manifest, precise_sha);
+        let retrieval_digest = manifest.retrieval_digest.clone();
+        let objects: Vec<_> = manifest.segment_checksums.values().cloned().collect();
         let pub_outcome = publish_in_transaction(
             &tx,
             &op_id,
             curr_gen,
             expected_epoch,
             manifest,
-            &[artifact_sha],
+            &objects,
             &cleared_gap_scopes,
             now,
         )?;
 
+        // Publication may have lost its CAS or stopped at a retry cursor.
+        // Report the journal gaps that actually survived this transaction.
+        let remaining = list_unresolved_gaps(&tx, &h.repository_id, &h.worktree_id)?;
+        let mut unresolved_gaps = watch_unobserved;
+        unresolved_gaps.extend(remaining.iter().map(|(scope, _)| scope.clone()));
+        unresolved_gaps.sort();
+        unresolved_gaps.dedup();
         let result = json!({
             "state": if pub_outcome.committed { "completed" } else { "conflict" },
             "operationId": op_id,
             "committed": pub_outcome.committed,
             "generation": pub_outcome.generation,
             "cursor": pub_outcome.journal_cursor,
+            "uncertainty": !pub_outcome.committed || !unresolved_gaps.is_empty() || file_coverage.truncated || pub_outcome.journal_cursor < max_seq,
+            "unresolvedGaps": unresolved_gaps,
+            "coverage": file_coverage,
+            "overlayRevision": wt.overlay.current_revision().max(pub_outcome.journal_cursor),
+            "sourceDigest": if pub_outcome.committed { Some(&source_digest) } else { head.as_ref().map(|m| &m.source_digest) },
+            "retrievalDigest": if pub_outcome.committed { Some(&retrieval_digest) } else { head.as_ref().map(|m| &m.retrieval_digest) },
             "filesHashed": files_hashed,
             "filesParsed": files_parsed,
             "invalidatedClosure": invalidated_dependents,
             "reason": pub_outcome.reason,
         });
         if pub_outcome.committed && !pub_outcome.idempotent_replay {
-            let remaining = list_unresolved_gaps(&tx, &h.repository_id, &h.worktree_id)?;
-            cleared_gap_scopes.retain(|s| !remaining.iter().any(|(path,_)| path == s));
-            request.persist(&tx, &result)?;
+            cleared_gap_scopes.retain(|s| !remaining.iter().any(|(path, _)| path == s));
+            request.persist(
+                &tx,
+                &result,
+                pub_outcome.generation,
+                pub_outcome.journal_cursor,
+            )?;
             tx.commit().map_err(|e| e.to_string())?;
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            if let Some(watcher) = wt.watcher.as_mut() {
+                watcher.acknowledge_published_files(&published_stamps);
+            }
             if invalidated_dependents.len() > 16 || files_parsed > 16 {
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = optimize_lexical(&self.conn);
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
-            wt.graph = staged_graph;
+            wt.imports.update(&mut wt.graph, imports, &deleted_paths);
+            if let Some(edges) = precise_edges {
+                precise::install(&mut wt.graph, edges);
+            }
             wt.hydrated = true;
             wt.parsed_files_count += files_parsed as u64;
             wt.skipped_unchanged_count += (files_hashed - files_parsed) as u64;
+            wt.graph_generation = Some(pub_outcome.generation);
             wt.indexed_generation = Some(pub_outcome.generation);
-            wt.overlay.commit_through(pub_outcome.journal_cursor, &cleared_gap_scopes);
-            for (path,_) in remaining { wt.overlay.add_gap(&path); }
-            let _ = collect_unreachable_objects(
-                &mut self.conn,
-                &self.objects_dir,
-                &self.pins,
-                now,
-            );
+            wt.overlay
+                .commit_through(pub_outcome.journal_cursor, &cleared_gap_scopes);
+            for (path, _) in remaining {
+                wt.overlay.add_gap(&path);
+            }
+            let _ = collect_unreachable_objects(&mut self.conn, &self.objects_dir, &self.pins, now);
         } else if pub_outcome.committed && pub_outcome.idempotent_replay {
             tx.commit().map_err(|e| e.to_string())?;
         } else {
             let _ = tx.rollback();
         }
 
-        self.operations.insert(
-            op_id.clone(),
-            OperationRecord {
-                operation_id: op_id.clone(),
-                method: "reconcile".into(),
-                state: if pub_outcome.committed {
-                    "completed".into()
-                } else {
-                    "conflict".into()
+        // Failed CAS attempts have no committed receipt. Keep only bounded
+        // diagnostics for them, keyed by the same scope as the durable records.
+        if !pub_outcome.committed {
+            if self.operations.len() >= 256 {
+                self.operations.pop_first();
+            }
+            self.operations.insert(
+                (h.repository_id, h.worktree_id, op_id.clone()),
+                OperationRecord {
+                    operation_id: op_id,
+                    method: "reconcile".into(),
+                    state: "conflict".into(),
+                    generation: pub_outcome.generation,
+                    cursor: pub_outcome.journal_cursor,
+                    cancelled: false,
+                    updated_at_ms: now,
                 },
-                generation: pub_outcome.generation,
-                cursor: pub_outcome.journal_cursor,
-                cancelled: false,
-                updated_at_ms: now,
-            },
-        );
+            );
+        }
 
         Ok(result)
     }
 
     fn op_query(&mut self, params: &Value) -> Result<Value, String> {
         let h = self.require_handle(params)?;
-        let mode = params.get("mode").and_then(Value::as_str).unwrap_or("search");
+        let mode = params
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("search");
         let query_str = params.get("query").and_then(Value::as_str).unwrap_or("");
         let limit = params
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(12)
             .clamp(1, 100) as usize;
-        let path_prefix = params.get("pathPrefix").and_then(Value::as_str);
-        let path_prefixes: Vec<String> = params
-            .get("pathPrefixes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|p| p.replace('\\', "/").trim_start_matches("./").trim_matches('/').to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let file_types: Vec<String> = params
-            .get("fileTypes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
-                    .filter(|ext| !ext.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let exclude_rules: Vec<String> = params
-            .get("exclude")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|r| r.trim().to_string())
-                    .filter(|r| !r.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let query_linear_override: Option<Option<LinearRankerModel>> = match params.get("linearRanker") {
-            Some(Value::String(s)) if s == "fixed" => Some(None),
-            Some(v) if v.is_object() => serde_json::from_value::<LinearRankerModel>(v.clone())
-                .ok()
-                .map(Some),
-            _ => None,
-        };
+        let query_linear_override: Option<Option<LinearRankerModel>> =
+            match params.get("linearRanker") {
+                Some(Value::String(s)) if s == "fixed" => Some(None),
+                Some(v) if v.is_object() => serde_json::from_value::<LinearRankerModel>(v.clone())
+                    .ok()
+                    .map(Some),
+                _ => None,
+            };
         let editor_adm: Option<EditorOverlayAdmission> = params
             .get("editorOverlay")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
 
-        if editor_adm.as_ref().is_some_and(|scope| scope.client_id != h.client_id) {
+        if editor_adm
+            .as_ref()
+            .is_some_and(|scope| scope.client_id != h.client_id)
+        {
             return Err("Editor scope belongs to another client".into());
         }
-        let root_path = PathBuf::from(&h.canonical_root);
+        let hybrid = matches!(mode, "search" | "explain") && !params["queryVector"].is_null();
+        // Bind each channel, file lookup and response identity to one SQLite snapshot.
+        let _snapshot = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         let head = read_head_manifest(&self.conn, &h.repository_id, &h.worktree_id)?;
         let generation = head.as_ref().map(|m| m.generation).unwrap_or(0);
 
@@ -1041,117 +1223,93 @@ impl IntelligenceEngine {
             .worktrees
             .entry((h.repository_id.clone(), h.worktree_id.clone()))
             .or_default();
-        ensure_worktree_hydrated(&self.conn, &h.repository_id, &h.worktree_id, wt)?;
-        let matcher = load_or_refresh_matcher(&root_path, &mut wt.cached_matcher);
-
-        let admitted_draft_paths: BTreeSet<String> = wt
-            .overlay
-            .admitted_editor_drafts(editor_adm.as_ref())
-            .into_iter()
-            .map(|d| d.path.clone())
-            .collect();
-
-        let unreconciled_since_open = generation > 0 && wt.indexed_generation != Some(generation);
-        let mut unresolved_gaps = wt.overlay.unresolved_gaps();
-        if unreconciled_since_open && !unresolved_gaps.iter().any(|g| g == "unreconciled-restart") {
-            unresolved_gaps.push("unreconciled-restart".into());
+        wt.vector_requests += u64::from(hybrid);
+        let matcher = wt.observe_watch(&h);
+        wt.sync_overlay(&self.conn, &h, &matcher)?;
+        if mode != "lookup_files" && mode != "commands" {
+            ensure_worktree_hydrated(
+                &self.conn,
+                &h.repository_id,
+                &h.worktree_id,
+                wt,
+                &self.objects_dir,
+                head.as_ref(),
+            )?;
         }
-        let has_uncertainty =
-            !unresolved_gaps.is_empty() || wt.overlay.pending_count() > 0 || unreconciled_since_open;
-
-        let fs_cache: std::cell::RefCell<BTreeMap<String, bool>> =
-            std::cell::RefCell::new(BTreeMap::new());
-        let dir_cache: std::cell::RefCell<BTreeMap<PathBuf, bool>> =
-            std::cell::RefCell::new(BTreeMap::new());
-        let live_fs_omitted = std::cell::Cell::new(0usize);
-        let check_eligible = |p: &str, overlay_ref: &WorkspaceOverlay| -> bool {
-            if overlay_ref.is_tombstoned(p) {
-                return false;
-            }
-            if matcher.is_excluded(p) {
-                live_fs_omitted.set(live_fs_omitted.get() + 1);
-                return false;
-            }
-            if let Some(pfx) = path_prefix {
-                let norm_pfx = pfx.trim_start_matches("./").trim_matches('/');
-                if !norm_pfx.is_empty()
-                    && !p
-                        .strip_prefix(norm_pfx)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                    && !p.starts_with(pfx)
-                {
-                    return false;
-                }
-            }
-            if !path_prefixes.is_empty()
-                && !path_prefixes.iter().any(|pfx| {
-                    p.strip_prefix(pfx.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
-            {
-                return false;
-            }
-            if !file_types.is_empty() {
-                let ext = p
-                    .rsplit_once('.')
-                    .map(|(_, e)| e.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if !file_types.iter().any(|ft| ft == &ext) {
-                    return false;
-                }
-            }
-            if !exclude_rules.is_empty() && matches_exclude_rules(p, &exclude_rules) {
-                return false;
-            }
-            if admitted_draft_paths.contains(p)
-                || overlay_ref.get_entry(p).is_some_and(|e| !e.tombstone)
-            {
-                return true;
-            }
-            if let Some(&cached_ok) = fs_cache.borrow().get(p) {
-                return cached_ok;
-            }
-            let fs_ok = checked_path_with_dir_cache(&root_path, p, &mut dir_cache.borrow_mut())
-                .ok()
-                .and_then(|abs| std::fs::symlink_metadata(abs).ok())
-                .is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
-            if !fs_ok {
-                live_fs_omitted.set(live_fs_omitted.get() + 1);
-            }
-            fs_cache.borrow_mut().insert(p.to_string(), fs_ok);
-            fs_ok
-        };
+        let view = view::QueryView::new(&self.conn, &h, &matcher, wt, editor_adm.as_ref(), params);
+        let unresolved_gaps = wt.unresolved_gaps(head.as_ref(), &matcher);
+        let cursor = head.as_ref().map_or(0, |m| m.journal_cursor);
+        let overlay_revision = view.overlay_revision;
+        let has_uncertainty = generation == 0
+            || !unresolved_gaps.is_empty()
+            || head
+                .as_ref()
+                .and_then(|m| m.coverage.as_ref())
+                .is_some_and(|c| c.truncated)
+            || overlay_revision != cursor
+            || !view.live.is_empty();
 
         let source_digest = head.as_ref().map(|m| m.source_digest.clone());
         let published_at_ms = head.as_ref().map(|m| m.published_at_ms);
-        let total_indexed = head
-            .as_ref()
-            .map(|m| m.vector_coverage.total_eligible_chunks)
-            .unwrap_or(0);
+        // A focused lookup must stay bounded on a cold attach too. For other
+        // modes the import index already holds one entry per published file.
+        let total_indexed = if mode == "lookup_files" {
+            None
+        } else if wt.hydrated && wt.graph_generation == head.as_ref().map(|m| m.generation) {
+            Some(wt.imports.len() as i64)
+        } else {
+            // Commands skip graph hydration, including after another writer publishes.
+            Some(self.conn.query_row(
+                "SELECT count(*) FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2",
+                params![h.repository_id, h.worktree_id], |r| r.get::<_, i64>(0),
+            ).map_err(|e| e.to_string())?)
+        };
+
+        let response = |mut body: Value| {
+            let metadata = json!({
+                "state": "completed", "mode": mode, "generation": generation,
+                "sourceDigest": source_digest, "publishedAtMs": published_at_ms,
+                "retrievalDigest": head.as_ref().map(|m| &m.retrieval_digest),
+                "livePathOmitted": view.omitted.get(),
+                "overlayRevision": overlay_revision, "cursor": cursor,
+                "uncertainty": has_uncertainty, "unresolvedGaps": unresolved_gaps,
+                "coverage": head.as_ref().and_then(|m| m.coverage.as_ref()),
+                "watchCoverage": wt.watcher.as_ref().map(NativeWorkspaceWatcher::coverage),
+                "producerVersions": head.as_ref().map(|m| &m.producer_hashes),
+            });
+            if let Some(total) = total_indexed {
+                body["totalIndexed"] = json!(total);
+            }
+            if let Value::Object(fields) = metadata {
+                body.as_object_mut().unwrap().extend(fields);
+            }
+            Ok(body)
+        };
+
+        if mode == "lookup_files" {
+            return response(json!({"results": view.lookup_files(&params["paths"])?}));
+        }
+        if mode == "commands" {
+            return response(json!({"commands": view.commands(query_str, limit)?}));
+        }
+        let graph = wt.imports.view(
+            &wt.graph,
+            view.live
+                .iter()
+                .map(|(&path, file)| (path, file.as_ref().map(|f| f.details.imports.as_slice())))
+                .collect(),
+        );
 
         // Exact `path` mode
         if mode == "path" {
             let from = params.get("from").and_then(Value::as_str).unwrap_or("");
             let to = params.get("to").and_then(Value::as_str).unwrap_or("");
-            let sp = if check_eligible(from, &wt.overlay) && check_eligible(to, &wt.overlay) {
-                wt.graph
-                    .shortest_path(from, to)
-                    .filter(|nodes| nodes.iter().all(|n| check_eligible(n, &wt.overlay)))
+            let sp = if view.eligible(from) && view.eligible(to) {
+                graph.shortest_path(from, to, |path| view.eligible(path))
             } else {
                 None
             };
-            return Ok(json!({
-                "state": "completed",
-                "mode": "path",
-                "generation": generation,
-                "sourceDigest": source_digest,
-                "publishedAtMs": published_at_ms,
-                "totalIndexed": total_indexed,
-                "overlayRevision": wt.overlay.current_revision(),
-                "uncertainty": has_uncertainty,
-                "unresolvedGaps": unresolved_gaps,
-                "path": sp,
-            }));
+            return response(json!({ "path": sp }));
         }
 
         // Exact `neighbors` mode
@@ -1161,171 +1319,48 @@ impl IntelligenceEngine {
                 .and_then(Value::as_str)
                 .or_else(|| params.get("from").and_then(Value::as_str))
                 .unwrap_or(query_str);
-            let outgoing: Vec<String> = wt
-                .graph
+            if !view.visible(target) {
+                return response(
+                    json!({"outgoing":[], "incoming":[], "edges":[], "unknownClosure":true}),
+                );
+            }
+            let outgoing: Vec<_> = graph
                 .outgoing(target)
                 .into_iter()
-                .filter(|p| check_eligible(p, &wt.overlay))
+                .filter(|p| view.eligible(p))
+                .take(limit)
                 .collect();
-            let incoming: Vec<String> = wt
-                .graph
+            let incoming: Vec<_> = graph
                 .incoming(target)
                 .into_iter()
-                .filter(|p| check_eligible(p, &wt.overlay))
+                .filter(|p| view.eligible(p))
+                .take(limit)
                 .collect();
-            let edges: Vec<_> = wt
-                .graph
+            let edges: Vec<_> = graph
                 .edges_for_file(target)
                 .into_iter()
-                .filter(|e| check_eligible(&e.to, &wt.overlay))
+                .filter(|e| outgoing.contains(&e.to))
                 .collect();
-            return Ok(json!({
-                "state": "completed",
-                "mode": "neighbors",
-                "generation": generation,
-                "sourceDigest": source_digest,
-                "publishedAtMs": published_at_ms,
-                "totalIndexed": total_indexed,
-                "overlayRevision": wt.overlay.current_revision(),
-                "uncertainty": has_uncertainty,
-                "unresolvedGaps": unresolved_gaps,
-                "outgoing": outgoing,
-                "incoming": incoming,
-                "edges": edges,
-                "unknownClosure": wt.graph.has_unknown_closure(target),
+            return response(json!({
+                "outgoing": outgoing, "incoming": incoming, "edges": edges,
+                "unknownClosure": graph.has_unknown_closure(target),
             }));
         }
 
-        // Exact `commands` mode
-        if mode == "commands" {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT path, parsed_json FROM worktree_files
-                     WHERE repository_id=?1 AND worktree_id=?2 ORDER BY path ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![h.repository_id, h.worktree_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(|e| e.to_string())?;
-            let q_low = query_str.to_ascii_lowercase();
-            let mut cmds = Vec::new();
-            for row in rows.flatten() {
-                if !check_eligible(&row.0, &wt.overlay) {
-                    continue;
-                }
-                if let Ok(facts) = serde_json::from_str::<ParsedFileFacts>(&row.1) {
-                    for c in facts.commands {
-                        if q_low.is_empty()
-                            || c.name.to_ascii_lowercase().contains(&q_low)
-                            || c.command.to_ascii_lowercase().contains(&q_low)
-                        {
-                            cmds.push(json!({
-                                "path": row.0,
-                                "name": c.name,
-                                "command": c.command,
-                                "sourceKind": c.source_kind,
-                                "line": c.line,
-                            }));
-                            if cmds.len() >= limit {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if cmds.len() >= limit {
-                    break;
-                }
-            }
-            return Ok(json!({
-                "state": "completed",
-                "mode": "commands",
-                "generation": generation,
-                "sourceDigest": source_digest,
-                "publishedAtMs": published_at_ms,
-                "totalIndexed": total_indexed,
-                "overlayRevision": wt.overlay.current_revision(),
-                "uncertainty": has_uncertainty,
-                "unresolvedGaps": unresolved_gaps,
-                "commands": cmds,
-            }));
-        }
-
-        // Effective query string (support `target` / `from` / `to` when `mode == "references"` and `query` is empty)
+        // An explicit reference target takes priority over any query text.
         let ref_target = params
             .get("target")
             .and_then(Value::as_str)
             .or_else(|| params.get("from").and_then(Value::as_str))
             .or_else(|| params.get("to").and_then(Value::as_str))
             .unwrap_or("");
-        if mode == "references" && query_str.trim().is_empty() && !ref_target.is_empty() {
-            let mut meta_stmt = self
-                .conn
-                .prepare_cached(
-                    "SELECT content_sha256, parsed_json FROM worktree_files
-                     WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
-                )
-                .map_err(|e| e.to_string())?;
-            let callers: Vec<String> = wt
-                .graph
-                .incoming(ref_target)
-                .into_iter()
-                .filter(|p| check_eligible(p, &wt.overlay))
-                .take(limit)
-                .collect();
-            let results: Vec<Value> = callers
-                .iter()
-                .enumerate()
-                .map(|(idx, caller)| {
-                    let meta_row: Option<(String, String)> = meta_stmt
-                        .query_row(params![h.repository_id, h.worktree_id, caller], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
-                        .ok();
-                    let mut item = json!({
-                        "path": caller,
-                        "score": 1.0 / (1.0 + idx as f64),
-                        "matchedOn": ["graph"],
-                        "range": { "startLine": 1, "endLine": 20 },
-                        "fromOverlay": false,
-                        "uncertainty": has_uncertainty,
-                        "relatedFiles": [{
-                            "path": ref_target,
-                            "score": 1.0,
-                            "reason": "references",
-                        }],
-                    });
-                    if let Some((sha, parsed_json)) = meta_row {
-                        item["indexedHash"] = json!(sha);
-                        if let Ok(facts) = serde_json::from_str::<ParsedFileFacts>(&parsed_json) {
-                            let syms: Vec<String> =
-                                facts.symbols.into_iter().take(10).map(|s| s.name).collect();
-                            if !syms.is_empty() {
-                                item["symbols"] = json!(syms);
-                            }
-                        }
-                    }
-                    item
-                })
-                .collect();
-            return Ok(json!({
-                "state": "completed",
-                "mode": "references",
-                "generation": generation,
-                "sourceDigest": source_digest,
-                "publishedAtMs": published_at_ms,
-                "totalIndexed": total_indexed,
-                "overlayRevision": wt.overlay.current_revision(),
-                "cursor": wt.overlay.committed_cursor(),
-                "fusionMode": "graph-references",
-                "activeChannels": ["graph"],
-                "omittedChannels": [],
-                "unresolvedGaps": unresolved_gaps,
-                "producerVersions": { "structural": PRODUCER_STRUCTURAL_VERSION },
-                "results": results,
-            }));
+        if mode == "references" && !ref_target.is_empty() {
+            return response(view.references(
+                &graph,
+                &[ref_target.to_owned()],
+                limit,
+                has_uncertainty,
+            )?);
         }
         let effective_query = if query_str.trim().is_empty() && !ref_target.is_empty() {
             ref_target
@@ -1334,11 +1369,36 @@ impl IntelligenceEngine {
         };
 
         // Gather candidate channels (`lexical`, `symbol`, `graph`, plus live overlay!)
+        let lex_budget = crate::rank::TOP_CANDIDATES_PER_CHANNEL;
         let mut lex_cands = Vec::new();
-        for ov_path in wt
-            .overlay
-            .overlay_hits_with_editor(effective_query, editor_adm.as_ref())
-        {
+        if matches!(mode, "search" | "explain") {
+            for path in view.explicit_paths(effective_query, &wt.imports) {
+                let from_overlay = view.live.contains_key(path.as_str());
+                lex_cands.push(ChannelCandidate {
+                    path,
+                    raw_score: 1.0,
+                    producer: if from_overlay {
+                        "live-overlay"
+                    } else {
+                        "worktree"
+                    }
+                    .into(),
+                    match_kind: "path".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    from_overlay,
+                    confidence: 1.0,
+                });
+            }
+        }
+        let explicit_count = lex_cands.len();
+        for ov_path in view.hits(effective_query) {
+            if lex_cands[..explicit_count]
+                .iter()
+                .any(|c| c.path == ov_path)
+            {
+                continue;
+            }
             lex_cands.push(ChannelCandidate {
                 path: ov_path,
                 raw_score: 25.0,
@@ -1350,14 +1410,20 @@ impl IntelligenceEngine {
                 confidence: 0.9,
             });
         }
-        let lex_budget = crate::rank::TOP_CANDIDATES_PER_CHANNEL;
-        for hit in search_lexical(
+        for hit in search_lexical_filtered(
             &self.conn,
             &h.repository_id,
             &h.worktree_id,
             effective_query,
             lex_budget,
+            |path| view.base_eligible(path),
         )? {
+            if lex_cands[..explicit_count]
+                .iter()
+                .any(|c| c.path == hit.path)
+            {
+                continue;
+            }
             lex_cands.push(ChannelCandidate {
                 path: hit.path,
                 raw_score: hit.bm25_score,
@@ -1370,19 +1436,58 @@ impl IntelligenceEngine {
             });
         }
 
+        if explicit_count > 0 {
+            lex_cands.truncate(lex_budget);
+        }
+
+        let lex_rank_map: BTreeMap<&str, usize> = lex_cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.path.as_str(), i))
+            .collect();
+
         let mut sym_cands = Vec::new();
         {
             let trimmed = effective_query.trim();
             if !trimmed.is_empty() {
                 let probe_tokens = extract_symbol_probe_tokens(trimmed);
                 let mut sym_acc: BTreeMap<String, ChannelCandidate> = BTreeMap::new();
+                let explicit: BTreeSet<_> = trimmed
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    .filter(|word| word.len() >= 3)
+                    .collect();
+                for (&path, live) in &view.live {
+                    let Some(file) = live else { continue };
+                    if !view.eligible(path) {
+                        continue;
+                    }
+                    if let Some((_, start, end)) = file
+                        .details
+                        .definitions
+                        .iter()
+                        .find(|(name, _, _)| explicit.contains(name.as_str()))
+                    {
+                        sym_acc.insert(
+                            path.into(),
+                            ChannelCandidate {
+                                path: path.into(),
+                                raw_score: 20.0,
+                                producer: "live-overlay".into(),
+                                match_kind: "definition".into(),
+                                start_line: *start,
+                                end_line: *end,
+                                from_overlay: true,
+                                confidence: 0.95,
+                            },
+                        );
+                    }
+                }
                 let mut exact_stmt = self
                     .conn
                     .prepare_cached(
                         "SELECT path, start_line, end_line, producer, confidence
                          FROM symbol_occurrences INDEXED BY idx_symbol_occ_lookup
-                         WHERE repository_id=?1 AND worktree_id=?2 AND symbol_name = ?3 COLLATE NOCASE
-                         LIMIT 100",
+                         WHERE repository_id=?1 AND worktree_id=?2 AND symbol_name = ?3 COLLATE NOCASE",
                     )
                     .map_err(|e| e.to_string())?;
 
@@ -1399,6 +1504,8 @@ impl IntelligenceEngine {
                         })
                         .map_err(|e| e.to_string())?
                         .filter_map(Result::ok)
+                        .filter(|r| view.base_eligible(&r.0))
+                        .take(crate::rank::TOP_CANDIDATES_PER_CHANNEL)
                         .collect();
                     if exact_rows.is_empty() {
                         continue;
@@ -1414,18 +1521,28 @@ impl IntelligenceEngine {
                     }
                     let base = if *is_compound { 20.0 } else { 10.0 };
                     let bonus = base / (1.0 + (df as f64).ln());
+                    let named = explicit.contains(probe_tok.as_str())
+                        && (*is_compound || trimmed.eq_ignore_ascii_case(probe_tok));
+                    let mut credited = BTreeSet::new();
                     for r in exact_rows {
-                        let entry = sym_acc.entry(r.0.clone()).or_insert_with(|| ChannelCandidate {
-                            path: r.0,
-                            raw_score: 0.0,
-                            producer: r.3,
-                            match_kind: "symbol".into(),
-                            start_line: r.1,
-                            end_line: r.2,
-                            from_overlay: false,
-                            confidence: r.4,
-                        });
-                        if *is_compound && entry.raw_score < 16.0 {
+                        if !credited.insert(r.0.clone()) {
+                            continue;
+                        }
+                        let entry =
+                            sym_acc
+                                .entry(r.0.clone())
+                                .or_insert_with(|| ChannelCandidate {
+                                    path: r.0,
+                                    raw_score: 0.0,
+                                    producer: r.3,
+                                    match_kind: "symbol".into(),
+                                    start_line: r.1,
+                                    end_line: r.2,
+                                    from_overlay: false,
+                                    confidence: r.4,
+                                });
+                        if named && entry.match_kind != "definition" {
+                            entry.match_kind = "definition".into();
                             entry.start_line = r.1;
                             entry.end_line = r.2;
                         }
@@ -1443,15 +1560,11 @@ impl IntelligenceEngine {
                             "SELECT path, start_line, end_line, producer, confidence
                              FROM symbol_occurrences INDEXED BY idx_symbol_occ_lookup
                              WHERE repository_id=?1 AND worktree_id=?2
-                               AND symbol_name >= ?3 COLLATE NOCASE
-                               AND symbol_name < ?4 COLLATE NOCASE
-                             LIMIT 80",
+                               AND symbol_name > ?3 COLLATE NOCASE
+                               AND symbol_name < ?4 COLLATE NOCASE",
                         )
                         .map_err(|e| e.to_string())?;
-                    for (probe_tok, is_compound) in probe_tokens
-                        .iter()
-                        .filter(|(_, c)| *c)
-                        .take(16)
+                    for (probe_tok, is_compound) in probe_tokens.iter().filter(|(_, c)| *c).take(16)
                     {
                         let Some(upper_bound) = next_nocase_ascii_prefix_bound(probe_tok) else {
                             continue;
@@ -1471,6 +1584,8 @@ impl IntelligenceEngine {
                             )
                             .map_err(|e| e.to_string())?
                             .filter_map(Result::ok)
+                            .filter(|r| view.base_eligible(&r.0))
+                            .take(crate::rank::TOP_CANDIDATES_PER_CHANNEL)
                             .collect();
                         if pfx_rows.is_empty() {
                             continue;
@@ -1484,18 +1599,24 @@ impl IntelligenceEngine {
                         }
                         let base = if *is_compound { 14.0 } else { 7.0 };
                         let bonus = base / (1.0 + (df as f64).ln());
+                        let mut credited = BTreeSet::new();
                         for r in pfx_rows {
+                            if !credited.insert(r.0.clone()) {
+                                continue;
+                            }
                             let entry =
-                                sym_acc.entry(r.0.clone()).or_insert_with(|| ChannelCandidate {
-                                    path: r.0,
-                                    raw_score: 0.0,
-                                    producer: r.3,
-                                    match_kind: "symbol".into(),
-                                    start_line: r.1,
-                                    end_line: r.2,
-                                    from_overlay: false,
-                                    confidence: r.4,
-                                });
+                                sym_acc
+                                    .entry(r.0.clone())
+                                    .or_insert_with(|| ChannelCandidate {
+                                        path: r.0,
+                                        raw_score: 0.0,
+                                        producer: r.3,
+                                        match_kind: "symbol".into(),
+                                        start_line: r.1,
+                                        end_line: r.2,
+                                        from_overlay: false,
+                                        confidence: r.4,
+                                    });
                             entry.raw_score += bonus;
                             entry.confidence = entry.confidence.max(r.4);
                         }
@@ -1521,52 +1642,54 @@ impl IntelligenceEngine {
                 sym_cands.sort_by(|a, b| {
                     b.raw_score
                         .total_cmp(&a.raw_score)
+                        .then_with(|| {
+                            lex_rank_map
+                                .get(a.path.as_str())
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                                .cmp(
+                                    &lex_rank_map
+                                        .get(b.path.as_str())
+                                        .copied()
+                                        .unwrap_or(usize::MAX),
+                                )
+                        })
                         .then_with(|| a.path.cmp(&b.path))
                 });
             }
         }
 
-        // Graph channel: neighbors of top symbol/lexical seeds (and incoming callers for `references`)
-        let mut grp_cands = Vec::new();
-        if mode == "references" && !ref_target.is_empty() && wt.graph.incoming(ref_target).len() > 0 {
-            for caller in wt.graph.incoming(ref_target) {
-                grp_cands.push(ChannelCandidate {
-                    path: caller,
-                    raw_score: 15.0,
-                    producer: "dependency-graph".into(),
-                    match_kind: "reference-caller".into(),
-                    start_line: 1,
-                    end_line: 20,
-                    from_overlay: false,
-                    confidence: 0.9,
-                });
-            }
+        if mode == "references" {
+            let seeds = if sym_cands.is_empty() {
+                &lex_cands
+            } else {
+                &sym_cands
+            };
+            let targets: Vec<_> = seeds.iter().take(5).map(|c| c.path.clone()).collect();
+            return response(view.references(&graph, &targets, limit, has_uncertainty)?);
         }
+
+        let mut grp_cands = Vec::new();
         let q_low_for_grp = effective_query.to_ascii_lowercase();
         let wants_test_grp = q_low_for_grp.contains("test") || q_low_for_grp.contains("spec");
-        let lex_rank_map: BTreeMap<&str, usize> = lex_cands
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.path.as_str(), i))
-            .collect();
         let mut grp_acc: BTreeMap<String, f64> = BTreeMap::new();
-        for (rank_i, seed) in lex_cands.iter().take(4).chain(sym_cands.iter().take(3)).enumerate() {
+        for (rank_i, seed) in lex_cands
+            .iter()
+            .take(4)
+            .chain(sym_cands.iter().take(3))
+            .enumerate()
+        {
             let weight = 5.0 / (1.0 + rank_i as f64 * 0.6);
-            let neighbors = if mode == "references" {
-                wt.graph.incoming(&seed.path)
-            } else {
-                wt.graph
-                    .outgoing(&seed.path)
-                    .into_iter()
-                    .chain(wt.graph.incoming(&seed.path))
-                    .collect()
-            };
-            for nb in neighbors {
+            let neighbors = graph
+                .outgoing(&seed.path)
+                .into_iter()
+                .chain(graph.incoming(&seed.path));
+            for nb in neighbors.filter(|path| view.eligible(path)) {
                 // In ordinary `search` mode, only boost graph neighbors that also have lexical relevance
                 // (or are outgoing dependencies of the top-2 seeds), preventing unrelated importer fans from hijacking RRF!
                 let lex_bonus = match lex_rank_map.get(nb.as_str()) {
                     Some(&r) => 1.5 / (1.0 + r as f64 * 0.1),
-                    None if mode == "references" || rank_i < 2 => 0.35,
+                    None if rank_i < 2 => 0.35,
                     None => continue,
                 };
                 let mut delta = weight * lex_bonus;
@@ -1583,45 +1706,107 @@ impl IntelligenceEngine {
         }
         let mut sorted_grp: Vec<(String, f64)> = grp_acc.into_iter().collect();
         sorted_grp.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (nb, score) in sorted_grp.into_iter().take(crate::rank::TOP_CANDIDATES_PER_CHANNEL) {
+        for (nb, score) in sorted_grp
+            .into_iter()
+            .take(crate::rank::TOP_CANDIDATES_PER_CHANNEL)
+        {
             grp_cands.push(ChannelCandidate {
+                from_overlay: view.live.contains_key(nb.as_str()),
                 path: nb,
                 raw_score: score,
                 producer: "dependency-graph".into(),
                 match_kind: "neighbor".into(),
                 start_line: 1,
                 end_line: 15,
-                from_overlay: false,
                 confidence: 0.8,
             });
         }
 
-        let exact_mode = mode == "references";
-        let overlay_ref = &wt.overlay;
         let effective_linear = match &query_linear_override {
             Some(opt) => opt.as_ref(),
             None => self.linear_model.as_ref(),
         };
-        let report = rank_candidates(
-            effective_query,
-            exact_mode,
-            &lex_cands,
-            &sym_cands,
-            &grp_cands,
-            None,
-            FusionWeights::default(),
-            effective_linear,
-            limit,
-            |p| check_eligible(p, overlay_ref),
-        );
-
-        let mut meta_stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT content_sha256, parsed_json FROM worktree_files
-                 WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
+        let mut search_vectors = |search_mode| {
+            self.vector_cache.candidates(
+                &self.conn,
+                &h,
+                &view,
+                params,
+                head.as_ref(),
+                !unresolved_gaps.is_empty(),
+                search_mode,
             )
-            .map_err(|e| e.to_string())?;
+        };
+        let vector = hybrid.then(|| search_vectors(vectors::SearchMode::Automatic));
+        let vector_hits = vector.as_ref().and_then(|v| v.as_ref().ok());
+        let rank = |model| {
+            rank_candidates(
+                effective_query,
+                false,
+                &lex_cands,
+                &sym_cands,
+                &grp_cands,
+                vector_hits.map(|v| v.candidates.as_slice()),
+                FusionWeights::default(),
+                model,
+                limit,
+                |p| view.eligible(p),
+            )
+        };
+        let vector_method = vector_hits.map(|v| if v.used_hnsw { "hnsw" } else { "exhaustive" });
+        let mut report = rank(effective_linear);
+        // Compare the actual channel order on a single admitted view. Ordinary
+        // searches incur neither a second ranking nor an exhaustive vector scan.
+        let diagnostics = if mode == "explain" && params["rankDiagnostics"] == true {
+            let k = limit.min(10);
+            let paths = |items: &[ChannelCandidate]| {
+                let mut seen = BTreeSet::new();
+                items
+                    .iter()
+                    .filter(|c| view.eligible(&c.path) && seen.insert(&c.path))
+                    .take(k)
+                    .map(|c| c.path.clone())
+                    .collect::<Vec<_>>()
+            };
+            let probe = |result: vectors::VectorResults| paths(&result.candidates);
+            let (exact, ann) = if vector_hits.is_some() {
+                (
+                    Some(probe(
+                        search_vectors(vectors::SearchMode::Exhaustive).map_err(str::to_string)?,
+                    )),
+                    Some(probe(
+                        search_vectors(vectors::SearchMode::GraphProbe).map_err(str::to_string)?,
+                    )),
+                )
+            } else {
+                (None, None)
+            };
+            let fixed = rank(None);
+            let ranked = |r: &crate::rank::RankingExecutionReport| {
+                r.candidates
+                    .iter()
+                    .take(k)
+                    .map(|c| c.path.clone())
+                    .collect::<Vec<_>>()
+            };
+            let model = effective_linear.filter(|m| m.validate().is_ok());
+            Some(json!({
+                "lexical": paths(&lex_cands), "symbol": paths(&sym_cands), "graph": paths(&grp_cands),
+                "vector": vector_hits.map(|v| paths(&v.candidates)),
+                "vectorMethod": vector_method,
+                "exactVector": exact, "hnswVector": ann,
+                "fused": ranked(&fixed), "reranked": model.map(|_| ranked(&report)),
+                "rankerChecksum": model.map(|m| &m.checksum_sha256),
+            }))
+        } else {
+            None
+        };
+
+        if let Some(Err(reason)) = vector {
+            report.omitted_channels.retain(|s| s != "vector:disabled");
+            report.omitted_channels.push(reason.into());
+        }
+
         let results: Vec<Value> = report
             .candidates
             .iter()
@@ -1629,7 +1814,7 @@ impl IntelligenceEngine {
                 let mut matched_on: Vec<String> = Vec::new();
                 for mk in &c.match_kinds {
                     let label = match mk.as_str() {
-                        "symbol" => "symbol",
+                        "symbol" | "definition" => "symbol",
                         "neighbor" | "reference-caller" => "graph",
                         "bm25" | "overlay-token" => "content",
                         other => other,
@@ -1642,11 +1827,10 @@ impl IntelligenceEngine {
                     matched_on.push("content".into());
                 }
                 let mut related_files: Vec<Value> = Vec::new();
-                for dep in wt
-                    .graph
+                for dep in graph
                     .outgoing(&c.path)
                     .into_iter()
-                    .filter(|p| p != &c.path && check_eligible(p, &wt.overlay))
+                    .filter(|p| p != &c.path && view.eligible(p))
                 {
                     related_files.push(json!({
                         "path": dep,
@@ -1658,9 +1842,9 @@ impl IntelligenceEngine {
                     }
                 }
                 if related_files.len() < 5 {
-                    for caller in wt.graph.incoming(&c.path) {
+                    for caller in graph.incoming(&c.path) {
                         if caller == c.path
-                            || !check_eligible(&caller, &wt.overlay)
+                            || !view.eligible(&caller)
                             || related_files.iter().any(|rf| rf["path"] == caller.as_str())
                         {
                             continue;
@@ -1686,25 +1870,7 @@ impl IntelligenceEngine {
                 if !related_files.is_empty() {
                     item["relatedFiles"] = json!(related_files);
                 }
-                if let Ok((sha, parsed_json)) = meta_stmt.query_row(
-                    params![h.repository_id, h.worktree_id, c.path],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    if !c.from_overlay {
-                        item["indexedHash"] = json!(sha);
-                    }
-                    if let Ok(facts) = serde_json::from_str::<ParsedFileFacts>(&parsed_json) {
-                        let syms: Vec<String> =
-                            facts.symbols.into_iter().take(10).map(|s| s.name).collect();
-                        if !syms.is_empty() {
-                            item["symbols"] = json!(syms);
-                        }
-                        let hdgs: Vec<String> = facts.headings.into_iter().take(5).collect();
-                        if !hdgs.is_empty() {
-                            item["headings"] = json!(hdgs);
-                        }
-                    }
-                }
+                view.metadata(&c.path, &mut item)?;
                 if mode == "explain" {
                     item["explain"] = json!({
                         "range": { "startLine": c.start_line, "endLine": c.end_line },
@@ -1720,27 +1886,23 @@ impl IntelligenceEngine {
                         },
                     });
                 }
-                item
+                Ok(item)
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
 
-        Ok(json!({
-            "state": "completed",
-            "mode": mode,
-            "generation": generation,
-            "sourceDigest": source_digest,
-            "publishedAtMs": published_at_ms,
-            "totalIndexed": total_indexed,
-            "livePathOmitted": live_fs_omitted.get() > 0,
-            "overlayRevision": wt.overlay.current_revision(),
-            "cursor": wt.overlay.committed_cursor(),
+        let mut body = json!({
             "fusionMode": report.fusion_mode,
             "activeChannels": report.active_channels,
             "omittedChannels": report.omitted_channels,
-            "unresolvedGaps": unresolved_gaps,
-            "producerVersions": { "structural": PRODUCER_STRUCTURAL_VERSION },
             "results": results,
-        }))
+        });
+        if let Some(method) = vector_method {
+            body["vectorMethod"] = json!(method);
+        }
+        if let Some(diagnostics) = diagnostics {
+            body["rankDiagnostics"] = diagnostics;
+        }
+        response(body)
     }
 
     fn op_read_evidence(&mut self, params: &Value) -> Result<Value, String> {
@@ -1764,8 +1926,13 @@ impl IntelligenceEngine {
             .clamp(1, 400) as usize;
 
         let root = Path::new(&h.canonical_root);
-        let abs = checked_path(root,path)?;
-        if IgnoreMatcher::from_workspace_root(root).is_excluded(path) {
+        let abs = checked_path(root, path)?;
+        let wt = self
+            .worktrees
+            .entry((h.repository_id.clone(), h.worktree_id.clone()))
+            .or_default();
+        let matcher = wt.observe_watch(&h);
+        if matcher.is_excluded(path) {
             return Err("Excluded evidence path".into());
         }
         let meta = std::fs::symlink_metadata(&abs).map_err(|e| e.to_string())?;
@@ -1781,7 +1948,11 @@ impl IntelligenceEngine {
         let from_idx = (start_line - 1).min(total);
         let to_idx = (from_idx + max_lines).min(total);
         let snippet = all_lines[from_idx..to_idx].join("\n");
-        let next_line = if to_idx < total { Some(to_idx + 1) } else { None };
+        let next_line = if to_idx < total {
+            Some(to_idx + 1)
+        } else {
+            None
+        };
 
         Ok(json!({
             "state": "completed",
@@ -1801,6 +1972,9 @@ impl IntelligenceEngine {
             .worktrees
             .entry((h.repository_id.clone(), h.worktree_id.clone()))
             .or_default();
+        if wt.watcher.is_some() {
+            wt.observe_watch(&h);
+        }
         if let Some(ref watcher) = wt.watcher {
             Ok(json!({
                 "state": "completed",
@@ -1828,14 +2002,9 @@ impl IntelligenceEngine {
             .worktrees
             .entry((h.repository_id.clone(), h.worktree_id.clone()))
             .or_default();
-        ensure_worktree_hydrated(&self.conn, &h.repository_id, &h.worktree_id, wt)?;
-        let mut unresolved_gaps = wt.overlay.unresolved_gaps();
-        if generation > 0
-            && wt.indexed_generation != Some(generation)
-            && !unresolved_gaps.iter().any(|g| g == "unreconciled-restart")
-        {
-            unresolved_gaps.push("unreconciled-restart".into());
-        }
+        let matcher = wt.observe_watch(&h);
+        wt.sync_overlay(&self.conn, &h, &matcher)?;
+        let unresolved_gaps = wt.unresolved_gaps(head.as_ref(), &matcher);
         let fd_count = count_open_fds();
         Ok(json!({
             "state": "completed",
@@ -1843,14 +2012,29 @@ impl IntelligenceEngine {
             "stateDir": self.state_dir.to_string_lossy(),
             "generation": generation,
             "cursor": wt.overlay.committed_cursor(),
-            "overlayRevision": wt.overlay.current_revision(),
-            "pendingOverlayPaths": wt.overlay.pending_count(),
+            "sourceDigest": head.as_ref().map(|m| &m.source_digest),
+            "retrievalDigest": head.as_ref().map(|m| &m.retrieval_digest),
+            "overlayRevision": wt.overlay_revision(),
+            "pendingOverlayPaths": wt.overlay.pending_count() + wt.pending_watch.overlay.pending_count(),
+            "publishedAtMs": head.as_ref().map(|m| m.published_at_ms),
+            "totalIndexed": self.conn.query_row(
+                "SELECT count(*) FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2",
+                params![h.repository_id,h.worktree_id], |row| row.get::<_, i64>(0),
+            ).map_err(|e| e.to_string())?,
+            "coverage": head.as_ref().and_then(|m| m.coverage.as_ref()),
+            "watchCoverage": wt.watcher.as_ref().map(NativeWorkspaceWatcher::coverage),
+            "uncertainty": generation == 0 || head.as_ref().and_then(|m| m.coverage.as_ref()).is_some_and(|c| c.truncated)
+                || !unresolved_gaps.is_empty() || wt.overlay_revision() != wt.overlay.committed_cursor(),
             "unresolvedGaps": unresolved_gaps,
             "metrics": {
                 "droppedWork": self.dropped_work,
                 "fdCount": fd_count,
                 "restartCount": self.restart_count,
-                "fullGraphHydrations": self.full_graph_hydrations,
+                "fullGraphHydrations": wt.full_graph_hydrations,
+                "walksTotal": wt.walks,
+                "vectorRequestsTotal": wt.vector_requests,
+                "hashedFilesTotal": wt.hashed_files_count,
+                "parseAttemptsTotal": wt.parse_attempts,
                 "parsedFilesTotal": wt.parsed_files_count,
                 "skippedUnchangedTotal": wt.skipped_unchanged_count,
             }
@@ -1859,6 +2043,14 @@ impl IntelligenceEngine {
 
     fn op_recover(&mut self, params: &Value) -> Result<Value, String> {
         let h = self.require_handle(params)?;
+        // Capture losses observed by read-only requests before the recovery
+        // report takes its durable snapshot and the live overlay is reset.
+        if let Some(wt) = self
+            .worktrees
+            .get_mut(&(h.repository_id.clone(), h.worktree_id.clone()))
+        {
+            wt.journal_watch(&mut self.conn, &h, Vec::new(), now_ms(), true)?;
+        }
         let report = recover_worktree(
             &mut self.conn,
             &self.objects_dir,
@@ -1871,6 +2063,8 @@ impl IntelligenceEngine {
             .get_mut(&(h.repository_id.clone(), h.worktree_id.clone()))
         {
             wt.hydrated = false;
+            wt.overlay = WorkspaceOverlay::new();
+            wt.overlay_synced = false;
             wt.indexed_generation = None;
             for g in &report.unresolved_gaps {
                 wt.overlay.add_gap(g);
@@ -1883,31 +2077,51 @@ impl IntelligenceEngine {
     }
 
     fn op_operation_status(&mut self, params: &Value) -> Result<Value, String> {
-        let _h = self.require_handle(params)?;
-        let op_id = params
-            .get("operationId")
-            .and_then(Value::as_str)
+        let h = self.require_handle(params)?;
+        let id = params["operationId"]
+            .as_str()
             .ok_or("Missing operationId")?;
-        Ok(json!({
-            "state": "completed",
-            "operation": self.operations.get(op_id),
-        }))
+        let stored = self
+            .conn
+            .query_row(
+                "SELECT s.method,s.generation,s.cursor,s.updated_at_ms,r.result_json
+             FROM operation_scopes s JOIN request_receipts r USING(operation_id)
+             WHERE s.operation_id=?1 AND s.repository_id=?2 AND s.worktree_id=?3",
+                params![id, h.repository_id, h.worktree_id],
+                |row| {
+                    Ok((
+                        OperationRecord {
+                            operation_id: id.to_owned(),
+                            method: row.get(0)?,
+                            state: "completed".into(),
+                            generation: row.get(1)?,
+                            cursor: u64::try_from(row.get::<_, i64>(2)?)
+                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, -1))?,
+                            updated_at_ms: row.get(3)?,
+                            cancelled: false,
+                        },
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((operation, raw)) = stored {
+            let result: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            return Ok(json!({"state":"completed", "operation":operation, "result":result}));
+        }
+        let key = (h.repository_id, h.worktree_id, id.to_owned());
+        Ok(json!({"state":"completed", "operation":self.operations.get(&key)}))
     }
 
     fn op_cancel(&mut self, params: &Value) -> Result<Value, String> {
         let h = self.require_handle(params)?;
         let mut released_pin = false;
         if let Some(pin_id) = params.get("pinHandle").and_then(Value::as_str) {
-            released_pin = self.release_pin(&h,pin_id);
+            released_pin = self.release_pin(&h, pin_id);
         }
-        if let Some(op_id) = params.get("operationId").and_then(Value::as_str) {
-            if let Some(op) = self.operations.get_mut(op_id) {
-                op.cancelled = true;
-                if op.state == "running" {
-                    op.state = "cancelled".into();
-                }
-            }
-        }
+        // Completed writes and rejected CAS attempts are terminal. Cancelling
+        // a reader releases its pin without rewriting either outcome.
         Ok(json!({
             "state": "completed",
             "releasedPin": released_pin,
@@ -1915,15 +2129,17 @@ impl IntelligenceEngine {
     }
 
     fn release_pin(&mut self, h: &ScopedHandle, pin_id: &str) -> bool {
-        self.pins.get_live(pin_id,now_ms()).is_some_and(|p| p.client_id == h.client_id
-            && p.repository_id == h.repository_id && p.worktree_id == h.worktree_id)
-            && self.pins.release(pin_id)
+        self.pins.get_live(pin_id, now_ms()).is_some_and(|p| {
+            p.client_id == h.client_id
+                && p.repository_id == h.repository_id
+                && p.worktree_id == h.worktree_id
+        }) && self.pins.release(pin_id)
     }
 
     fn op_release(&mut self, params: &Value) -> Result<Value, String> {
         let h = self.require_handle(params)?;
         if let Some(pin_id) = params.get("pinHandle").and_then(Value::as_str) {
-            let released = self.release_pin(&h,pin_id);
+            let released = self.release_pin(&h, pin_id);
             return Ok(json!({"state":"completed","released":released}));
         }
         if let Some(wt) = self
@@ -1949,44 +2165,13 @@ fn ensure_worktree_hydrated(
     repository_id: &str,
     worktree_id: &str,
     wt: &mut WorktreeRuntime,
+    objects_dir: &Path,
+    head: Option<&GenerationManifest>,
 ) -> Result<(), String> {
-    if wt.hydrated {
+    let generation = head.map(|m| m.generation);
+    if wt.hydrated && wt.graph_generation == generation {
         return Ok(());
     }
-    let (committed_cursor, unconsumed) =
-        read_unconsumed_events(conn, repository_id, worktree_id, 50_000)?;
-    let next_seq: u64 = conn
-        .query_row(
-            "SELECT next_seq FROM journal_state WHERE repository_id=?1 AND worktree_id=?2",
-            params![repository_id, worktree_id],
-            |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or(committed_cursor);
-    let gaps = list_unresolved_gaps(conn, repository_id, worktree_id)?;
-
-    let mut overlay = WorkspaceOverlay::new();
-    overlay.commit_through(committed_cursor, &[]);
-    overlay.align_journal(next_seq.saturating_add(1));
-    for ev in unconsumed {
-        overlay.align_journal(ev.seq);
-        overlay.record_event_with_policy(
-            worktree_id,
-            "default",
-            &ev.path,
-            ev.kind,
-            ev.digest,
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-    overlay.align_journal(next_seq.saturating_add(1));
-    for (scope, _) in gaps {
-        overlay.add_gap(&scope);
-    }
-    wt.overlay = overlay;
-
     // Hydrate dependency graph from persisted `worktree_files` so cold `neighbors` / `path` work before reconcile
     let mut stmt = conn
         .prepare(
@@ -1994,27 +2179,32 @@ fn ensure_worktree_hydrated(
              WHERE repository_id=?1 AND worktree_id=?2 ORDER BY path ASC",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![repository_id, worktree_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
+    #[derive(Deserialize)]
+    struct ImportFacts {
+        imports: Vec<String>,
+    }
+    let mut rows = stmt
+        .query(params![repository_id, worktree_id])
         .map_err(|e| e.to_string())?;
-    let mut known_files = BTreeSet::new();
-    let mut file_imports: Vec<(String, Vec<String>)> = Vec::new();
-    for row in rows.flatten() {
-        known_files.insert(row.0.clone());
-        if let Ok(facts) = serde_json::from_str::<ParsedFileFacts>(&row.1) {
-            if !facts.imports.is_empty() {
-                file_imports.push((row.0, facts.imports));
-            }
-        }
+    let mut file_imports = BTreeMap::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let path = row.get(0).map_err(|e| e.to_string())?;
+        let facts: ImportFacts = view::read_facts(row)?;
+        file_imports.insert(path, facts.imports);
     }
+    // Install both layers together. A failed compiler restore must leave the
+    // preceding graph and its generation in sync.
+    let mut imports = ImportIndex::default();
     let mut graph = DependencyGraph::new();
-    for (path, specs) in file_imports {
-        graph.set_file_imports(&path, resolve_file_imports(&path, &specs, &known_files));
-    }
+    imports.update(&mut graph, file_imports, &BTreeSet::new());
+    precise::hydrate(objects_dir, head, &mut graph)?;
+    wt.imports = imports;
     wt.graph = graph;
+    wt.graph_generation = generation;
     wt.hydrated = true;
+    if head.is_some() {
+        wt.full_graph_hydrations += 1;
+    }
     Ok(())
 }
 
@@ -2039,8 +2229,9 @@ fn extract_symbol_probe_tokens(query: &str) -> Vec<(String, bool)> {
         if !seen.insert(lower) {
             continue;
         }
-        let is_comp =
-            raw.chars().any(|c| c.is_ascii_uppercase()) || raw.contains('_') || raw.len() >= 10;
+        let has_upper = raw.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = raw.chars().any(|c| c.is_ascii_lowercase());
+        let is_comp = (has_upper && has_lower) || raw.contains('_') || raw.contains('$');
         if is_comp {
             compound.push((raw.to_string(), true));
         } else {
@@ -2060,7 +2251,9 @@ fn extract_symbol_probe_tokens(query: &str) -> Vec<(String, bool)> {
         if i + 2 < words_in_order.len() {
             let joined3 = format!(
                 "{}{}{}",
-                words_in_order[i], words_in_order[i + 1], words_in_order[i + 2]
+                words_in_order[i],
+                words_in_order[i + 1],
+                words_in_order[i + 2]
             );
             let lower = joined3.to_ascii_lowercase();
             if joined3.len() >= 9 && joined3.len() <= 64 && seen.insert(lower) {
@@ -2075,68 +2268,89 @@ fn extract_symbol_probe_tokens(query: &str) -> Vec<(String, bool)> {
     compound
 }
 
-fn matches_exclude_rules(rel_path: &str, rules: &[String]) -> bool {
-    let normalized = rel_path.trim_matches('/');
-    let mut excluded = false;
-    for raw_rule in rules {
-        let (negated, pat_raw) = if let Some(rest) = raw_rule.strip_prefix('!') {
-            (true, rest.trim())
-        } else {
-            (false, raw_rule.as_str())
-        };
-        if pat_raw.is_empty() {
-            continue;
-        }
-        let matched = if pat_raw == "/*" || pat_raw == "*" || pat_raw == "**" {
-            true
-        } else {
-            let anchored = pat_raw.starts_with('/');
-            let clean = pat_raw.trim_matches('/');
-            if clean.is_empty() {
-                false
-            } else if anchored || clean.contains('/') {
-                normalized == clean || normalized.starts_with(&format!("{clean}/"))
-            } else {
-                normalized.split('/').any(|seg| seg == clean)
-            }
-        };
-        if matched {
-            excluded = !negated;
-        }
-    }
-    excluded
+struct RequestReceipt<'a> {
+    request: Option<(String, String)>,
+    handle: &'a ScopedHandle,
+    method: &'a str,
 }
 
-struct RequestReceipt(Option<(String, String)>);
-
-impl RequestReceipt {
-    fn new(h: &ScopedHandle, method: &str, params: &Value) -> Result<Self, String> {
+impl<'a> RequestReceipt<'a> {
+    fn new(h: &'a ScopedHandle, method: &'a str, params: &Value) -> Result<Self, String> {
         let Some(id) = params.get("operationId").and_then(Value::as_str) else {
-            return Ok(Self(None));
+            return Ok(Self {
+                request: None,
+                handle: h,
+                method,
+            });
         };
         let mut payload = params.clone();
         payload.as_object_mut().unwrap().remove("handle");
-        let identity = serde_json::to_vec(&(method, &h.canonical_root, &h.repository_id, &h.worktree_id, payload))
-            .map_err(|e| e.to_string())?;
-        Ok(Self(Some((id.into(), content_sha256(&identity)))))
+        let identity = serde_json::to_vec(&(
+            method,
+            &h.canonical_root,
+            &h.repository_id,
+            &h.worktree_id,
+            payload,
+        ))
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            request: Some((id.into(), content_sha256(&identity))),
+            handle: h,
+            method,
+        })
     }
 
     fn replay(&self, conn: &Connection) -> Result<Option<Value>, String> {
-        let Some((id, hash)) = &self.0 else { return Ok(None) };
-        let row: Option<(String,String)> = conn.query_row(
-            "SELECT request_hash,result_json FROM request_receipts WHERE operation_id=?1", [id],
-            |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
-        let Some((saved,result)) = row else { return Ok(None) };
+        let Some((id, hash)) = &self.request else {
+            return Ok(None);
+        };
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT request_hash,result_json FROM request_receipts WHERE operation_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((saved, result)) = row else {
+            return Ok(None);
+        };
         if saved != *hash {
             return Err("operationId reused with different request".into());
         }
-        serde_json::from_str(&result).map(Some).map_err(|e| e.to_string())
+        serde_json::from_str(&result)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
-    fn persist(&self, conn: &Connection, result: &Value) -> Result<(), String> {
-        if let Some((id, hash)) = &self.0 {
-            conn.execute("INSERT INTO request_receipts VALUES (?1, ?2, ?3)",
-                params![id,hash,result.to_string()]).map_err(|e| e.to_string())?;
+    fn persist(
+        &self,
+        conn: &rusqlite::Transaction<'_>,
+        result: &Value,
+        generation: i64,
+        cursor: u64,
+    ) -> Result<(), String> {
+        if let Some((id, hash)) = &self.request {
+            conn.execute(
+                "INSERT INTO request_receipts VALUES (?1, ?2, ?3)",
+                params![id, hash, result.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+            let cursor =
+                i64::try_from(cursor).map_err(|_| "Journal cursor exceeds SQLite integer range")?;
+            conn.execute(
+                "INSERT INTO operation_scopes VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    self.handle.repository_id,
+                    self.handle.worktree_id,
+                    self.method,
+                    generation,
+                    cursor,
+                    now_ms()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -2158,7 +2372,9 @@ fn checked_path(root: &Path, path: &str) -> Result<PathBuf, String> {
         return Err("Invalid workspace path".into());
     }
     for part in path.split('/') {
-        if matches!(part, "" | "." | "..") { return Err("Invalid workspace component".into()); }
+        if matches!(part, "" | "." | "..") {
+            return Err("Invalid workspace component".into());
+        }
         abs.push(part);
         if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink()) {
             return Err("Workspace symlink refused".into());
@@ -2200,8 +2416,28 @@ fn checked_path_with_dir_cache(
     Ok(abs)
 }
 
-pub(crate) fn walk_eligible_files(root: &Path, matcher: &IgnoreMatcher) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
+fn eligible_size(path: &str, size: u64) -> bool {
+    let ext = path
+        .rsplit_once('.')
+        .map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_str() {
+        "uasset" | "umap" | "assets" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tiff" | "tif"
+        | "webp" | "ico" | "svg" | "dds" | "tga" | "psd" | "exr" | "hdr" | "mp3" | "wav"
+        | "ogg" | "flac" | "aac" | "m4a" | "wma" | "opus" | "mp4" | "mov" | "avi" | "mkv"
+        | "webm" | "wmv" | "flv" | "anim" | "controller" | "mat" | "cub" | "physicmaterial"
+        | "class" | "jar" | "war" | "dll" | "lib" | "exe" | "so" | "dylib" | "o" | "a" | "zip"
+        | "tar" | "gz" | "rar" | "7z" | "bz2" | "xz" | "dmg" | "iso" | "pkg" | "deb" | "rpm"
+        | "pdf" | "docx" | "xlsx" | "pptx" | "epub" | "sqlite" | "db" | "bin" | "dat" => false,
+        _ => size <= 500_000,
+    }
+}
+
+pub(crate) fn walk_eligible_files(
+    root: &Path,
+    matcher: &IgnoreMatcher,
+    max_files: usize,
+) -> Result<(Vec<String>, FileCoverage), String> {
+    let mut all = Vec::new();
     let canon = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut stack = vec![canon.clone()];
     while let Some(dir) = stack.pop() {
@@ -2215,31 +2451,63 @@ pub(crate) fn walk_eligible_files(root: &Path, matcher: &IgnoreMatcher) -> Resul
             let Some(rel) = crate::watch::normalize_under_root(&canon, &p) else {
                 continue;
             };
-            if matcher.is_excluded(&rel) {
+            if matcher.excluded_entry(&rel, meta.is_dir()) {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(p);
-            } else if meta.is_file() {
-                out.push(rel);
+            } else if meta.is_file() && eligible_size(&rel, meta.len()) {
+                all.push(rel);
             }
         }
     }
-    out.sort();
-    Ok(out)
+    all.sort();
+    if all.len() <= max_files {
+        return Ok((
+            all,
+            FileCoverage {
+                max_files,
+                skipped_files: 0,
+                skipped_prefixes: vec![],
+                truncated: false,
+            },
+        ));
+    }
+    let count = all.len();
+    let mut buckets = BTreeMap::<String, std::collections::VecDeque<String>>::new();
+    for file in all {
+        let prefix = file
+            .split_once('/')
+            .map_or("<root>", |(prefix, _)| prefix)
+            .to_owned();
+        buckets.entry(prefix).or_default().push_back(file);
+    }
+    let mut selected = Vec::with_capacity(max_files);
+    while selected.len() < max_files {
+        buckets.retain(|_, files| {
+            if selected.len() < max_files {
+                if let Some(file) = files.pop_front() {
+                    selected.push(file);
+                }
+            }
+            !files.is_empty()
+        });
+    }
+    let skipped_prefixes = buckets.into_keys().collect();
+    let skipped_files = count - selected.len();
+    let coverage = FileCoverage {
+        max_files,
+        skipped_files,
+        skipped_prefixes,
+        truncated: skipped_files > 0,
+    };
+    Ok((selected, coverage))
 }
 
-fn resolve_file_imports(
-    from_path: &str,
-    specifiers: &[String],
-    known_files: &BTreeSet<String>,
-) -> Vec<String> {
-    let parent = from_path
-        .rsplit_once('/')
-        .map(|(p, _)| p)
-        .unwrap_or("");
-    let mut resolved = Vec::new();
-    for spec in specifiers {
+fn import_candidates(from_path: &str, specifiers: &[String]) -> Vec<Vec<String>> {
+    let parent = from_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let mut probes = Vec::new();
+    'specifier: for spec in specifiers {
         if !spec.starts_with('.') {
             continue;
         }
@@ -2252,7 +2520,9 @@ fn resolve_file_imports(
             match seg {
                 "." | "" => {}
                 ".." => {
-                    parts.pop();
+                    if parts.pop().is_none() {
+                        continue 'specifier;
+                    }
                 }
                 other => parts.push(other),
             }
@@ -2286,14 +2556,9 @@ fn resolve_file_imports(
             format!("{base}/index.js"),
             format!("{base}/mod.rs"),
         ]);
-        for cand in candidates {
-            if known_files.contains(&cand) {
-                resolved.push(cand);
-                break;
-            }
-        }
+        probes.push(candidates);
     }
-    resolved
+    probes
 }
 
 fn compute_worktree_source_digest(
@@ -2307,17 +2572,21 @@ fn compute_worktree_source_digest(
              WHERE repository_id=?1 AND worktree_id=?2 ORDER BY path ASC",
         )
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![repository_id, worktree_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
+    let mut rows = stmt
+        .query(params![repository_id, worktree_id])
         .map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
-    for r in rows {
-        let (p, sha) = r.map_err(|e| e.to_string())?;
-        h.update(p.as_bytes());
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        // Stream SQLite's borrowed bytes in the same canonical path order.
+        let bytes = |column: usize| {
+            row.get_ref(column)
+                .map_err(|e| e.to_string())?
+                .as_bytes()
+                .map_err(|e| e.to_string())
+        };
+        h.update(bytes(0)?);
         h.update(b"=");
-        h.update(sha.as_bytes());
+        h.update(bytes(1)?);
         h.update(b"\n");
     }
     let bytes = h.finalize();
@@ -2364,55 +2633,131 @@ mod tests {
         let b = root.join("b.ts");
         std::fs::write(&a, "export function alpha() {}").unwrap();
         std::fs::write(&b, "export function bravo() {}").unwrap();
-        let canon = std::fs::canonicalize(&root).unwrap().to_string_lossy().into_owned();
+        let canon = std::fs::canonicalize(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let open = || {
             let mut engine = IntelligenceEngine::open(&state).unwrap();
             let handle = engine.issue_scoped_handle("cli", &canon, "repo", "tree", 60_000);
-            (engine,handle.handle_id)
+            (engine, handle.handle_id)
         };
-        let (mut engine,handle) = open();
+        let (mut engine, handle) = open();
         let initial = json!({"handle":handle,"operationId":"initial"});
         let first = engine.op_reconcile(&initial).unwrap();
         let old_mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
         std::fs::write(&a, "export function delta() {}").unwrap();
-        std::fs::File::options().write(true).open(&a).unwrap().set_modified(old_mtime).unwrap();
-        std::fs::write(&b, "import { delta } from './a';\nexport function bravo() { delta(); }").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::write(
+            &b,
+            "import { delta } from './a';\nexport function bravo() { delta(); }",
+        )
+        .unwrap();
         let changes = json!({"handle":handle,"operationId":"dirty","changes":[{"path":"a.ts"},{"path":"b.ts"}]});
         let receipt = engine.op_apply_mutations(&changes).unwrap();
         assert_eq!(receipt, engine.op_apply_mutations(&changes).unwrap());
-        assert!(engine.op_apply_mutations(&json!({"handle":handle,"operationId":"dirty","changes":[]})).is_err());
-        let result = engine.op_reconcile(&json!({"handle":handle,"expectedEpoch":99})).unwrap();
+        assert!(engine
+            .op_apply_mutations(&json!({"handle":handle,"operationId":"dirty","changes":[]}))
+            .is_err());
+        let result = engine
+            .op_reconcile(&json!({"handle":handle,"expectedEpoch":99}))
+            .unwrap();
         assert_eq!(result["state"], "conflict");
-        assert_eq!(engine.op_reconcile(&initial).unwrap(),first);
-        assert!(engine.op_reconcile(&json!({"handle":handle,"operationId":"initial","expectedEpoch":99})).is_err());
-        let graph = || engine.worktrees.get(&("repo".into(),"tree".into())).unwrap();
+        assert_eq!(engine.op_reconcile(&initial).unwrap(), first);
+        assert!(engine
+            .op_reconcile(&json!({"handle":handle,"operationId":"initial","expectedEpoch":99}))
+            .is_err());
+        let graph = || {
+            engine
+                .worktrees
+                .get(&("repo".into(), "tree".into()))
+                .unwrap()
+        };
         assert!(graph().graph.outgoing("b.ts").is_empty());
-        assert_eq!(graph().parsed_files_count,2);
-        assert!(search_lexical(&engine.conn,"repo","tree","delta",5).unwrap().is_empty());
-        assert_eq!(search_lexical(&engine.conn,"repo","tree","alpha",5).unwrap().len(),1);
-        assert_eq!(read_head_manifest(&engine.conn,"repo","tree").unwrap().unwrap().generation,1);
+        assert_eq!(graph().parsed_files_count, 2);
+        assert_eq!(graph().parse_attempts, 4);
+        assert!(search_lexical(&engine.conn, "repo", "tree", "delta", 5)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            search_lexical(&engine.conn, "repo", "tree", "alpha", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            read_head_manifest(&engine.conn, "repo", "tree")
+                .unwrap()
+                .unwrap()
+                .generation,
+            1
+        );
         engine.conn.execute_batch("CREATE TRIGGER fail_publish BEFORE INSERT ON worktree_heads BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
         assert!(engine.op_reconcile(&json!({"handle":handle})).is_err());
-        assert!(search_lexical(&engine.conn,"repo","tree","delta",5).unwrap().is_empty());
-        engine.conn.execute_batch("DROP TRIGGER fail_publish").unwrap();
+        assert!(search_lexical(&engine.conn, "repo", "tree", "delta", 5)
+            .unwrap()
+            .is_empty());
+        engine
+            .conn
+            .execute_batch("DROP TRIGGER fail_publish")
+            .unwrap();
         let updated = engine.op_reconcile(&json!({"handle":handle})).unwrap();
-        assert_eq!(updated["filesHashed"],2);
-        assert_eq!(updated["filesParsed"],2);
-        std::fs::write(&b, "import { delta } from './a';\nexport const other = delta();").unwrap();
-        let inc = engine.op_reconcile(&json!({"handle":handle})).unwrap();
-        assert_eq!(inc["filesHashed"],1);
-        assert_eq!(engine.op_query(&json!({"handle":handle,"mode":"neighbors","target":"b.ts"})).unwrap()["outgoing"],json!(["a.ts"]));
+        assert_eq!(updated["filesHashed"], 2);
+        assert_eq!(updated["filesParsed"], 2);
+        std::fs::write(
+            &b,
+            "import { delta } from './a';\nexport const other = delta();",
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let inc = loop {
+            let res = engine.op_reconcile(&json!({"handle":handle})).unwrap();
+            if res["noOp"] != true || std::time::Instant::now() >= deadline {
+                break res;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(inc["filesHashed"], 1);
+        assert_eq!(
+            engine
+                .op_query(&json!({"handle":handle,"mode":"neighbors","target":"b.ts"}))
+                .unwrap()["outgoing"],
+            json!(["a.ts"])
+        );
         drop(engine);
-        std::fs::write(root.join("removed.ts"),"export const temporary = 1;").unwrap();
-        let (mut engine,handle) = open();
-        assert_eq!(engine.op_reconcile(&json!({"handle":handle,"operationId":"initial"})).unwrap(),first);
-        assert_eq!(engine.op_reconcile(&json!({"handle":handle})).unwrap()["filesHashed"],3);
-        assert_eq!(engine.op_query(&json!({"handle":handle,"mode":"neighbors","target":"b.ts"})).unwrap()["outgoing"],json!(["a.ts"]));
+        std::fs::write(root.join("removed.ts"), "export const temporary = 1;").unwrap();
+        let (mut engine, handle) = open();
+        assert_eq!(
+            engine
+                .op_reconcile(&json!({"handle":handle,"operationId":"initial"}))
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            engine.op_reconcile(&json!({"handle":handle})).unwrap()["filesHashed"],
+            3
+        );
+        assert_eq!(
+            engine
+                .op_query(&json!({"handle":handle,"mode":"neighbors","target":"b.ts"}))
+                .unwrap()["outgoing"],
+            json!(["a.ts"])
+        );
         drop(engine);
         std::fs::remove_file(root.join("removed.ts")).unwrap();
-        let (mut engine,handle) = open();
-        assert_eq!(engine.op_reconcile(&json!({"handle":handle})).unwrap()["filesHashed"],2);
-        assert!(search_lexical(&engine.conn,"repo","tree","temporary",5).unwrap().is_empty());
+        let (mut engine, handle) = open();
+        assert_eq!(
+            engine.op_reconcile(&json!({"handle":handle})).unwrap()["filesHashed"],
+            2
+        );
+        assert!(search_lexical(&engine.conn, "repo", "tree", "temporary", 5)
+            .unwrap()
+            .is_empty());
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2442,8 +2787,14 @@ mod tests {
         )
         .unwrap();
 
-        let canon1 = std::fs::canonicalize(&ws1).unwrap().to_string_lossy().to_string();
-        let canon2 = std::fs::canonicalize(&ws2).unwrap().to_string_lossy().to_string();
+        let canon1 = std::fs::canonicalize(&ws1)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let canon2 = std::fs::canonicalize(&ws2)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         let mut engine = IntelligenceEngine::open(&state).unwrap();
         let h1 = engine.issue_scoped_handle("cli-1", &canon1, "repo-1", "wt-1", 60_000);
@@ -2502,7 +2853,8 @@ mod tests {
             .unwrap();
         assert_eq!(inc["filesHashed"], 1);
         assert_eq!(inc["filesParsed"], 1);
-        let closure: Vec<String> = serde_json::from_value(inc["invalidatedClosure"].clone()).unwrap();
+        let closure: Vec<String> =
+            serde_json::from_value(inc["invalidatedClosure"].clone()).unwrap();
         assert!(closure.contains(&"src/alpha.ts".to_string()));
         assert!(closure.contains(&"src/beta.ts".to_string()));
 
@@ -2571,7 +2923,8 @@ mod tests {
 
     #[test]
     fn cold_restart_masks_offline_deletes_marks_uncertainty_and_preserves_multiline_esm_edges() {
-        let dir = std::env::temp_dir().join(format!("openbuff-cold-restart-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("openbuff-cold-restart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
         let state = dir.join("state");
@@ -2592,7 +2945,10 @@ mod tests {
         )
         .unwrap();
 
-        let canon = std::fs::canonicalize(&ws).unwrap().to_string_lossy().to_string();
+        let canon = std::fs::canonicalize(&ws)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         // Phase 1: Index initial generation and verify multi-line ESM import + class method symbol
         {

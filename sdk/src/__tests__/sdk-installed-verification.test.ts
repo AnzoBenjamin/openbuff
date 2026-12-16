@@ -8,10 +8,25 @@ import { join, resolve } from 'node:path'
 import {
   assertDeclaredSdkTypeImports, assertInstalledSdkGraph, prefetchLockedNpmCache, seedLockedNpmCache, validateSdkInstallLock,
 } from '../../scripts/sdk-install-lock'
-import { sdkProbeEnvironment, sdkProbeRunner } from '../../scripts/sdk-candidate-probes'
+import { docs, sdkPackFilename, sdkProbeEnvironment, sdkProbeRunner } from '../../scripts/sdk-candidate-probes'
 import { lockedNpmCiArgs, sdkNodeInCleanNamespace } from '../../scripts/verify-installed'
 
 import type { InstallLockInput } from '../../scripts/sdk-install-lock'
+
+test('SDK packaging agrees on both README files and one npm 11 or 12 archive', () => {
+  const manifest = JSON.parse(readFileSync(resolve(import.meta.dirname, '../../package.json'), 'utf8'))
+  for (const file of ['README.md', 'README.zh-CN.md']) {
+    expect(manifest.files).toContain(file)
+    expect(docs).toContain(file)
+  }
+  const entry = { name: '@openbuff/sdk', filename: 'openbuff-sdk-0.11.0.tgz' }
+  expect(sdkPackFilename([entry])).toBe(entry.filename)
+  expect(sdkPackFilename({ '@openbuff/sdk': entry })).toBe(entry.filename)
+  for (const invalid of [
+    [], [entry, entry], null, { other: entry }, { '@openbuff/sdk': entry, other: entry },
+    [{ ...entry, name: 'other' }], [{ ...entry, filename: '../openbuff-sdk-0.11.0.tgz' }],
+  ]) expect(() => sdkPackFilename(invalid)).toThrow()
+})
 
 const registry = 'https://registry.npmjs.org'
 const sri = (bytes: Buffer) => 'sha512-' + createHash('sha512').update(bytes).digest('base64')

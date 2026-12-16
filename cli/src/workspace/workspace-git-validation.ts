@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { realpath } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 
 import { planExecutionClaimSchema, planExecutionProofSchema } from '@codebuff/common/types/plan-execution-proof'
@@ -95,7 +96,11 @@ export async function stagedValidation(
   checkout: { root: string; workspaceIdentity: string }, head: string | null,
   paths: readonly string[], staged: ReadonlyMap<string, string>, readBlob: (oid: string) => Promise<Buffer>,
 ): Promise<WorkspaceGitValidation> {
-  if (!evidence || evidence.root !== checkout.root) return 'unavailable'
+  if (!evidence) return 'unavailable'
+  const evidenceRoot = evidence.root === checkout.root
+    ? evidence.root
+    : await realpath(evidence.root).catch(() => undefined)
+  if (evidenceRoot !== checkout.root) return 'unavailable'
   const { files, plan } = evidence
   if (plan && plan.workspaceIdentity !== checkout.workspaceIdentity) return 'unavailable'
   if (plan && plan.comparisonBasis !== (head ?? 'unborn')) return 'stale'

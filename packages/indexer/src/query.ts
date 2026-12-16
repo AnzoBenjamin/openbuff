@@ -8,7 +8,7 @@ import type {
   RelatedFile,
 } from './types'
 
-import { MAX_INDEX_AGE_MS, getIndexReconciledAt } from './index-store'
+import { getIndexReconciledAt, isIndexStale } from './index-store'
 import { getPageRankAdjacency, personalizedPageRank } from './pagerank'
 import {
   createPostingQueryContext,
@@ -164,8 +164,10 @@ export function queryIndex(
   query: string,
   options: QueryOptions = {},
   maskedPaths?: ReadonlySet<string>,
+  // Only the live manager can attest watcher coverage and pending work.
+  stale = index.freshness === 'dirty' || index.freshness === 'unverified' || isIndexStale(index),
 ): QueryIndexResult[] {
-  if (!maskedPaths?.size) return rankIndex(index, query, options)
+  if (!maskedPaths?.size) return rankIndex(index, query, options, stale)
   // Each path appears at most once. Allow space for masked hits before
   // applying the caller's limit, including in graph and command modes.
   const limit = options.limit ?? 20
@@ -173,6 +175,7 @@ export function queryIndex(
     index,
     query,
     { ...options, limit: limit + maskedPaths.size },
+    stale,
     maskedPaths,
   )
     .filter((result) => !maskedPaths.has(result.path))
@@ -193,6 +196,7 @@ function rankIndex(
   index: MetadataIndex,
   query: string,
   options: QueryOptions,
+  stale: boolean,
   maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   const { limit = 20, fileTypes, mode = 'search', pathPrefixes } = options
@@ -233,30 +237,14 @@ function rankIndex(
       pathPrefixes,
     ).slice(0, limit)
   }
-  if (mode === 'explain') {
-    return querySearch(
-      index,
-      adjacency,
-      tokens,
-      fileTypes,
-      limit,
-      true,
-      commandIntent,
-      lexicalWeights,
-      pathPrefixes,
-      options.pageRankWeight,
-      options.linearRanker,
-      false,
-      maskedPaths,
-    )
-  }
   return querySearch(
     index,
     adjacency,
     tokens,
     fileTypes,
     limit,
-    mode === 'commands',
+    mode === 'explain' || mode === 'commands',
+    stale,
     commandIntent,
     lexicalWeights,
     pathPrefixes,
@@ -264,6 +252,7 @@ function rankIndex(
     options.linearRanker,
     mode === 'commands',
     maskedPaths,
+    commandIntent ? [] : query.match(/[A-Za-z_$][\w$]*/g)?.slice(0, 20),
   )
 }
 
@@ -307,6 +296,7 @@ function querySearch(
   fileTypes: string[] | undefined,
   limit: number,
   explain: boolean,
+  stale: boolean,
   commandIntent: boolean,
   lexicalWeights: Required<LexicalWeights>,
   pathPrefixes?: string[],
@@ -314,6 +304,7 @@ function querySearch(
   linearRanker?: LinearRankerWeights | 'fixed',
   exactMode = false,
   maskedPaths?: ReadonlySet<string>,
+  identifiers: string[] = [],
 ): QueryIndexResult[] {
   if (tokens.length === 0) {
     const results = Object.values(index.files)
@@ -339,6 +330,15 @@ function querySearch(
   const directResults = new Map<string, QueryIndexResult>()
   const postingContext = createPostingQueryContext(index)
   const idf = computeIdfForTokens(index, tokens, postingContext)
+  // Token expansion is useful for recall, but loses the distinction between a
+  // named definition and scattered matches of its component words.
+  const exactSymbols = new Map<string, number>()
+  for (const name of identifiers) {
+    const parts = tokenizeQuery(name)
+    if (parts.length < 2 || !parts.every(part => tokens.includes(part))) continue
+    const weight = parts.reduce((sum, part) => sum + (idf?.get(part) ?? 1), 0)
+    exactSymbols.set(name, 8 * lexicalWeights.symbol * weight)
+  }
   const candidates = commandIntent
     ? null
     : getPostingCandidates(
@@ -360,7 +360,7 @@ function querySearch(
     if (!matchesFileType(file, fileTypes)) continue
     if (!pathMatchesPrefixes(file.path, pathPrefixes)) continue
 
-    const result = scoreFile(file, tokens, idf, commandIntent, lexicalWeights)
+    const result = scoreFile(file, tokens, idf, commandIntent, lexicalWeights, exactSymbols)
     if (result.score > 0) {
       directResults.set(file.path, result)
     }
@@ -403,7 +403,6 @@ function querySearch(
   }
 
   const indexAgeMs = Date.now() - getIndexReconciledAt(index)
-  const stale = indexAgeMs > MAX_INDEX_AGE_MS
   const activeRanker =
     linearRanker && linearRanker !== 'fixed' && validateLinearRankerWeights(linearRanker)
       ? linearRanker
@@ -603,8 +602,12 @@ function scoreFile(
   idf: Map<string, number> | undefined,
   commandIntent: boolean,
   lexicalWeights: Required<LexicalWeights>,
+  exactSymbols?: ReadonlyMap<string, number>,
 ): QueryIndexResult {
   let score = 0
+  if (exactSymbols?.size) {
+    for (const symbol of file.symbols) score = Math.max(score, exactSymbols.get(symbol) ?? 0)
+  }
   const matchedOn = new Set<QueryIndexResult['matchedOn'][number]>()
   const chunkScores = new Map<
     string,
@@ -1420,9 +1423,7 @@ function explainResult(
   const related = result.relatedFiles?.length
     ? ` Related files: ${result.relatedFiles.map((item) => `${item.path} (${item.reason}${item.via ? ` via ${item.via}` : ''})`).join('; ')}.`
     : ''
-  // Staleness note (M7.2): surfaced only in `mode: 'explain'` so the CLI can
-  // report when an index is older than the freshness window (MAX_INDEX_AGE_MS).
-  // Appended — never replaces — so existing explain rendering is preserved.
+  // Age is informational. Freshness also depends on live coverage and edits.
   const age = staleness
     ? ` Index age: ${Math.max(0, Math.round(staleness.ageMs / 1000))}s (${staleness.stale ? 'stale' : 'fresh'}).`
     : ''

@@ -285,3 +285,46 @@ renderTest(
     }
   },
 )
+
+renderTest(
+  'a refused edit on a still-queued item surfaces storage refusal instead of claiming dequeue',
+  async () => {
+    const { testRender } = await import('@opentui/react/test-utils')
+    const item: QueuedMessage = {
+      id: 'queued-1',
+      content: 'Original review',
+      attachments: [attachment],
+      agentMode: 'PLAN',
+    }
+    const setup = await testRender(
+      <QueueScreen
+        queuedMessages={[item]}
+        queuePaused={true}
+        queueError="Private review prompt could not be saved."
+        updateQueuedMessage={() => false}
+        removeQueuedMessage={() => undefined}
+        moveQueuedMessage={() => false}
+        undoQueueRemoval={() => 0}
+        queueRemovalCount={0}
+        cancelQueuedMessages={() => []}
+        pauseQueue={() => {}}
+        resumeQueue={() => {}}
+        onClose={() => {}}
+        onRestore={() => false}
+      />,
+      { width: 80, height: 18 },
+    )
+    try {
+      await React.act(async () => setup.mockInput.pressKey('e'))
+      await setup.renderOnce()
+      await React.act(async () => setup.mockInput.pressEnter())
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain(
+        'Private review prompt could not be saved.',
+      )
+      expect(setup.captureCharFrame()).not.toContain('no longer queued')
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+    }
+  },
+)

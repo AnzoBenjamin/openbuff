@@ -4,7 +4,8 @@
 //!   events during walk, adding new subdirectories before traversing them,
 //!   pairing provable `IN_MOVED_FROM` / `IN_MOVED_TO` renames, and recording
 //!   durable gaps on overflow (`IN_Q_OVERFLOW`) or watch exhaustion (`ENOSPC`).
-//! - Portable snapshot watcher on non-Linux hosts with explicit capability flag.
+//! - Recursive macOS FSEvents and Windows ReadDirectoryChangesW subscriptions.
+//!   Portable snapshots explicitly report a gap when native coverage is unavailable.
 //! - Zero timer-driven content work when watched scopes are healthy.
 
 use crate::overlay::WatchEventKind;
@@ -12,6 +13,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+
+#[cfg(any(test, not(target_os = "linux")))]
+mod recursive;
+#[cfg(test)]
+mod recursive_tests;
+mod rules;
+mod sweep;
+pub(crate) use rules::control as is_ignore_file;
+
+enum Backend {
+    #[cfg(target_os = "linux")]
+    Inotify,
+    #[cfg(any(test, not(target_os = "linux")))]
+    Recursive(Box<dyn recursive::Producer>),
+    #[cfg(any(test, not(target_os = "linux")))]
+    Snapshot,
+}
 
 pub const DEFAULT_POLICY_EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -23,8 +41,15 @@ pub const DEFAULT_POLICY_EXCLUDED_DIRS: &[&str] = &[
     ".turbo",
     ".codebuff-index",
     ".openbuff",
+    ".bun-install",
+    ".nuxt",
+    ".output",
+    ".cache",
+    ".omx",
+    "tmp",
+    ".tmp",
+    "out",
     "coverage",
-    "debug",
 ];
 
 pub fn is_mandatory_sensitive_or_operational_path(rel_path: &str) -> bool {
@@ -44,7 +69,58 @@ pub fn is_mandatory_sensitive_or_operational_path(rel_path: &str) -> bool {
     {
         return true;
     }
-        if lower.ends_with(".pem")
+    let portable = normalized.to_ascii_lowercase();
+    let parent = portable.rsplit('/').nth(1).unwrap_or("");
+    if matches!(
+        lower.as_str(),
+        ".htpasswd"
+            | "credentials"
+            | "auth.json"
+            | ".pypirc"
+            | "terraform.tfvars"
+            | ".terraformrc"
+            | ".git-credentials"
+            | ".pgpass"
+            | ".s3cfg"
+            | ".s3credentials"
+            | ".envrc"
+            | ".wgetrc"
+            | ".my.cnf"
+            | ".netrc.bak"
+            | "kubeconfig"
+    ) || [
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        "_credentials",
+        ".kubeconfig",
+        ".tfstate",
+        ".tfstate.backup",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+        || (lower.contains("credentials")
+            && [".json", ".yaml", ".yml"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix)))
+        || (matches!(lower.as_str(), "hosts.yml" | "hosts.yaml")
+            && portable.split('/').any(|part| part == "gh"))
+        || (lower == "config" && matches!(parent, ".kube" | ".aws"))
+        || (lower == "config.json" && parent == ".docker")
+        || ((lower.starts_with("id_dsa") || lower.starts_with("id_ecdsa"))
+            && !lower.ends_with(".pub"))
+        || normalized == ".agents/sessions"
+        || normalized.starts_with(".agents/sessions/")
+        || (portable.starts_with("debug/")
+            && (lower.ends_with(".jsonl") || lower.contains(".jsonl.") || lower.contains(".log.")))
+        || (normalized.starts_with("evals/buffbench/")
+            && lower.contains("-base2-lite-error-")
+            && lower.ends_with(".json"))
+        || lower.ends_with(".sqlite-journal")
+        || lower.ends_with(".sqlite3-journal")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
@@ -55,26 +131,29 @@ pub fn is_mandatory_sensitive_or_operational_path(rel_path: &str) -> bool {
         || lower.ends_with("-shm")
         || lower.ends_with(".log")
         || lower.ends_with(".tsbuildinfo")
-        || (normalized.starts_with(".agents/sessions/")
-            && (lower == "events.jsonl" || lower == "state.json"))
     {
         return true;
     }
     false
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IgnoreMatcher {
+    rules: std::sync::Arc<rules::Rules>,
     excluded_names: BTreeSet<String>,
     excluded_prefixes: Vec<String>,
-    #[serde(default)]
     excluded_globs: Vec<String>,
     policy_hash: String,
 }
 
 impl Default for IgnoreMatcher {
     fn default() -> Self {
-        Self::new(DEFAULT_POLICY_EXCLUDED_DIRS.iter().map(|s| (*s).to_string()), [])
+        Self::new(
+            DEFAULT_POLICY_EXCLUDED_DIRS
+                .iter()
+                .map(|s| (*s).to_string()),
+            [],
+        )
     }
 }
 
@@ -174,83 +253,12 @@ impl IgnoreMatcher {
         }
         let policy_hash = format!("sha256:{}", hex_lower(&hasher.finalize()));
         Self {
+            rules: Default::default(),
             excluded_names,
             excluded_prefixes,
             excluded_globs,
             policy_hash,
         }
-    }
-
-    pub fn from_workspace_root(root: &Path) -> Self {
-        let mut names: BTreeSet<String> = DEFAULT_POLICY_EXCLUDED_DIRS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let mut prefixes = Vec::new();
-        let mut globs = Vec::new();
-        if let Ok(gitignore) = std::fs::read_to_string(root.join(".gitignore")) {
-            for raw in gitignore.lines() {
-                let line = raw.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                    continue;
-                }
-                let anchored = line.starts_with('/');
-                let clean = line.trim_matches('/');
-                if clean.is_empty() {
-                    continue;
-                }
-                if clean.contains('*') || clean.contains('?') {
-                    if anchored {
-                        globs.push(format!("/{clean}"));
-                    } else {
-                        globs.push(clean.to_string());
-                    }
-                } else if anchored || clean.contains('/') {
-                    prefixes.push(clean.to_string());
-                } else {
-                    names.insert(clean.to_string());
-                }
-            }
-        }
-        // Also honor 1-level package `.gitignore` files (e.g., `cli/.gitignore` -> `cli/bin`)
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let sub_name = entry.file_name();
-                let Some(sub_str) = sub_name.to_str() else {
-                    continue;
-                };
-                if names.contains(sub_str) {
-                    continue;
-                }
-                if let Ok(sub_gi) = std::fs::read_to_string(entry.path().join(".gitignore")) {
-                    for raw in sub_gi.lines() {
-                        let line = raw.trim();
-                        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                            continue;
-                        }
-                        let anchored = line.starts_with('/');
-                        let clean = line.trim_matches('/');
-                        if clean.is_empty() {
-                            continue;
-                        }
-                        if clean.contains('*') || clean.contains('?') {
-                            if anchored || clean.contains('/') {
-                                globs.push(format!("/{sub_str}/{clean}"));
-                            } else {
-                                globs.push(format!("/{sub_str}/**/{clean}"));
-                                globs.push(format!("/{sub_str}/{clean}"));
-                            }
-                        } else {
-                            prefixes.push(format!("{sub_str}/{clean}"));
-                        }
-                    }
-                }
-            }
-        }
-        Self::new_with_globs(names, prefixes, globs)
     }
 
     pub fn policy_hash(&self) -> &str {
@@ -262,7 +270,9 @@ impl IgnoreMatcher {
         if normalized.is_empty() {
             return false;
         }
-        if is_mandatory_sensitive_or_operational_path(normalized) {
+        if is_mandatory_sensitive_or_operational_path(normalized)
+            || self.rules.excluded(normalized, false)
+        {
             return true;
         }
         for part in normalized.split('/') {
@@ -352,7 +362,36 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Native workspace watcher subscribing before listing and enforcing watch budgets.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartupStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(all(unix, any(test, target_os = "macos")))]
+impl StartupStamp {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 pub struct NativeWorkspaceWatcher {
+    backend: Backend,
     canonical_root: PathBuf,
     matcher: IgnoreMatcher,
     session_id: String,
@@ -363,20 +402,39 @@ pub struct NativeWorkspaceWatcher {
     unobserved_by_limit: BTreeSet<String>,
     discovered_files: BTreeSet<String>,
     timer_sweeps_performed: u64,
+    recovery: sweep::Recovery,
     #[cfg(target_os = "linux")]
     inotify_fd: i32,
     #[cfg(target_os = "linux")]
     wd_to_rel_dir: BTreeMap<i32, String>,
     #[cfg(target_os = "linux")]
     rel_dir_to_wd: BTreeMap<String, i32>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(test, not(target_os = "linux")))]
     watched_dirs: BTreeSet<String>,
     #[cfg(any(test, not(target_os = "linux")))]
-    file_fingerprints: BTreeMap<String, [u8;32]>,
+    file_fingerprints: BTreeMap<String, [u8; 32]>,
+    #[cfg(all(unix, any(test, target_os = "macos")))]
+    startup_stamps: BTreeMap<String, StartupStamp>,
 }
 
 impl NativeWorkspaceWatcher {
-    pub fn start(root: &Path, matcher: IgnoreMatcher, max_watchers: usize) -> Result<(Self, Vec<ObservedWatchEvent>), String> {
+    #[cfg(target_os = "linux")]
+    fn open_inotify() -> Result<i32, String> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!(
+                "inotify_init1 failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(fd)
+    }
+
+    pub fn start(
+        root: &Path,
+        matcher: IgnoreMatcher,
+        max_watchers: usize,
+    ) -> Result<(Self, Vec<ObservedWatchEvent>), String> {
         let canonical_root = std::fs::canonicalize(root)
             .map_err(|e| format!("Failed to canonicalize watch root {}: {e}", root.display()))?;
         let mut seed = Sha256::new();
@@ -392,18 +450,13 @@ impl NativeWorkspaceWatcher {
         let session_id = format!("watch-{}", &hex_lower(&seed.finalize())[..16]);
 
         #[cfg(target_os = "linux")]
-        let inotify_fd = {
-            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            if fd < 0 {
-                return Err(format!(
-                    "inotify_init1 failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            fd
-        };
+        let inotify_fd = Self::open_inotify()?;
 
         let mut watcher = Self {
+            #[cfg(target_os = "linux")]
+            backend: Backend::Inotify,
+            #[cfg(not(target_os = "linux"))]
+            backend: Backend::Snapshot,
             canonical_root,
             matcher,
             session_id,
@@ -414,19 +467,25 @@ impl NativeWorkspaceWatcher {
             unobserved_by_limit: BTreeSet::new(),
             discovered_files: BTreeSet::new(),
             timer_sweeps_performed: 0,
+            recovery: sweep::Recovery::default(),
             #[cfg(target_os = "linux")]
             inotify_fd,
             #[cfg(target_os = "linux")]
             wd_to_rel_dir: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             rel_dir_to_wd: BTreeMap::new(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(test, not(target_os = "linux")))]
             watched_dirs: BTreeSet::new(),
             #[cfg(any(test, not(target_os = "linux")))]
             file_fingerprints: BTreeMap::new(),
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            startup_stamps: BTreeMap::new(),
         };
 
-        let initial_events = watcher.subscribe_and_walk_root()?;
+        #[cfg(target_os = "linux")]
+        let initial_events = watcher.subscribe_and_walk_root();
+        #[cfg(not(target_os = "linux"))]
+        let initial_events = watcher.start_recursive(recursive::subscribe(&watcher.canonical_root));
         Ok((watcher, initial_events))
     }
 
@@ -442,15 +501,43 @@ impl NativeWorkspaceWatcher {
         &self.canonical_root
     }
 
-    pub fn health(&self) -> WatchHealthReport {
-        #[cfg(target_os = "linux")]
-        let (adapter, watched_directories) = ("linux-inotify".to_string(), self.wd_to_rel_dir.len());
-        #[cfg(not(target_os = "linux"))]
-        let (adapter, watched_directories) = ("portable-snapshot".to_string(), self.watched_dirs.len());
+    pub(crate) fn coverage(&self) -> serde_json::Value {
+        let (adapter, watched_directories) = self.adapter_stats();
+        serde_json::json!({
+            "active": adapter != "portable-snapshot",
+            "complete": self.unobserved_by_limit.is_empty() && adapter != "portable-snapshot",
+            "watchedDirectories": watched_directories,
+            "uncoveredRoots": self.unobserved_by_limit,
+        })
+    }
 
+    fn adapter_stats(&self) -> (&str, usize) {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::Inotify => ("linux-inotify", self.wd_to_rel_dir.len()),
+            #[cfg(any(test, not(target_os = "linux")))]
+            Backend::Recursive(producer) => (producer.adapter(), self.watched_dirs.len()),
+            #[cfg(any(test, not(target_os = "linux")))]
+            Backend::Snapshot => ("portable-snapshot", 0),
+        }
+    }
+
+    /// Only inotify queues local changes synchronously. Other producers can
+    /// batch notifications and require the metadata check between deliveries.
+    pub(crate) fn has_synchronous_coverage(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return matches!(self.backend, Backend::Inotify)
+            && self.unobserved_by_limit.is_empty()
+            && self.rel_dir_to_wd.contains_key("");
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    pub fn health(&self) -> WatchHealthReport {
+        let (adapter, watched_directories) = self.adapter_stats();
         WatchHealthReport {
             session_id: self.session_id.clone(),
-            adapter,
+            adapter: adapter.to_string(),
             complete: self.unobserved_by_limit.is_empty(),
             watched_directories,
             max_watchers: self.max_watchers,
@@ -472,24 +559,60 @@ impl NativeWorkspaceWatcher {
         }
     }
 
-    fn add_directory_watch(&mut self, abs_dir: &Path, rel_dir: &str) -> Result<bool, WatchEventKind> {
+    fn record_gap(&mut self, scope: &str, reason: &str) -> ObservedWatchEvent {
+        let scope = if scope.is_empty() { "." } else { scope };
+        self.track_gap(scope);
+        self.emit(
+            scope.to_string(),
+            WatchEventKind::Gap {
+                reason: reason.into(),
+            },
+        )
+    }
+
+    fn add_directory_watch(
+        &mut self,
+        abs_dir: &Path,
+        rel_dir: &str,
+    ) -> Result<bool, WatchEventKind> {
         #[cfg(target_os = "linux")]
+        if matches!(self.backend, Backend::Inotify) {
+            return self.add_inotify_watch(abs_dir, rel_dir);
+        }
+        #[cfg(any(test, not(target_os = "linux")))]
+        {
+            if self.watched_dirs.contains(rel_dir) {
+                return Ok(true);
+            }
+            if self.watched_dirs.len() >= self.max_watchers {
+                return Err(WatchEventKind::Gap {
+                    reason: "max-watchers-exceeded".into(),
+                });
+            }
+            self.watched_dirs.insert(rel_dir.to_string());
+            Ok(true)
+        }
+        #[cfg(all(target_os = "linux", not(test)))]
+        unreachable!()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add_inotify_watch(&mut self, abs_dir: &Path, rel_dir: &str) -> Result<bool, WatchEventKind> {
         {
             if self.rel_dir_to_wd.contains_key(rel_dir) {
                 return Ok(true);
             }
             if self.wd_to_rel_dir.len() >= self.max_watchers {
-                let gap = if rel_dir.is_empty() { "." } else { rel_dir }.to_string();
-                self.unobserved_by_limit.insert(gap);
                 return Err(WatchEventKind::Gap {
                     reason: "max-watchers-exceeded".into(),
                 });
             }
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
-            let c_path = CString::new(abs_dir.as_os_str().as_bytes()).map_err(|_| WatchEventKind::Gap {
-                reason: "invalid-directory-path".into(),
-            })?;
+            let c_path =
+                CString::new(abs_dir.as_os_str().as_bytes()).map_err(|_| WatchEventKind::Gap {
+                    reason: "invalid-directory-path".into(),
+                })?;
             let mask = libc::IN_CREATE
                 | libc::IN_DELETE
                 | libc::IN_DELETE_SELF
@@ -504,43 +627,44 @@ impl NativeWorkspaceWatcher {
             let wd = unsafe { libc::inotify_add_watch(self.inotify_fd, c_path.as_ptr(), mask) };
             if wd < 0 {
                 let err = std::io::Error::last_os_error();
-                let gap = if rel_dir.is_empty() { "." } else { rel_dir }.to_string();
-                self.unobserved_by_limit.insert(gap);
                 return Err(WatchEventKind::Gap {
-                    reason: format!("inotify-add-watch-failed:{}", err.raw_os_error().unwrap_or(-1)),
+                    reason: format!(
+                        "inotify-add-watch-failed:{}",
+                        err.raw_os_error().unwrap_or(-1)
+                    ),
                 });
             }
             self.wd_to_rel_dir.insert(wd, rel_dir.to_string());
             self.rel_dir_to_wd.insert(rel_dir.to_string(), wd);
             Ok(true)
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = abs_dir;
-            if self.watched_dirs.contains(rel_dir) {
-                return Ok(true);
-            }
-            if self.watched_dirs.len() >= self.max_watchers {
-                let gap = if rel_dir.is_empty() { "." } else { rel_dir }.to_string();
-                self.unobserved_by_limit.insert(gap);
-                return Err(WatchEventKind::Gap {
-                    reason: "max-watchers-exceeded".into(),
-                });
-            }
-            self.watched_dirs.insert(rel_dir.to_string());
-            Ok(true)
-        }
     }
 
-    fn subscribe_and_walk_root(&mut self) -> Result<Vec<ObservedWatchEvent>, String> {
+    fn subscribe_and_walk_root(&mut self) -> Vec<ObservedWatchEvent> {
         let mut events = Vec::new();
-        let mut queue = VecDeque::new();
-        queue.push_back((self.canonical_root.clone(), String::new()));
+        self.walk_directories(String::new(), false, &mut events);
+        events.extend(self.drain_events());
+        self.barrier_seq = self.app_seq;
+        events
+    }
+
+    fn walk_directories(
+        &mut self,
+        start: String,
+        report_files: bool,
+        events: &mut Vec<ObservedWatchEvent>,
+    ) {
+        let mut queue = VecDeque::from([(self.canonical_root.join(&start), start)]);
 
         while let Some((abs_dir, rel_dir)) = queue.pop_front() {
             // Subscribe BEFORE listing directory contents so concurrent creates/edits are queued!
             if let Err(gap_kind) = self.add_directory_watch(&abs_dir, &rel_dir) {
-                let gap_target = if rel_dir.is_empty() { ".".to_string() } else { rel_dir.clone() };
+                let gap_target = if rel_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    rel_dir.clone()
+                };
+                self.track_gap(&gap_target);
                 events.push(self.emit(gap_target, gap_kind));
                 continue;
             }
@@ -548,63 +672,91 @@ impl NativeWorkspaceWatcher {
             let entries = match std::fs::read_dir(&abs_dir) {
                 Ok(rd) => rd,
                 Err(_) => {
-                    let gap_target = if rel_dir.is_empty() { ".".to_string() } else { rel_dir.clone() };
-                    self.unobserved_by_limit.insert(gap_target.clone());
-                    events.push(self.emit(
-                        gap_target,
-                        WatchEventKind::Gap {
-                            reason: "read-dir-failed".into(),
-                        },
-                    ));
+                    events.push(self.record_gap(&rel_dir, "read-dir-failed"));
                     continue;
                 }
             };
 
             let mut subdirs = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            let mut incomplete = false;
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    incomplete = true;
                     continue;
                 };
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    incomplete = true;
+                    continue;
+                };
+                #[cfg(windows)]
+                if recursive::is_link(&meta) {
+                    continue;
+                }
                 if meta.file_type().is_symlink() {
                     continue;
                 }
                 let Some(rel_path) = normalize_under_root(&self.canonical_root, &path) else {
                     continue;
                 };
-                if self.matcher.is_excluded(&rel_path) {
+                if self.matcher.excluded_entry(&rel_path, meta.is_dir()) {
                     if meta.is_dir() {
                         self.excluded_by_policy.insert(rel_path);
                     }
                     continue;
                 }
                 if meta.is_dir() {
+                    #[cfg(all(unix, any(test, target_os = "macos")))]
+                    if !report_files && self.suppresses_prestart_fsevents() {
+                        self.startup_stamps
+                            .insert(rel_path.clone(), StartupStamp::from_metadata(&meta));
+                    }
                     subdirs.push((path, rel_path));
                 } else if meta.is_file() {
+                    if report_files {
+                        events.push(self.emit(rel_path.clone(), WatchEventKind::Modified));
+                    } else {
+                        #[cfg(all(unix, any(test, target_os = "macos")))]
+                        if self.suppresses_prestart_fsevents() {
+                            self.startup_stamps
+                                .insert(rel_path.clone(), StartupStamp::from_metadata(&meta));
+                        }
+                    }
                     self.discovered_files.insert(rel_path);
                 }
+            }
+            if incomplete {
+                events.push(self.record_gap(&rel_dir, "incomplete-directory-listing"));
             }
             subdirs.sort_by(|a, b| a.1.cmp(&b.1));
             for sub in subdirs {
                 queue.push_back(sub);
             }
         }
-
-        // Drain any events queued during the directory walk to establish the barrier!
-        let mut during_walk = self.poll_events();
-        events.append(&mut during_walk);
-        self.barrier_seq = self.app_seq;
-        Ok(events)
     }
 
-    /// Drains pending OS watch events without doing timer-driven full-tree scans.
+    /// Drains pending OS events and advances recovery only for uncovered scopes.
     pub fn poll_events(&mut self) -> Vec<ObservedWatchEvent> {
+        self.poll_with_recovery(false, false)
+    }
+
+    fn drain_events(&mut self) -> Vec<ObservedWatchEvent> {
+        #[cfg(any(test, not(target_os = "linux")))]
+        match self.backend {
+            Backend::Recursive(_) => return self.poll_recursive(),
+            Backend::Snapshot => return self.poll_snapshot(),
+            #[cfg(target_os = "linux")]
+            Backend::Inotify => {}
+        }
         #[cfg(target_os = "linux")]
         {
             let mut out = Vec::new();
             let mut buf = [0u8; 16384];
             let mut pending_moves: BTreeMap<u32, String> = BTreeMap::new();
             let mut new_dirs_to_walk: Vec<(PathBuf, String)> = Vec::new();
+            // A producer can refill the kernel queue faster than we read it.
+            // Bound raw records (including ignored ones) and move-in walks.
+            let mut budget = 8192usize;
 
             loop {
                 let n = unsafe {
@@ -614,6 +766,10 @@ impl NativeWorkspaceWatcher {
                         buf.len(),
                     )
                 };
+                if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+                {
+                    return vec![self.record_gap(".", "inotify-read-failed")];
+                }
                 if n <= 0 {
                     break;
                 }
@@ -630,16 +786,14 @@ impl NativeWorkspaceWatcher {
                     }
 
                     if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
-                        self.unobserved_by_limit.insert(".".into());
-                        out.push(self.emit(
-                            ".".into(),
-                            WatchEventKind::Gap {
-                                reason: "inotify-queue-overflow".into(),
-                            },
-                        ));
-                        continue;
+                        // The root sweep covers this entire incomplete batch.
+                        return vec![self.record_gap(".", "inotify-queue-overflow")];
                     }
 
+                    if budget == 0 {
+                        return vec![self.record_gap(".", "inotify-drain-budget-exceeded")];
+                    }
+                    budget -= 1;
                     let Some(parent_rel) = self.wd_to_rel_dir.get(&ev.wd).cloned() else {
                         continue;
                     };
@@ -651,7 +805,10 @@ impl NativeWorkspaceWatcher {
                     }
 
                     let raw_name = &buf[name_offset..name_offset + name_len];
-                    let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                    let nul = raw_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw_name.len());
                     let Ok(entry_name) = std::str::from_utf8(&raw_name[..nul]) else {
                         continue;
                     };
@@ -663,7 +820,11 @@ impl NativeWorkspaceWatcher {
                     } else {
                         format!("{parent_rel}/{entry_name}")
                     };
-                    if self.matcher.is_excluded(&rel_path) {
+                    if !is_ignore_file(&rel_path)
+                        && self
+                            .matcher
+                            .excluded_entry(&rel_path, ev.mask & libc::IN_ISDIR != 0)
+                    {
                         if (ev.mask & libc::IN_ISDIR) != 0 {
                             self.excluded_by_policy.insert(rel_path);
                         }
@@ -699,10 +860,12 @@ impl NativeWorkspaceWatcher {
                         if ev.cookie != 0 {
                             if let Some(from_path) = pending_moves.remove(&ev.cookie) {
                                 self.discovered_files.remove(&from_path);
-                                out.push(self.emit(
-                                    rel_path,
-                                    WatchEventKind::Renamed { from: from_path },
-                                ));
+                                out.push(
+                                    self.emit(
+                                        rel_path,
+                                        WatchEventKind::Renamed { from: from_path },
+                                    ),
+                                );
                                 continue;
                             }
                         }
@@ -710,7 +873,13 @@ impl NativeWorkspaceWatcher {
                     } else if (ev.mask & libc::IN_DELETE) != 0 {
                         self.discovered_files.remove(&rel_path);
                         out.push(self.emit(rel_path, WatchEventKind::Deleted));
-                    } else if (ev.mask & (libc::IN_CREATE | libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB)) != 0 {
+                    } else if (ev.mask
+                        & (libc::IN_CREATE
+                            | libc::IN_MODIFY
+                            | libc::IN_CLOSE_WRITE
+                            | libc::IN_ATTRIB))
+                        != 0
+                    {
                         self.discovered_files.insert(rel_path.clone());
                         out.push(self.emit(rel_path, WatchEventKind::Modified));
                     }
@@ -733,11 +902,16 @@ impl NativeWorkspaceWatcher {
                     continue;
                 }
                 if let Err(gap_kind) = self.add_directory_watch(&abs_dir, &rel_dir) {
+                    self.track_gap(&rel_dir);
                     out.push(self.emit(rel_dir, gap_kind));
                     continue;
                 }
                 if let Ok(rd) = std::fs::read_dir(&abs_dir) {
                     for entry in rd.flatten() {
+                        if budget == 0 {
+                            return vec![self.record_gap(".", "inotify-drain-budget-exceeded")];
+                        }
+                        budget -= 1;
                         let p = entry.path();
                         let Ok(em) = std::fs::symlink_metadata(&p) else {
                             continue;
@@ -748,7 +922,9 @@ impl NativeWorkspaceWatcher {
                         let Some(child_rel) = normalize_under_root(&self.canonical_root, &p) else {
                             continue;
                         };
-                        if self.matcher.is_excluded(&child_rel) {
+                        if !is_ignore_file(&child_rel)
+                            && self.matcher.excluded_entry(&child_rel, em.is_dir())
+                        {
                             continue;
                         }
                         if em.is_dir() {
@@ -763,10 +939,6 @@ impl NativeWorkspaceWatcher {
 
             out
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.poll_snapshot()
-        }
     }
 
     // The portable adapter compares file content at each explicit poll. It
@@ -775,7 +947,10 @@ impl NativeWorkspaceWatcher {
     fn poll_snapshot(&mut self) -> Vec<ObservedWatchEvent> {
         let snapshot = || -> Result<BTreeMap<String, [u8; 32]>, String> {
             let mut files = BTreeMap::new();
-            for path in crate::query::walk_eligible_files(&self.canonical_root, &self.matcher)? {
+            for path in
+                crate::query::walk_eligible_files(&self.canonical_root, &self.matcher, usize::MAX)?
+                    .0
+            {
                 let abs = self.canonical_root.join(&path);
                 if std::fs::metadata(&abs).map_err(|e| e.to_string())?.len() <= 2 * 1024 * 1024 {
                     let bytes = std::fs::read(&abs).map_err(|e| e.to_string())?;
@@ -786,9 +961,18 @@ impl NativeWorkspaceWatcher {
         };
         let Ok(current) = snapshot() else {
             self.unobserved_by_limit.insert(".".into());
-            return vec![self.emit(".".into(), WatchEventKind::Gap { reason: "portable-snapshot-failed".into() })];
+            return vec![self.emit(
+                ".".into(),
+                WatchEventKind::Gap {
+                    reason: "portable-snapshot-failed".into(),
+                },
+            )];
         };
-        self.discovered_files = current.keys().cloned().collect();
+        // A disconnected native producer has a file inventory but no content hashes.
+        let previous_files = std::mem::replace(
+            &mut self.discovered_files,
+            current.keys().cloned().collect(),
+        );
         let previous = std::mem::replace(&mut self.file_fingerprints, current);
         let mut changes = Vec::new();
         for (path, digest) in &self.file_fingerprints {
@@ -796,83 +980,15 @@ impl NativeWorkspaceWatcher {
                 changes.push((path.clone(), WatchEventKind::Modified));
             }
         }
-        for path in previous.into_keys() {
+        for path in previous_files {
             if !self.file_fingerprints.contains_key(&path) {
                 changes.push((path, WatchEventKind::Deleted));
             }
         }
-        changes.into_iter().map(|(path, kind)| self.emit(path, kind)).collect()
-    }
-
-    /// Sweeps ONLY uncovered gap scopes in bounded slices; healthy watched scopes
-    /// perform zero timer-driven content work!
-    pub fn sweep_uncovered_slice(&mut self, max_files: usize) -> Vec<ObservedWatchEvent> {
-        if self.unobserved_by_limit.is_empty() {
-            return Vec::new();
-        }
-        self.timer_sweeps_performed += 1;
-        let mut events = Vec::new();
-        let gaps: Vec<String> = self.unobserved_by_limit.iter().cloned().collect();
-        let mut visited = 0usize;
-        for gap in gaps {
-            let start = if gap == "." {
-                self.canonical_root.clone()
-            } else {
-                self.canonical_root.join(&gap)
-            };
-            let mut stack = vec![start];
-            let mut completed_gap = true;
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in rd.flatten() {
-                    if visited >= max_files {
-                        completed_gap = false;
-                        break;
-                    }
-                    let p = entry.path();
-                    let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                        continue;
-                    };
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let Some(rel) = normalize_under_root(&self.canonical_root, &p) else {
-                        continue;
-                    };
-                    if self.matcher.is_excluded(&rel) {
-                        continue;
-                    }
-                    if meta.is_dir() {
-                        stack.push(p);
-                    } else if meta.is_file() {
-                        visited += 1;
-                        self.discovered_files.insert(rel.clone());
-                        events.push(self.emit(rel, WatchEventKind::Modified));
-                    }
-                }
-                if !completed_gap {
-                    break;
-                }
-            }
-            if completed_gap {
-                // Keep gap recorded if watcher limit still prevents OS watch, or re-attempt watch:
-                let rel_dir = if gap == "." { "" } else { gap.as_str() };
-                let abs_dir = if gap == "." {
-                    self.canonical_root.clone()
-                } else {
-                    self.canonical_root.join(&gap)
-                };
-                if self.add_directory_watch(&abs_dir, rel_dir).is_ok() {
-                    self.unobserved_by_limit.remove(&gap);
-                }
-            }
-            if visited >= max_files {
-                break;
-            }
-        }
-        events
+        changes
+            .into_iter()
+            .map(|(path, kind)| self.emit(path, kind))
+            .collect()
     }
 }
 
@@ -892,11 +1008,47 @@ impl Drop for NativeWorkspaceWatcher {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_burst_yields_to_recovery_and_restores_nested_subscriptions() {
+        let root =
+            std::env::temp_dir().join(format!("openbuff-inotify-burst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        let (mut watcher, _) =
+            NativeWorkspaceWatcher::start(&root, IgnoreMatcher::default(), 8).unwrap();
+        // Alternate paths to prevent inotify from merging consecutive events.
+        let paths = [root.join("a.ts"), root.join("b.ts")];
+        for i in 0..=8192 {
+            std::fs::File::create(&paths[i % 2]).unwrap();
+        }
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        std::fs::write(root.join("new/missed.ts"), "missed").unwrap();
+        let events = watcher.poll_events();
+        assert!(events.len() <= 8193);
+        assert!(events
+            .iter()
+            .any(|e| e.relative_path == "." && matches!(e.kind, WatchEventKind::Gap { .. })));
+        assert!(!watcher.health().complete);
+        let recovered = watcher.poll_events();
+        assert!(recovered.iter().any(|e| e.relative_path == "new/missed.ts"));
+        assert!(watcher.health().complete);
+        std::fs::write(root.join("new/later.ts"), "later").unwrap();
+        assert!(watcher
+            .poll_events()
+            .iter()
+            .any(|e| e.relative_path == "new/later.ts"));
+        assert!(watcher.poll_events().is_empty());
+        drop(watcher);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn portable_poll_tracks_new_directories_edits_and_deletes() {
         let root = std::env::temp_dir().join(format!("openbuff-portable-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let (mut watcher, _) = NativeWorkspaceWatcher::start(&root, IgnoreMatcher::default(), 16).unwrap();
+        let (mut watcher, _) =
+            NativeWorkspaceWatcher::start(&root, IgnoreMatcher::default(), 16).unwrap();
         watcher.poll_snapshot();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         let file = root.join("a/b/example.ts");
@@ -925,15 +1077,21 @@ mod tests {
         let matcher = IgnoreMatcher::from_workspace_root(&dir);
         let (mut watcher, _init) = NativeWorkspaceWatcher::start(&dir, matcher, 2).unwrap();
         let health = watcher.health();
-        assert!(health.excluded_by_policy.contains(&"node_modules".to_string()));
+        assert!(health
+            .excluded_by_policy
+            .contains(&"node_modules".to_string()));
         assert!(!health.complete);
-        assert!(health.unobserved_by_limit.iter().any(|g| g.starts_with("src/sub1")));
+        assert!(health
+            .unobserved_by_limit
+            .iter()
+            .any(|g| g.starts_with("src/sub1")));
 
         // Healthy watcher with generous limit performs zero timer sweeps
         let (mut healthy, _) =
             NativeWorkspaceWatcher::start(&dir, IgnoreMatcher::from_workspace_root(&dir), 64)
                 .unwrap();
-        assert!(healthy.health().complete);
+        let coverage = healthy.health();
+        assert_eq!(coverage.complete, coverage.adapter != "portable-snapshot");
         assert!(healthy.sweep_uncovered_slice(100).is_empty());
         assert_eq!(healthy.health().timer_sweeps_performed, 0);
 

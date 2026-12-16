@@ -82,6 +82,13 @@ function getManagedSiblingNames(tempDir) {
   return [
     ...new Set([
       ...wasmSiblings,
+      ...extracted.filter((name) =>
+        [
+          'openbuff-intelligence',
+          'openbuff-intelligence.exe',
+          'repository-intelligence-manifest.json',
+        ].includes(name),
+      ),
       ...getQuerySiblingNames(tempDir),
       ...(extracted.includes(TREE_SITTER_MANIFEST)
         ? [TREE_SITTER_MANIFEST]
@@ -1008,6 +1015,34 @@ async function downloadBinary(version, options = {}) {
       )
     }
 
+    const intelligenceManifest = path.join(
+      config.tempDownloadDir,
+      'repository-intelligence-manifest.json',
+    )
+    const companions = managedSiblings.filter(({ name }) => /^openbuff-intelligence(?:\.exe)?$/.test(name))
+    if (assertExtractedRegularFile(config.tempDownloadDir, intelligenceManifest)) {
+      const declared = JSON.parse(fs.readFileSync(intelligenceManifest, 'utf8'))
+      const [platform, arch] = platformKey.split('-')
+      if (declared?.platform !== platform || declared.arch !== arch) {
+        throw new Error('Repository intelligence target mismatch')
+      }
+      if (declared.backend === 'rust-sqlite') {
+        if (platform === 'win32' || declared.protocolVersion !== 2 ||
+            declared.file !== 'openbuff-intelligence' || companions.length !== 1 ||
+            companions[0].name !== declared.file) {
+          throw new Error('Invalid repository intelligence executable or protocol')
+        }
+        if (await hashFile(companions[0].source) !== declared.sha256) {
+          throw new Error('Repository intelligence checksum mismatch')
+        }
+      } else if (declared.backend !== 'embedded' || declared.protocolVersion !== 1 ||
+                 companions.length || 'file' in declared || 'sha256' in declared) {
+        throw new Error('Invalid repository intelligence manifest')
+      }
+    } else if (companions.length) {
+      throw new Error('Missing repository intelligence manifest for sidecar')
+    }
+
     if (process.platform !== 'win32') fs.chmodSync(tempBinaryPath, 0o755)
 
     const installFiles = [
@@ -1032,7 +1067,10 @@ async function downloadBinary(version, options = {}) {
     installFiles.push({ source: tempMetadataPath, target: config.metadataPath })
 
     for (const file of installFiles) {
-      if (process.platform !== 'win32' && file.name === 'rg') {
+      if (
+        process.platform !== 'win32' &&
+        ['rg', 'openbuff-intelligence'].includes(file.name)
+      ) {
         fs.chmodSync(file.source, 0o755)
       }
     }

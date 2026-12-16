@@ -112,7 +112,13 @@ jobs:
           test -s "$evidence/fixture-a/receipt.json"
           test -s "$evidence/adverse/receipt.json"
           test -s "$evidence/plan-terminal/result.json"
-          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1 bun --no-env-file --no-install test --isolate \
+          test -x "$native" && test -x rust/target/release/openbuff-intelligence
+          OPENBUFF_TEST_AUTHORITY_BINARY="$native" OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1 \
+            bun --no-env-file --no-install test --isolate \
+            sdk/src/__tests__/source-index-authority.test.ts \
+            sdk/src/__tests__/query-index-native.test.ts \
+            packages/indexer/src/source-index.test.ts \
+            packages/indexer/src/repository-service-v2.test.ts \
             packages/indexer/src/durable-index-store.test.ts \
             packages/indexer/src/repository-service-client.test.ts 2>&1 | tee "$evidence/intelligence-native-tests.log"
 

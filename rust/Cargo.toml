@@ -12,9 +12,57 @@ rusqlite = { version = "=0.42.0", features = ["bundled"] }
 sha2 = "0.10"
 libc = "=0.2.190"
 landlock = "0.4"
+memchr = "=2.8.3"
+ignore = "=0.4.25"
+# Native structural parsing. Cargo.lock checksums also identify the grammar
+# sources used by the parse cache.
+tree-sitter = "=0.26.13"
+# 0.1.8 and later require Rust 1.90.
+tree-sitter-language = "=0.1.7"
+tree-sitter-c = "=0.24.2"
+tree-sitter-c-sharp = "=0.23.5"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-gdscript = "=6.1.0"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-kotlin-ng = "=1.1.0"
+tree-sitter-php = "=0.25.2"
+tree-sitter-python = "=0.25.0"
+tree-sitter-ruby = "=0.23.1"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-swift = "=0.7.0"
+tree-sitter-typescript = "=0.23.2"
 
 [profile.dev]
 debug = 1
+opt-level = "s"
 
 [profile.test]
 debug = 1
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+
+# Optimize query execution and the bundled FTS5 engine for speed while
+# keeping the grammar tables and remaining dependencies size-optimized.
+[profile.release.package.openbuff-intelligence-core]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.openbuff-intelligence]
+strip = "symbols"
+
+# Tree-sitter bundles its parse tables in the executable. Keep the native
+# host within the 32 MiB admission limit in all three build profiles.
+[profile.dev.package.openbuff-native]
+strip = "symbols"
+
+[profile.test.package.openbuff-native]
+strip = "symbols"
+
+[profile.release.package.openbuff-native]
+strip = "symbols"

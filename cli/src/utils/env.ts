@@ -5,6 +5,8 @@
  * process env with CLI-specific vars for terminal/IDE detection.
  */
 
+import { resolve } from 'node:path'
+
 import { getBaseEnv } from '@codebuff/common/env-process'
 
 import type { CliEnv } from '../types/env'
@@ -108,6 +110,19 @@ export function getGitCliEnvironment() {
     childEnv: { HOME, PATH, USERPROFILE, APPDATA, XDG_CONFIG_HOME, SystemRoot, WINDIR, TEMP, TMP, EMAIL, USER, LOGNAME },
     hasCommitOverrides: Object.keys(process.env).some(name =>
       /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG(?:_.*)?|AUTHOR_.*|COMMITTER_.*|GRAFT_FILE|SHALLOW_FILE|ATTR_SOURCE|QUARANTINE_PATH|IMPLICIT_WORK_TREE)$/i.test(name)),
+  }
+}
+
+/** Keep host-selected paths anchored to the invocation when opening a different project. */
+export function getMemoryConfigEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    OPENBUFF_PROVIDER_CONFIG: env.OPENBUFF_PROVIDER_CONFIG
+      ? resolve(env.OPENBUFF_PROVIDER_CONFIG)
+      : undefined,
+    OPENBUFF_CONFIG_DIR: env.OPENBUFF_CONFIG_DIR
+      ? resolve(env.OPENBUFF_CONFIG_DIR)
+      : undefined,
   }
 }
 

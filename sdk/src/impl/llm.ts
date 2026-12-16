@@ -1523,7 +1523,8 @@ export async function* promptAiSdkStream(
     },
   deps?: LlmHostDeps,
 ): ReturnType<PromptAiSdkStreamFn> {
-  const { providerOptions: originalProviderOptions, ...streamParams } = params
+  const { providerOptions: originalProviderOptions, revalidateMessages, ...streamParams } = params
+  let attemptMessages = params.messages
 
   const {
     logger,
@@ -1724,12 +1725,17 @@ export async function* promptAiSdkStream(
             tools: streamParams.tools,
             includeTools: compatibility.supportsTools !== false,
           })
+          // Route resolution and retry backoff can both outlive the memory basis.
+          // Revalidate before conversion, trimming and spending admission.
+          if (revalidateMessages) {
+            attemptMessages = await waitForSignal(revalidateMessages(attemptMessages, scope.signal), scope.signal)
+          }
           if (compatibility.supportsTools === false) {
             // Reserve the expansion from rendering historical calls/results as
             // text before trimming. Counting the complete history is a safe
             // upper bound even if trimming subsequently removes some calls.
             const history = convertCbToModelMessages({
-              messages: params.messages,
+              messages: attemptMessages,
               includeCacheControl: false,
               logger,
             })
@@ -1748,7 +1754,7 @@ export async function* promptAiSdkStream(
           const requestMessages = convertCbToModelMessages({
             ...params,
             messages: getMessagesForModelContext({
-              messages: boundOptions ? params.messages : withoutRouteMessageOptions(params.messages),
+              messages: boundOptions ? attemptMessages : withoutRouteMessageOptions(attemptMessages),
               contextWindowTokens: safeContextWindowTokens,
               maxTotalTokensOverride: providerMessageLimitOverride,
               systemTokens: requestOverheadTokens,
@@ -2424,6 +2430,7 @@ function newUnsupportedOAuthAttempt(kind: 'named' | 'legacy') {
 async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreamingRequest<T>, deps?: LlmHostDeps) {
   const { logger } = params
   if (params.signal.aborted) return promptAborted('User cancelled input')
+  let attemptMessages = params.messages
   const routes = prepareProviderRoutes(params, deps, true)
   const retry = createRetryCoordinator({ ...params, kind: routes.kind, routes: routes.candidates,
     signals: [params.signal, ...(options.abortSignal ? [options.abortSignal] : [])] })
@@ -2463,10 +2470,15 @@ async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreami
             cacheDebugCorrelation: boundOptions ? params.cacheDebugCorrelation : undefined,
           })
           const supportsTools = compatibility.supportsTools !== false
+          if (params.revalidateMessages) {
+            const current = await waitForSignal(params.revalidateMessages(attemptMessages, scope.signal), scope.signal)
+            if (current !== attemptMessages) messages = undefined
+            attemptMessages = current
+          }
           messages ??= convertCbToModelMessages({
             ...params,
             messages: getMessagesForModelContext({
-              messages: boundOptions ? params.messages : withoutRouteMessageOptions(params.messages),
+              messages: boundOptions ? attemptMessages : withoutRouteMessageOptions(attemptMessages),
               contextWindowTokens,
               systemTokens: countRequestOverheadTokens({ system: options.system, tools: options.tools, includeTools: supportsTools }),
               logger, trackEvent: params.trackEvent, userId: params.userId, userInputId: params.userInputId,

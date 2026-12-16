@@ -1,3 +1,6 @@
+use crate::symbols::{
+    detect_language, extract_structural_facts, ExtractedCommand, ParsedFileFacts,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,8 +61,39 @@ pub struct EditorOverlayAdmission {
 }
 
 #[derive(Debug, Default, Clone)]
+pub(crate) struct OverlayDetails {
+    pub definitions: Vec<(String, u32, u32)>,
+    pub imports: Vec<String>,
+    pub commands: Vec<ExtractedCommand>,
+    pub headings: Vec<String>,
+}
+
+impl From<ParsedFileFacts> for OverlayDetails {
+    fn from(facts: ParsedFileFacts) -> Self {
+        Self {
+            definitions: facts
+                .symbols
+                .into_iter()
+                .map(|s| (s.name, s.start_line, s.end_line))
+                .collect(),
+            imports: facts.imports,
+            commands: facts.commands,
+            headings: facts.headings,
+        }
+    }
+}
+
+pub(crate) struct LiveFile<'a> {
+    pub digest: &'a str,
+    pub symbols: &'a [String],
+    pub tokens: &'a [String],
+    pub details: std::borrow::Cow<'a, OverlayDetails>,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct WorkspaceOverlay {
     entries: BTreeMap<String, OverlayEntry>,
+    details: BTreeMap<String, OverlayDetails>,
     editor_buffers: BTreeMap<(String, String), EditorBufferDraft>,
     gaps: BTreeSet<String>,
     next_seq: u64,
@@ -83,7 +117,65 @@ impl WorkspaceOverlay {
         digest: Option<String>,
         tokens: Vec<String>,
     ) -> JournalEvent {
-        self.record_event_with_policy(worktree_id, "default", path, kind, digest, tokens, Vec::new())
+        self.record_event_with_policy(
+            worktree_id,
+            "default",
+            path,
+            kind,
+            digest,
+            tokens,
+            Vec::new(),
+        )
+    }
+
+    pub(crate) fn record_live_event(
+        &mut self,
+        worktree_id: &str,
+        path: &str,
+        kind: WatchEventKind,
+        digest: Option<String>,
+        text: Option<&str>,
+    ) {
+        let facts = text.map(|body| {
+            extract_structural_facts(path, detect_language(path), "live-overlay", body)
+        });
+        let symbols = facts
+            .as_ref()
+            .map(|f| f.symbols.iter().map(|s| s.name.clone()).collect())
+            .unwrap_or_default();
+        let tokens = text
+            .map(crate::lexical::tokenize_code_text)
+            .unwrap_or_default();
+        let live = matches!(
+            kind,
+            WatchEventKind::Modified | WatchEventKind::Renamed { .. }
+        );
+        self.record_event_with_policy(worktree_id, "default", path, kind, digest, tokens, symbols);
+        if let (true, Some(facts)) = (live, facts) {
+            self.details.insert(path.to_owned(), facts.into());
+        }
+    }
+
+    /// An absent value masks the committed file even if its replacement bytes
+    /// are unavailable (for example a journal replay after a restart).
+    pub(crate) fn live_files(&self) -> BTreeMap<&str, Option<LiveFile<'_>>> {
+        self.entries
+            .iter()
+            .map(|(path, entry)| {
+                let live =
+                    entry
+                        .digest
+                        .as_deref()
+                        .zip(self.details.get(path))
+                        .map(|(digest, details)| LiveFile {
+                            digest,
+                            symbols: &entry.symbols,
+                            tokens: &entry.tokens,
+                            details: std::borrow::Cow::Borrowed(details),
+                        });
+                (path.as_str(), live)
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -99,6 +191,12 @@ impl WorkspaceOverlay {
     ) -> JournalEvent {
         self.next_seq += 1;
         let seq = self.next_seq;
+        if !matches!(kind, WatchEventKind::Gap { .. }) {
+            self.details.remove(path);
+        }
+        if let WatchEventKind::Renamed { from } = &kind {
+            self.details.remove(from);
+        }
         match &kind {
             WatchEventKind::Modified => {
                 self.entries.insert(
@@ -207,8 +305,7 @@ impl WorkspaceOverlay {
     }
 
     pub fn discard_client_buffers(&mut self, client_id: &str) {
-        self.editor_buffers
-            .retain(|(cid, _), _| cid != client_id);
+        self.editor_buffers.retain(|(cid, _), _| cid != client_id);
     }
 
     pub fn admitted_editor_drafts<'a>(
@@ -263,9 +360,12 @@ impl WorkspaceOverlay {
     pub fn commit_through(&mut self, published_seq: u64, cleared_gaps: &[String]) {
         if published_seq > self.committed_cursor {
             self.committed_cursor = published_seq;
+            self.next_seq = self.next_seq.max(published_seq);
         }
         self.entries
             .retain(|_, entry| entry.revision > self.committed_cursor);
+        self.details
+            .retain(|path, _| self.entries.contains_key(path));
         for gap in cleared_gaps {
             self.gaps.remove(gap);
         }
@@ -342,13 +442,7 @@ mod tests {
             Some("sha256:1".into()),
             vec!["alpha".into()],
         );
-        let _e2 = overlay.record_event(
-            "wt-1",
-            "src/old.ts",
-            WatchEventKind::Deleted,
-            None,
-            vec![],
-        );
+        let _e2 = overlay.record_event("wt-1", "src/old.ts", WatchEventKind::Deleted, None, vec![]);
         let e3 = overlay.record_event(
             "wt-1",
             "src/b.ts",

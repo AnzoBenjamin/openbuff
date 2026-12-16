@@ -14,6 +14,7 @@ import {
   type MemoryRebuildOutcome,
   type MemoryRebuildRequest,
   type MemoryRetrievalRequest,
+  type MemoryRetrievalResult,
   type MemoryVerifyOutcome,
   type MemoryVerifyRequest,
 } from '@codebuff/common/types/memory-v2'
@@ -231,8 +232,11 @@ export interface MemoryRepositoryV2 {
   append(request: MemoryAppendRequest): Promise<MemoryAppendOutcome>
   query(request: MemoryRetrievalRequest): Promise<MemoryQueryOutcome>
   /** Active-only actor retrieval surface (M1): enforces includeHistorical: false at the API boundary. */
+  /** When supported, select once and re-rank the same candidates after attestation. */
+  readonly supportsCandidateAttestation?: boolean
   queryActive?(
     request: Omit<MemoryRetrievalRequest, 'includeHistorical'>,
+    attest?: (candidates: MemoryRetrievalResult) => Promise<Record<string, string | null>>,
   ): Promise<MemoryQueryOutcome>
   verify(request: MemoryVerifyRequest): Promise<MemoryVerifyOutcome>
   rebuild(request: MemoryRebuildRequest): Promise<MemoryRebuildOutcome>

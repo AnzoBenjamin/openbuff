@@ -357,6 +357,15 @@ export type {
   ExportDashStaticParams,
   ExportDashStaticResult,
 } from './dash/export'
+export { createSourceIndex } from '@codebuff/indexer/source-index'
+export type {
+  OwnedSourceIndex,
+  SourceAnswer,
+  SourceIndexController,
+  SourceIndexOptions,
+  SourceIndexReader,
+  SourceQuery,
+} from '@codebuff/indexer/source-index'
 export { createMcpServer, runMcp } from './mcp/server'
 export type {
   CreateMcpServerOptions,

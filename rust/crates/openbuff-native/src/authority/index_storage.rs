@@ -257,7 +257,7 @@ impl Authority {
         let method = text_field(request, "method")?;
         let is_mutating = matches!(
             method,
-            "apply_mutations" | "reconcile" | "recover" | "shutdown"
+            "apply_mutations" | "reconcile" | "recover" | "shutdown" | "submit_vectors" | "submit_precise"
         );
         let current = self.record()?;
         let admission_state = match current.phase.as_str() {

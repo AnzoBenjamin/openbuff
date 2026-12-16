@@ -5,6 +5,7 @@
  * agent with no artifact or baseline, code-map missing from the CI matrix).
  */
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   copyFileSync,
   existsSync,
@@ -79,6 +80,7 @@ describe('release tarball (N09)', () => {
     expect(smokes).toHaveLength(3)
     for (const smoke of smokes) {
       expect(smoke).toContain('tar -xzf')
+      expect(smoke).toContain('--smoke-intelligence')
       expect(smoke).not.toContain('cp cli/bin/tree-sitter')
     }
     const firstTar = release.indexOf('- name: Create tarball')
@@ -103,7 +105,10 @@ describe('release tarball (N09)', () => {
       writeFileSync(join(dir, 'tree-sitter.wasm'), 'w')
       writeFileSync(join(dir, 'tree-sitter-manifest.json'), '{}')
       const script = join(repoRoot, 'cli/scripts/release-tarball-files.sh')
-      const missing = spawnSync('bash', [script, dir, 'openbuff'], {
+      const manifest = join(dir, 'repository-intelligence-manifest.json')
+      const embedded = [script, dir, 'openbuff', 'linux-arm64', 'embedded']
+      const native = [script, dir, 'openbuff', 'linux-x64', 'rust-sqlite']
+      const missing = spawnSync('bash', embedded, {
         encoding: 'utf8',
       })
       expect(missing.status).toBe(1)
@@ -117,7 +122,9 @@ describe('release tarball (N09)', () => {
       mkdirSync(join(dir, 'tree-sitter-queries'))
       for (const q of queries)
         copyFileSync(join(queriesSrc, q), join(dir, 'tree-sitter-queries', q))
-      const ok = spawnSync('bash', [script, dir, 'openbuff'], {
+      expect(spawnSync('bash', embedded).status).toBe(1)
+      writeFileSync(manifest, JSON.stringify({protocolVersion: 1, backend: 'embedded', platform: 'linux', arch: 'arm64'}))
+      const ok = spawnSync('bash', embedded, {
         encoding: 'utf8',
       })
       expect(ok.status).toBe(0)
@@ -126,32 +133,37 @@ describe('release tarball (N09)', () => {
         queries.map((q) => `tree-sitter-queries/${q}`).sort(),
       )
 
+      writeFileSync(manifest, JSON.stringify({protocolVersion: 1, backend: 'embedded', platform: 'darwin', arch: 'x64'}))
       const legacy = spawnSync(
         'bash',
-        [script, dir, 'openbuff', '--legacy-macos'],
+        [script, dir, 'openbuff', 'darwin-x64-legacy', 'embedded', '--legacy-macos'],
         { encoding: 'utf8' },
       )
       expect(legacy.status).toBe(1)
       expect(legacy.stderr).toContain('missing libopentui.dylib')
 
-      writeFileSync(
-        join(dir, 'repository-intelligence-manifest.json'),
-        JSON.stringify({ protocolVersion: 2, backend: 'rust-sqlite', file: 'openbuff-intelligence' }),
-      )
-      const missingSidecar = spawnSync('bash', [script, dir, 'openbuff'], {
+      const declaration = { protocolVersion: 2, backend: 'rust-sqlite', file: 'openbuff-intelligence',
+        platform: 'linux', arch: 'x64', sha256: createHash('sha256').update('native-bin').digest('hex') }
+      writeFileSync(manifest, JSON.stringify(declaration))
+      const missingSidecar = spawnSync('bash', native, {
         encoding: 'utf8',
       })
       expect(missingSidecar.status).toBe(1)
-      expect(missingSidecar.stderr).toContain('openbuff-intelligence sidecar is missing')
-
-      writeFileSync(join(dir, 'openbuff-intelligence'), 'native-bin')
-      const withSidecar = spawnSync('bash', [script, dir, 'openbuff'], {
+      expect(missingSidecar.stderr).toContain('openbuff-intelligence sidecar')
+      writeFileSync(join(dir, 'openbuff-intelligence'), 'native-bin', {mode: 0o755})
+      const withSidecar = spawnSync('bash', native, {
         encoding: 'utf8',
       })
       expect(withSidecar.status).toBe(0)
       const withSidecarLines = withSidecar.stdout.trim().split('\n')
       expect(withSidecarLines).toContain('repository-intelligence-manifest.json')
       expect(withSidecarLines).toContain('openbuff-intelligence')
+      for (const change of [{protocolVersion: 1}, {arch:'arm64'}, {sha256:'0'.repeat(64)}, {backend:'embedded'}]) {
+        writeFileSync(manifest, JSON.stringify({...declaration, ...change}))
+        expect(spawnSync('bash', native).status).toBe(1)
+      }
+      writeFileSync(manifest, JSON.stringify({protocolVersion: 1, backend: 'embedded', platform: 'linux', arch: 'arm64'}))
+      expect(spawnSync('bash', embedded).status).toBe(1)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

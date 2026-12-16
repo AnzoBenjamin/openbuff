@@ -453,6 +453,30 @@ describe('file-walker walkProject', () => {
 })
 
 describe('file-walker statProjectFiles', () => {
+  test('keeps request order and reads each directory policy once per call', async () => {
+    const paths = Array.from({ length: 43 }, (_, i) => `src/d${i % 3}/f${i}.ts`)
+    const root = await makeTempProject(Object.fromEntries(paths.map(p => [p, 'export const q = 1'])))
+    const policy = path.join(root, 'src/.openbuffignore')
+    await fs.promises.writeFile(policy, 'd1/\n')
+    const reads = spyOn(fs.promises, 'readFile')
+    try {
+      const listed = async () => (await statProjectFiles(root, paths)).map(file => file.relativePath)
+      expect(await listed()).toEqual(paths.filter(p => !p.startsWith('src/d1/')))
+      expect(reads.mock.calls.filter(([file]) => file === policy)).toHaveLength(1)
+      await fs.promises.writeFile(policy, 'd0/\n')
+      expect(await listed()).toEqual(paths.filter(p => !p.startsWith('src/d0/')))
+      expect(reads.mock.calls.filter(([file]) => file === policy)).toHaveLength(2)
+    } finally {
+      reads.mockRestore()
+    }
+  })
+
+  test('direct lookups skip a symlinked parent like recursive discovery', async () => {
+    const root = await makeTempProject({ 'src/real.ts': 'export const value = 1' })
+    await fs.promises.symlink(path.join(root, 'src'), path.join(root, 'alias'), 'junction')
+    const listed = await statProjectFiles(root, ['alias/real.ts', 'src/real.ts'])
+    expect(listed.map(file => file.relativePath)).toEqual(['src/real.ts'])
+  })
   test('stats only the requested paths and applies walker filters', async () => {
     const root = await makeTempProject({
       'src/keep.ts': 'export const keep = true\n',

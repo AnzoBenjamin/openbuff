@@ -98,7 +98,8 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
   const identityWidth = width - 2 * inset - controlsWidth - 3
   const name = cleanLabel(identity?.name ?? '')
   const branch = cleanLabel(identity?.branch ?? '')
-  const checkout = fitIdentity(cleanLabel(keyHint || name), keyHint ? '' : branch, identityWidth, ascii)
+  const shownHint = keyHint && ascii ? keyHint.replaceAll('…', '...') : keyHint
+  const checkout = fitIdentity(cleanLabel(shownHint || name), shownHint ? '' : branch, identityWidth, ascii)
   const notice = attention > 0 ? t('Needs input {0}', attention) : cleanLabel(statusBadge ?? '')
   const showNotice = notice && width >= 60 &&
     measureWidth(notice) + 1 <= (checkout ? identityWidth - measureWidth(checkout) : identityWidth + 3)

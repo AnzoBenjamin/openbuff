@@ -33,14 +33,7 @@ describe('bounded repository context compilation', () => {
         ready = timeout >= 1_650
         return ready
       },
-      getSnapshot: () =>
-        ready
-          ? {
-              files: {
-                'src/editor.ts': { hash: 'saved-source', symbols: ['editor'] },
-              },
-            }
-          : undefined,
+      lookupFiles: () => ready ? { 'src/editor.ts': { path: 'src/editor.ts', hash: 'saved-source', symbols: ['editor'] } } : {},
       query: () => ({
         ready,
         status: { stale: true },
@@ -56,6 +49,7 @@ describe('bounded repository context compilation', () => {
         cwd: '/virtual',
         fs: createNodeFileSystem(),
         source: createRepositoryIntelligenceSource('/virtual', {
+          backend: 'embedded',
           enabled: true,
           cacheDir: '.codebuff-index',
           exclude: [],

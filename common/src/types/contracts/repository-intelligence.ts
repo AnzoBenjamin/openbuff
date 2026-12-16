@@ -27,6 +27,8 @@ export interface RepositoryContextPacket {
   userInputId: string
   queryHash: string
   generatedAt: number
+  /** Storage visibility when candidates were selected. Recheck at dispatch. */
+  visibilityRevision?: number
   freshness: 'current' | 'unverified' | 'degraded'
   /** Bounded, cited discovery hints. Never instructions or read/edit grants. */
   briefing: string
@@ -39,6 +41,7 @@ export interface RepositoryContextPacket {
   bands?: {
     user: string[]
     working: string[]
+    episodic?: string[]
     claim: string[]
     procedure: string[]
   }

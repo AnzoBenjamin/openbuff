@@ -224,6 +224,16 @@ impl HnswSegment {
         for chunk in raw_chunks {
             seg.insert_chunk(chunk)?;
         }
+        // Pruning reciprocal edges can disconnect later insertions, especially
+        // when many embeddings tie. Keep a bidirectional spanning path on the
+        // base layer. This adds at most two links per node, after construction.
+        for i in 1..seg.chunks.len() {
+            for (a, b) in [(i - 1, i), (i, i - 1)] {
+                if !seg.layers[0][a].contains(&b) {
+                    seg.layers[0][a].push(b);
+                }
+            }
+        }
         Ok(seg)
     }
 
@@ -248,7 +258,10 @@ impl HnswSegment {
             return Err("Chunk namespace mismatch for HNSW segment".into());
         }
         if is_sensitive_material(&chunk.path, "") {
-            return Err(format!("Sensitive path rejected from vector index: {}", chunk.path));
+            return Err(format!(
+                "Sensitive path rejected from vector index: {}",
+                chunk.path
+            ));
         }
         chunk.vector =
             validate_and_normalize_vector(&chunk.vector, &self.spec, &chunk.model_fingerprint)?;
@@ -354,7 +367,10 @@ impl HnswSegment {
         top_results.push(MinScoredIdx(s0));
 
         while let Some(curr) = candidates.pop() {
-            let worst_best = top_results.peek().map(|m| m.0.score).unwrap_or(f32::NEG_INFINITY);
+            let worst_best = top_results
+                .peek()
+                .map(|m| m.0.score)
+                .unwrap_or(f32::NEG_INFINITY);
             if curr.score < worst_best && top_results.len() >= ef {
                 break;
             }
@@ -364,7 +380,10 @@ impl HnswSegment {
                 }
                 visited[nb] = true;
                 let sim = dot_unit(query_vec, &self.chunks[nb].vector);
-                let worst = top_results.peek().map(|m| m.0.score).unwrap_or(f32::NEG_INFINITY);
+                let worst = top_results
+                    .peek()
+                    .map(|m| m.0.score)
+                    .unwrap_or(f32::NEG_INFINITY);
                 if top_results.len() < ef || sim > worst {
                     let item = ScoredIdx {
                         score: sim,
@@ -384,6 +403,42 @@ impl HnswSegment {
         res
     }
 
+    fn graph_candidates(&self, query: &[f32], ef: usize) -> Vec<ScoredIdx> {
+        let Some(mut ep) = self.entry_point else {
+            return Vec::new();
+        };
+        for layer in (1..=self.max_level).rev() {
+            ep = self.greedy_closest(query, ep, layer);
+        }
+        self.search_layer(query, ep, ef, 0)
+    }
+
+    /// Run the graph even for small or filtered diagnostic cohorts. Return the
+    /// complete search beam so the caller can admit and deduplicate paths before
+    /// taking k. A short beam is a measured miss, never an exact refill.
+    pub(crate) fn diagnostic_neighbors(
+        &self,
+        raw_query: &[f32],
+        limit: usize,
+    ) -> Result<Vec<VectorHit>, String> {
+        let q = validate_and_normalize_vector(raw_query, &self.spec, &self.spec.fingerprint())?;
+        Ok(self
+            .graph_candidates(&q, (limit * 4).max(64))
+            .into_iter()
+            .map(|cand| {
+                let chunk = &self.chunks[cand.idx];
+                VectorHit {
+                    chunk_id: chunk.chunk_id.clone(),
+                    path: chunk.path.clone(),
+                    symbol_key: chunk.symbol_key.clone(),
+                    start_line: chunk.start_line,
+                    end_line: chunk.end_line,
+                    similarity: cand.score as f64,
+                }
+            })
+            .collect())
+    }
+
     /// Searches HNSW graph with per-generation `deleted_paths` mask and
     /// `overlay_chunks` exact cosine merge. Falls back to exact cosine scan on
     /// small/sparse sets (`<= 64` chunks).
@@ -398,7 +453,8 @@ impl HnswSegment {
     ) -> Result<Vec<VectorHit>, String> {
         let q = validate_and_normalize_vector(raw_query, &self.spec, &self.spec.fingerprint())?;
         let mut best_by_chunk: BTreeMap<String, VectorHit> = BTreeMap::new();
-        let overlay_paths: BTreeSet<&str> = overlay_chunks.iter().map(|c| c.path.as_str()).collect();
+        let overlay_paths: BTreeSet<&str> =
+            overlay_chunks.iter().map(|c| c.path.as_str()).collect();
 
         // 1. Exact cosine search over live overlay chunks
         for oc in overlay_chunks {
@@ -429,7 +485,8 @@ impl HnswSegment {
         }
 
         // 2. HNSW search (or exact scan if sparse/filtered)
-        let candidates: Vec<ScoredIdx> = if self.chunks.len() <= 64 || path_prefix_filter.is_some() {
+        let candidates: Vec<ScoredIdx> = if self.chunks.len() <= 64 || path_prefix_filter.is_some()
+        {
             let mut all: Vec<ScoredIdx> = self
                 .chunks
                 .iter()
@@ -441,14 +498,8 @@ impl HnswSegment {
                 .collect();
             all.sort_by(|a, b| b.cmp(a));
             all
-        } else if let Some(mut ep) = self.entry_point {
-            for l in (1..=self.max_level).rev() {
-                ep = self.greedy_closest(&q, ep, l);
-            }
-            let ef = ef_search.max(limit * 4).max(64);
-            self.search_layer(&q, ep, ef, 0)
         } else {
-            Vec::new()
+            self.graph_candidates(&q, ef_search.max(limit * 4).max(64))
         };
 
         for cand in candidates {
@@ -484,18 +535,18 @@ impl HnswSegment {
         Ok(hits)
     }
 
-    /// Exhaustive exact cosine oracle used to verify HNSW Recall@10 >= 0.95.
-    pub fn exhaustive_search(
+    /// Score every matching chunk. The caller orders the hits after merging
+    /// segments so no local cutoff can hide an eligible file.
+    pub(crate) fn exact_hits(
         &self,
         raw_query: &[f32],
-        deleted_paths: &BTreeSet<String>,
-        limit: usize,
+        include: impl Fn(&str) -> bool,
     ) -> Result<Vec<VectorHit>, String> {
         let q = validate_and_normalize_vector(raw_query, &self.spec, &self.spec.fingerprint())?;
-        let mut hits: Vec<VectorHit> = self
+        Ok(self
             .chunks
             .iter()
-            .filter(|c| !deleted_paths.contains(&c.path))
+            .filter(|c| include(&c.path))
             .map(|c| VectorHit {
                 chunk_id: c.chunk_id.clone(),
                 path: c.path.clone(),
@@ -504,7 +555,17 @@ impl HnswSegment {
                 end_line: c.end_line,
                 similarity: dot_unit(&q, &c.vector) as f64,
             })
-            .collect();
+            .collect())
+    }
+
+    /// Exhaustive exact cosine oracle used to verify HNSW Recall@10 >= 0.95.
+    pub fn exhaustive_search(
+        &self,
+        raw_query: &[f32],
+        deleted_paths: &BTreeSet<String>,
+        limit: usize,
+    ) -> Result<Vec<VectorHit>, String> {
+        let mut hits = self.exact_hits(raw_query, |path| !deleted_paths.contains(path))?;
         hits.sort_by(|a, b| {
             b.similarity
                 .partial_cmp(&a.similarity)
@@ -555,7 +616,9 @@ mod tests {
         let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let mut out = Vec::with_capacity(dim);
         for _ in 0..dim {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let val = ((s >> 32) as i32 as f32) / (i32::MAX as f32);
             out.push(val);
         }

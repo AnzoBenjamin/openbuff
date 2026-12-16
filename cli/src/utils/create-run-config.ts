@@ -1,4 +1,3 @@
-import { createRepositoryIntelligenceSource } from '@openbuff/sdk'
 import {
   isEnvTemplatePath,
   isMandatorySensitiveReadPath,
@@ -6,7 +5,6 @@ import {
 
 import { MAX_AGENT_STEPS_DEFAULT } from '@codebuff/common/constants/agents'
 import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
-import { IndexManager } from '@codebuff/indexer'
 import { loadProviderConfigSync } from '@openbuff/sdk'
 
 import { getProjectRoot } from '../project-files'
@@ -18,7 +16,6 @@ import {
   createRunEventHandlers,
   createStreamChunkHandler,
 } from './sdk-event-handlers'
-import { ensureIndexWorkspaceWatcher } from './index-workspace-watcher'
 import { resolveCommandApprovalMode } from './command-approvals'
 import { localTmuxPlaybackOptions } from './local-tmux-playback'
 
@@ -186,21 +183,6 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
     resumeInterruptedTurn,
   } = params
 
-  try {
-    const indexingConfig = loadProviderConfigSync().config.indexing
-    if (indexingConfig.enabled !== false) {
-      const projectRoot = getProjectRoot()
-      const manager = IndexManager.getInstance(projectRoot, indexingConfig)
-      ensureIndexWorkspaceWatcher({
-        projectRoot,
-        config: indexingConfig,
-        manager,
-      })
-    }
-  } catch {
-    // Best-effort; age-based index integrity sweeps remain available.
-  }
-
   const loadedConfig = loadProviderConfigSync().config
   const approvalMode = resolveCommandApprovalMode(loadedConfig.approvalMode)
   const sandboxMode = loadedConfig.sandbox?.mode ?? 'unrestricted'
@@ -219,7 +201,6 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
     ...(params.runAuthority === 'plan' ? { runAuthority: params.runAuthority } : {}),
     prompt,
     content,
-    repositoryIntelligence: createRepositoryIntelligenceSource(projectRoot, loadedConfig.indexing),
     ...(params.compactionPlanSession !== undefined ? { compactionPlanSession: params.compactionPlanSession, contextPlannerInputOrigin: 'plan-link' as const } : {}),
     readCompactionRecoveryPlan: createCompactionRecoveryPlanReader(projectRoot),
     previousRun: previousRunState ?? undefined,
@@ -261,49 +242,9 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
       return response.answers?.[0]?.selectedOption === 'Allow once'
     },
     onFilesystemMutation: (event: FilesystemMutationEvent) => {
+      // The SDK has already notified the admitted source engine for this run.
       try { params.onFilesystemMutation?.(event) }
-      catch { /* Optional private evidence cannot disable index invalidation. */ }
-      try {
-        const indexingConfig = loadProviderConfigSync().config.indexing
-        if (indexingConfig.enabled === false) return
-        const changedPaths: string[] = []
-        const deletedPaths: string[] = []
-        for (const action of event.actions) {
-          if (action.action === 'delete') {
-            deletedPaths.push(action.path)
-          } else if (action.action === 'move') {
-            deletedPaths.push(action.path)
-            if (action.destinationPath)
-              changedPaths.push(action.destinationPath)
-          } else {
-            changedPaths.push(action.path)
-          }
-        }
-        IndexManager.getInstance(
-          getProjectRoot(),
-          indexingConfig,
-        ).markPathsChanged({
-          changedPaths,
-          deletedPaths,
-          complete: true,
-          revision: event.workspaceRevision,
-        })
-      } catch {
-        // Best-effort; never let index bookkeeping affect the run.
-      }
-    },
-    // Unknown mutation surfaces (terminal/custom/MCP tools) cannot provide a
-    // safe path delta. Retain the compatibility callback as a conservative
-    // full-refresh fallback; confirmed SDK mutations use the detailed callback
-    // above and do not invoke this path.
-    onFilesChanged: () => {
-      try {
-        const indexingConfig = loadProviderConfigSync().config.indexing
-        if (indexingConfig.enabled === false) return
-        IndexManager.getInstance(getProjectRoot(), indexingConfig).markStale()
-      } catch {
-        // Best-effort; never let index bookkeeping affect the run.
-      }
+      catch { /* Optional private observations cannot affect the committed edit. */ }
     },
     ...(tmux ?? { fileFilter: createCliFileFilter(sandboxMode) }),
   }

@@ -359,8 +359,10 @@ rather than returning early and claiming execution credit. Restart rollback
 only touches owned postimages; foreign replacements remain unresolved. These
 are recoverable groups, with no atomic multi-file or power-loss namespace
 claim. Windows Git landing/snapshot publication and nonempty POSIX transaction
-imports remain explicitly unavailable. macOS native grouped transactions are
-still unavailable; selecting an unsupported authority operation never falls
+imports remain explicitly unavailable. macOS native grouped file transactions
+use held directory descriptors, exclusive renames and metadata-preserving
+replacements (including ACLs and bounded extended attributes/resource forks);
+selecting an unsupported authority operation on any platform still never falls
 back to a different writer. Check
 CI's per-platform evidence artifacts before claiming platform parity. Local
 Linux evidence does not certify hosted macOS/Windows execution.
@@ -368,11 +370,13 @@ Linux evidence does not certify hosted macOS/Windows execution.
 P1–P3 completion is recorded in
 [the native acceptance evidence](../.agents/sessions/fresh-workspaces/evidence/native-platform-acceptance.json).
 It maps the original observation, navigation, editing/recovery and language gates
-to their suites and successful native runner receipts. macOS editor acceptance
-uses cooperative CAS; Linux/Windows also execute native daemon integration.
+to their suites and successful native runner receipts. The initial P1–P3
+macOS receipt used cooperative CAS before native macOS file transactions landed;
+subsequent `editor-platform` runs build and execute `openbuff-native` on Linux,
+macOS, and Windows.
 These package gates permit negotiated TS/native authority and explicit refusal
-of unsupported selected operations. They do not require macOS native grouped
-transactions, Windows Git publication or populated POSIX migration imports;
+of unsupported selected operations. They do not require Windows Git publication
+or populated POSIX migration imports;
 those remain separate backend compatibility work.
 
 To reproduce the Linux platform receipt locally, use a new evidence path:
@@ -387,9 +391,9 @@ list on each OS after installing pinned Bun/Node and building the SDK. The
 actual macOS and Windows outcomes are only established by those runner receipts;
 configuration of a CI matrix alone is not acceptance evidence.
 
-The Linux and Windows editor-platform jobs also build `openbuff-native`, run
-its OS-specific Rust library tests, and execute the real daemon through the
-SDK and editor. To reproduce against a current Linux binary:
+The Linux, macOS, and Windows `editor-platform` jobs also build `openbuff-native`,
+run its OS-specific Rust library tests, and execute the real daemon through the
+SDK and editor. To reproduce against a current Linux or macOS binary:
 
 ```bash
 OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
@@ -429,7 +433,7 @@ Run the performance checks separately on an idle machine with at least 2 GiB of 
 
 ```sh
 cd cli
-NODE_ENV=development OPENBUFF_WORKSPACE_BENCHMARKS=1 bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate -t 'workspace mounted input|workspace document and inventory budget' ./src/__tests__/workspace-shell-chat.test.tsx ./src/workspace/__tests__/workspace-benchmarks.test.ts
+NODE_ENV=development OPENBUFF_WORKSPACE_BENCHMARKS=1 bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate -t 'workspace mounted input|long-line viewport editing|workspace document and inventory budget' ./src/__tests__/workspace-shell-chat.test.tsx ./src/components/workspace/__tests__/editor-pane.test.tsx ./src/workspace/__tests__/workspace-benchmarks.test.ts
 ```
 
 The OpenTUI test checks each selected row after keyboard input with and without incoming agent and log updates. Report p95 over 40 frames per condition. The document tests use separate processes and physically written files. Report first window, cold seek, indexed seek, full search and sampled RSS independently. Single file runs cannot establish a latency distribution.

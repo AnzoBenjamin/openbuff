@@ -1,4 +1,14 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
+
+import { clearProviderConfigCacheForTest } from '@openbuff/sdk'
+
+import {
+  closeProjectSourceIndex,
+  getProjectSourceIndex,
+} from '../../utils/project-source-index'
 
 import {
   runMcpCommand,
@@ -113,6 +123,52 @@ function makeHarness(makeMemory: RunMcpDeps['makeMemory']) {
   }
 }
 
+describe('runMcpCommand index selection', () => {
+  test('the default local client passes the shared project controller', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mcp-project-index-'))
+    const configPath = join(root, 'openbuff.json')
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        indexing: { enabled: true, cacheDir: '.codebuff-index' },
+      }),
+    )
+    const previousConfig = process.env.OPENBUFF_PROVIDER_CONFIG
+    process.env.OPENBUFF_PROVIDER_CONFIG = configPath
+    clearProviderConfigCacheForTest()
+    const harness = makeHarness(async () => null)
+    const { makeClient, makeIndex, ...deps } = harness.deps
+    try {
+      const handle = await runMcpCommand({}, { ...deps, projectRoot: root })
+      try {
+        const source = getProjectSourceIndex(root)
+        expect(source).toBeDefined()
+        expect(harness.sessionData()?.sourceIndex).toBe(source)
+        expect(harness.sessionData()?.index).toBeUndefined()
+        expect(harness.stderrLines.join('\n')).toContain('query_index enabled')
+      } finally {
+        await handle.close()
+      }
+    } finally {
+      await closeProjectSourceIndex(root)
+      if (previousConfig === undefined)
+        delete process.env.OPENBUFF_PROVIDER_CONFIG
+      else process.env.OPENBUFF_PROVIDER_CONFIG = previousConfig
+      clearProviderConfigCacheForTest()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('an explicit legacy factory owns selection even when it disables indexing', async () => {
+    const harness = makeHarness(async () => null)
+    const handle = await runMcpCommand({}, harness.deps)
+    expect(harness.sessionData()?.sourceIndex).toBeUndefined()
+    expect(harness.sessionData()?.index).toBeUndefined()
+    expect(harness.stderrLines.join('\n')).toContain('query_index disabled')
+    await handle.close()
+  })
+})
+
 describe('runMcpCommand memory seam', () => {
   const args: McpCommandArgs = {}
 
@@ -192,11 +248,9 @@ function makeOwnershipHarness(
   // Identity/cancellation plumbing only; no real authority is dispatched here.
   const context = {} as InjectedExecutionContext
   let setupOptions:
-    | Parameters<NonNullable<RunMcpDeps['makeExecution']>>[0]
-    | undefined
+    Parameters<NonNullable<RunMcpDeps['makeExecution']>>[0] | undefined
   let serverOptions:
-    | Parameters<NonNullable<RunMcpDeps['runMcpImpl']>>[0]
-    | undefined
+    Parameters<NonNullable<RunMcpDeps['runMcpImpl']>>[0] | undefined
   let hostCloses = 0
   let serverCloses = 0
   const requestSignals: Array<AbortSignal | undefined> = []

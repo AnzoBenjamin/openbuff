@@ -414,8 +414,20 @@ export const sendPromptCommand = async (
     ) {
       // Queue the complete payload, but do not accept/auto-retry it or replay
       // a command that also requires local transcript effects.
-      params.parkRejectedPrompt?.(prompt, capturedAttachments, mode, ...queueArgs)
+      try {
+        params.parkRejectedPrompt?.(prompt, capturedAttachments, mode, ...queueArgs)
+      } catch (error) {
+        logger.warn({ error }, '[prompt-admission] failed to park rejected prompt')
+        params.setMessages((previous) => [
+          ...previous,
+          getSystemMessage(
+            `Rejected prompt could not be parked in the review queue (${error instanceof Error ? error.message : String(error)}).`,
+          ),
+        ])
+        return false
+      }
     }
+    return true
   }
 
   // A live turn or an open backlog gets priority; a parked backlog is not
@@ -467,7 +479,13 @@ export const sendPromptCommand = async (
       retryable: true,
     }
   }
-  if (result.status !== 'accepted') restoreRejectedInput(result, true)
+  if (result.status !== 'accepted' && !restoreRejectedInput(result, true)) {
+    result = {
+      status: 'rejected',
+      reason: 'review-queue-refused',
+      retryable: false,
+    }
+  }
   setTimeout(() => params.scrollToLatest(), 0)
   return result
 }
