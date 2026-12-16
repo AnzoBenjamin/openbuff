@@ -364,7 +364,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Native workspace watcher subscribing before listing and enforcing watch budgets.
 #[cfg(all(unix, any(test, target_os = "macos")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StartupStamp {
+pub(crate) struct StartupStamp {
     dev: u64,
     ino: u64,
     len: u64,
@@ -376,7 +376,7 @@ pub(super) struct StartupStamp {
 
 #[cfg(all(unix, any(test, target_os = "macos")))]
 impl StartupStamp {
-    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
             dev: meta.dev(),

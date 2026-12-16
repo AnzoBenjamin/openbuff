@@ -94,6 +94,17 @@ impl NativeWorkspaceWatcher {
     }
 
     #[cfg(all(unix, any(test, target_os = "macos")))]
+    pub(crate) fn acknowledge_published_files(&mut self, files: &[(String, super::StartupStamp)]) {
+        if !self.suppresses_prestart_fsevents() {
+            return;
+        }
+        for (path, stamp) in files {
+            self.discovered_files.insert(path.clone());
+            self.startup_stamps.insert(path.clone(), *stamp);
+        }
+    }
+
+    #[cfg(all(unix, any(test, target_os = "macos")))]
     fn is_unchanged_startup_entry(&mut self, path: &str, meta: &fs::Metadata) -> bool {
         let Some(&recorded) = self.startup_stamps.get(path) else {
             return false;

@@ -829,6 +829,8 @@ impl IntelligenceEngine {
         let mut files_parsed = 0usize;
         let mut changed_for_closure = Vec::new();
         let mut imports = BTreeMap::new();
+        #[cfg(all(unix, any(test, target_os = "macos")))]
+        let mut published_stamps: Vec<(String, crate::watch::StartupStamp)> = Vec::new();
         // 2. Process modified / discovered files incrementally
         for rel_path in &candidate_paths {
             if matcher.is_excluded(rel_path) {
@@ -869,6 +871,11 @@ impl IntelligenceEngine {
             };
             files_hashed += 1;
             wt.hashed_files_count += 1;
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            published_stamps.push((
+                rel_path.clone(),
+                crate::watch::StartupStamp::from_metadata(&meta),
+            ));
             let digest = content_sha256(&bytes);
 
             if let Some((_, prev_mtime, ref prev_sha)) = prev_meta {
@@ -1120,6 +1127,10 @@ impl IntelligenceEngine {
                 pub_outcome.journal_cursor,
             )?;
             tx.commit().map_err(|e| e.to_string())?;
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            if let Some(watcher) = wt.watcher.as_mut() {
+                watcher.acknowledge_published_files(&published_stamps);
+            }
             if invalidated_dependents.len() > 16 || files_parsed > 16 {
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = optimize_lexical(&self.conn);

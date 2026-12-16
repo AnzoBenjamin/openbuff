@@ -440,7 +440,17 @@ fn published_deletes_invalidate_cached_and_shadow_model_segments_across_clients(
     assert_eq!(reader.full_graph_hydrations(), 2);
     assert_eq!(writer.full_graph_hydrations(), 0);
     ws.write("a.ts", "export function third() {}");
-    assert_eq!(q(&mut reader, "model-a")["results"], json!([]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if q(&mut reader, "model-a")["results"] == json!([]) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for watch invalidation of a.ts"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
