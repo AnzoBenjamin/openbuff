@@ -321,6 +321,7 @@ fn macos_fsevents_suppresses_stale_prestart_events_but_delivers_real_edits() {
             ("src/app.ts", Action::Changed),
         ])),
         Ok(batch(&[("src/app.ts", Action::Changed)])),
+        Ok(batch(&[("src/app.ts", Action::Changed)])),
     ]));
     assert!(watcher.start_recursive(Ok(Box::new(script))).is_empty());
     // Stale pre-start FSEvents for untouched directory and file are suppressed.
@@ -338,6 +339,8 @@ fn macos_fsevents_suppresses_stale_prestart_events_but_delivers_real_edits() {
     assert_eq!(edited.len(), 1);
     assert_eq!(edited[0].relative_path, "src/app.ts");
     assert_eq!(edited[0].kind, WatchEventKind::Modified);
+    // A duplicate FSEvent for the exact same post-edit metadata is deduplicated.
+    assert!(watcher.poll_events().is_empty());
 }
 
 #[cfg(any(target_os = "macos", windows))]
