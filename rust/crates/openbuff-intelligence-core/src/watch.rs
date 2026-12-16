@@ -362,6 +362,34 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Native workspace watcher subscribing before listing and enforcing watch budgets.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StartupStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(all(unix, any(test, target_os = "macos")))]
+impl StartupStamp {
+    pub(super) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 pub struct NativeWorkspaceWatcher {
     backend: Backend,
     canonical_root: PathBuf,
@@ -385,6 +413,8 @@ pub struct NativeWorkspaceWatcher {
     watched_dirs: BTreeSet<String>,
     #[cfg(any(test, not(target_os = "linux")))]
     file_fingerprints: BTreeMap<String, [u8; 32]>,
+    #[cfg(all(unix, any(test, target_os = "macos")))]
+    startup_stamps: BTreeMap<String, StartupStamp>,
 }
 
 impl NativeWorkspaceWatcher {
@@ -448,6 +478,8 @@ impl NativeWorkspaceWatcher {
             watched_dirs: BTreeSet::new(),
             #[cfg(any(test, not(target_os = "linux")))]
             file_fingerprints: BTreeMap::new(),
+            #[cfg(all(unix, any(test, target_os = "macos")))]
+            startup_stamps: BTreeMap::new(),
         };
 
         #[cfg(target_os = "linux")]
@@ -674,10 +706,21 @@ impl NativeWorkspaceWatcher {
                     continue;
                 }
                 if meta.is_dir() {
+                    #[cfg(all(unix, any(test, target_os = "macos")))]
+                    if !report_files && self.suppresses_prestart_fsevents() {
+                        self.startup_stamps
+                            .insert(rel_path.clone(), StartupStamp::from_metadata(&meta));
+                    }
                     subdirs.push((path, rel_path));
                 } else if meta.is_file() {
                     if report_files {
                         events.push(self.emit(rel_path.clone(), WatchEventKind::Modified));
+                    } else {
+                        #[cfg(all(unix, any(test, target_os = "macos")))]
+                        if self.suppresses_prestart_fsevents() {
+                            self.startup_stamps
+                                .insert(rel_path.clone(), StartupStamp::from_metadata(&meta));
+                        }
                     }
                     self.discovered_files.insert(rel_path);
                 }
