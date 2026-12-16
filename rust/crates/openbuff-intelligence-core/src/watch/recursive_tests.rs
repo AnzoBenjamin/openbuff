@@ -293,6 +293,53 @@ fn recursive_events_cannot_walk_outside_the_admitted_root() {
     assert!(events.iter().all(|e| matches!(e.kind, WatchEventKind::Gap { .. })));
 }
 
+#[cfg(unix)]
+#[test]
+fn macos_fsevents_suppresses_stale_prestart_events_but_delivers_real_edits() {
+    struct MacScript(VecDeque<Result<Batch, &'static str>>);
+    impl Producer for MacScript {
+        fn adapter(&self) -> &'static str {
+            "macos-fsevents"
+        }
+        fn drain(&mut self) -> Result<Batch, &'static str> {
+            self.0.pop_front().unwrap_or_else(|| Ok(Batch::default()))
+        }
+    }
+
+    let root = Workspace::new("macos-prestart");
+    fs::create_dir_all(root.0.join("src")).unwrap();
+    let file = root.0.join("src/app.ts");
+    fs::write(&file, "export const v = 1;").unwrap();
+    let old_mtime = fs::metadata(&file).unwrap().modified().unwrap();
+
+    let mut watcher = root.watch();
+    let script = MacScript(VecDeque::from([
+        Ok(Batch::default()),
+        Ok(batch(&[
+            ("src", Action::Rescan),
+            ("src/app.ts", Action::Rescan),
+            ("src/app.ts", Action::Changed),
+        ])),
+        Ok(batch(&[("src/app.ts", Action::Changed)])),
+    ]));
+    assert!(watcher.start_recursive(Ok(Box::new(script))).is_empty());
+    // Stale pre-start FSEvents for untouched directory and file are suppressed.
+    assert!(watcher.poll_events().is_empty());
+
+    // Even an edit that restores mtime advances ctime and must be delivered.
+    fs::write(&file, "export const v = 2;").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let edited = watcher.poll_events();
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0].relative_path, "src/app.ts");
+    assert_eq!(edited[0].kind, WatchEventKind::Modified);
+}
+
 #[cfg(any(target_os = "macos", windows))]
 #[test]
 fn native_subscription_observes_unicode_edits_renames_and_shutdown() {

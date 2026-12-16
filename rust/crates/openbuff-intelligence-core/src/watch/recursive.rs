@@ -88,11 +88,35 @@ fn valid(path: &str) -> bool {
 }
 
 impl NativeWorkspaceWatcher {
+    #[cfg(all(unix, any(test, target_os = "macos")))]
+    pub(super) fn suppresses_prestart_fsevents(&self) -> bool {
+        matches!(&self.backend, Backend::Recursive(p) if p.adapter() == "macos-fsevents")
+    }
+
+    #[cfg(all(unix, any(test, target_os = "macos")))]
+    fn is_unchanged_startup_entry(&mut self, path: &str, meta: &fs::Metadata) -> bool {
+        let Some(&recorded) = self.startup_stamps.get(path) else {
+            return false;
+        };
+        if super::StartupStamp::from_metadata(meta) == recorded {
+            return true;
+        }
+        self.startup_stamps.remove(path);
+        false
+    }
+
+    #[cfg(not(all(unix, any(test, target_os = "macos"))))]
+    fn is_unchanged_startup_entry(&mut self, _path: &str, _meta: &fs::Metadata) -> bool {
+        false
+    }
+
     pub(super) fn start_recursive(
         &mut self,
         subscription: Result<Box<dyn Producer>, &'static str>,
     ) -> Vec<ObservedWatchEvent> {
         let mut events = Vec::new();
+        #[cfg(all(unix, any(test, target_os = "macos")))]
+        self.startup_stamps.clear();
         match subscription {
             Ok(producer) => self.backend = Backend::Recursive(producer),
             Err(reason) => {
@@ -217,16 +241,29 @@ impl NativeWorkspaceWatcher {
             };
             if meta.is_dir() {
                 if self.discovered_files.remove(&prefix) {
+                    #[cfg(all(unix, any(test, target_os = "macos")))]
+                    self.startup_stamps.remove(&prefix);
                     out.push(self.emit(prefix.clone(), WatchEventKind::Deleted));
                 }
                 if !self.watched_dirs.contains(&prefix)
                     || (prefix == path && action == Action::Rescan)
                 {
+                    if self.watched_dirs.contains(&prefix)
+                        && self.is_unchanged_startup_entry(&prefix, &meta)
+                    {
+                        return;
+                    }
                     self.forget_directory(&prefix, out);
                     self.walk_directories(prefix, true, out);
                     return;
                 }
             } else {
+                if meta.is_file()
+                    && self.discovered_files.contains(&prefix)
+                    && self.is_unchanged_startup_entry(&prefix, &meta)
+                {
+                    return;
+                }
                 self.forget_directory(&prefix, out);
                 if meta.is_file() {
                     self.discovered_files.insert(prefix.clone());
@@ -238,6 +275,8 @@ impl NativeWorkspaceWatcher {
     }
 
     fn remove_path(&mut self, path: String, out: &mut Vec<ObservedWatchEvent>) {
+        #[cfg(all(unix, any(test, target_os = "macos")))]
+        self.startup_stamps.remove(&path);
         if !self.forget_directory(&path, out) {
             self.discovered_files.remove(&path);
             out.push(self.emit(path, WatchEventKind::Deleted));
@@ -249,6 +288,9 @@ impl NativeWorkspaceWatcher {
             return false;
         }
         let prefix = format!("{path}/");
+        #[cfg(all(unix, any(test, target_os = "macos")))]
+        self.startup_stamps
+            .retain(|p, _| p != path && !p.starts_with(&prefix));
         self.watched_dirs.retain(|p| !p.starts_with(&prefix));
         self.excluded_by_policy.retain(|p| !p.starts_with(&prefix));
         self.unobserved_by_limit
