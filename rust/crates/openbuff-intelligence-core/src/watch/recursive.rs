@@ -106,13 +106,14 @@ impl NativeWorkspaceWatcher {
 
     #[cfg(all(unix, any(test, target_os = "macos")))]
     fn is_unchanged_startup_entry(&mut self, path: &str, meta: &fs::Metadata) -> bool {
-        let Some(&recorded) = self.startup_stamps.get(path) else {
+        if !self.suppresses_prestart_fsevents() {
             return false;
-        };
-        if super::StartupStamp::from_metadata(meta) == recorded {
+        }
+        let current = super::StartupStamp::from_metadata(meta);
+        if self.startup_stamps.get(path) == Some(&current) {
             return true;
         }
-        self.startup_stamps.remove(path);
+        self.startup_stamps.insert(path.to_owned(), current);
         false
     }
 
@@ -269,9 +270,10 @@ impl NativeWorkspaceWatcher {
                     return;
                 }
             } else {
+                let already_discovered = self.discovered_files.contains(&prefix);
                 if meta.is_file()
-                    && self.discovered_files.contains(&prefix)
                     && self.is_unchanged_startup_entry(&prefix, &meta)
+                    && already_discovered
                 {
                     return;
                 }
