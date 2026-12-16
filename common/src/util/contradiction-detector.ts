@@ -251,8 +251,9 @@ export function detectContradictions(params: {
   const seenSets = new Set<string>()
   const rawCandidates = [...groups.entries()]
     .filter(
-      ([_topicKey, observationIds]) =>
-        observationIds.length >= 2 && hasDistinctClaims(observationIds),
+      ([topicKey, observationIds]) =>
+        observationIds.length >= 2 &&
+        (chunkTopicKeys.has(topicKey) || hasDistinctClaims(observationIds)),
     )
     .map(([topicKey, observationIds]) => ({
       topicKey,

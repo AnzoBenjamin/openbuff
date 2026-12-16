@@ -4,7 +4,7 @@
 
 - `common/src/types/contracts/repository-intelligence.ts` defines the version-2 native IPC, handle, generation/overlay freshness, coverage, and bounded query/evidence contracts shared by the Rust hosts (`openbuff-intelligence` over Unix sockets and Windows named pipes), indexer, SDK, and CLI.
 - `common/src/tools/params/tool/query-index.ts` aligns the `query_index` tool schema and mode descriptions with the native v2 retrieval and exact graph/command paths.
-- `common/src/util/contradiction-detector.ts` returns typed `ContradictionCandidate[]` proposals with deterministic path/symbol/subject-predicate matching and bounded scoring.
+- `common/src/util/contradiction-detector.ts` returns typed `ContradictionCandidate[]` proposals with deterministic stable-chunk, path/symbol, and subject-predicate matching, keeping shared-chunk live decisions flagged until superseded.
 
 ## Repository intelligence P0 (2026-12-12)
 
