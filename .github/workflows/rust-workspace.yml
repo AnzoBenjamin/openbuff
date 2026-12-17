@@ -24,6 +24,7 @@ name: rust-workspace
 
 on:
   push:
+    branches: ['main']
     paths:
       - "rust/**"
       - "sdk/**"
@@ -48,6 +49,10 @@ on:
       - "bun.lock"
       - ".github/workflows/rust-workspace.yml"
   workflow_dispatch:
+
+concurrency:
+  group: rust-workspace-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

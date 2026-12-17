@@ -212,7 +212,13 @@ fn corruption_recovery_invalidates_all_query_projections_until_a_successful_rebu
         let pin = p.call("open_generation", json!({}));
         p.write("file.ts", "export function AfterRecoveryCanary() {}\n");
         p.write("added.ts", "export const AddedAfterAncestor = 2;\n");
+        p.call(
+            "apply_mutations",
+            json!({"changes":[{"path":"file.ts"},{"path":"added.ts"}]}),
+        );
         let abandoned = p.reconcile();
+        assert_eq!(abandoned["committed"], true, "{abandoned}");
+        assert_ne!(abandoned["generation"], first["generation"], "{abandoned}");
         p.embed_current_files();
         // Populate both graph and vector caches before invalidation.
         p.call("query", json!({"query":"unrelated", "modelFingerprint":"recovery-model", "queryVector":[1.0,0.0]}));
@@ -345,7 +351,10 @@ fn losing_every_generation_still_publishes_a_fresh_monotonic_identity() {
     let first = p.reconcile();
     p.call("open_generation", json!({}));
     p.write("file.ts", "export function RebuiltRecoveryToken() {}\n");
+    p.call("apply_mutations", json!({"changes":[{"path":"file.ts"}]}));
     let last = p.reconcile();
+    assert_eq!(last["committed"], true, "{last}");
+    assert_ne!(last["generation"], first["generation"], "{last}");
     p.corrupt_generation(first["generation"].as_i64().unwrap());
     p.corrupt_generation(last["generation"].as_i64().unwrap());
     let recovered = p.call("recover", json!({}));
