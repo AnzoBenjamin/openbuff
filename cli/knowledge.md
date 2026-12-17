@@ -14,7 +14,7 @@
 ## Repository intelligence P0 (2026-12-12)
 
 - `/index recover` and `/index recover --apply <receipt>` provide read-only lock diagnosis and receipt-verified quarantined recovery; `/index status` reads `getStatus()` directly; `formatIndexStatusChip` prioritizes `recovery-required` and `degraded` ahead of `refreshing`.
-- `workspace-git-revisions.test.ts` and `workspace-git-index.test.ts` use a 20s timeout on multi-process Git fixture tests to tolerate slow Windows CI runners.
+- `workspace-git-revisions.test.ts`, `workspace-git-index.test.ts`, and `workspace-git-merge.test.ts` use 20s–30s timeouts on multi-process Git fixture tests to tolerate slow Windows CI runners.
 
 ## Workspace rendering and input
 

@@ -80,7 +80,7 @@ describe('local Git merge draft service', () => {
     expect((await service.save(capture, 'again')).status).toBe('conflict')
     expect(await readdir(f.root)).toEqual(expect.arrayContaining(['.git', selected]))
     if (!windows) expect((await lstat(f.state)).mode & 0o777).toBe(0o700)
-  }, 15_000)
+  }, 30_000)
 
   test('ordinary merge style maps Git-hoisted common side edges without losing base choice', async () => {
     const stages = { base: 'head\nold\ntail\n', ours: 'head\nshared\nours\nend\ntail\n', theirs: 'head\nshared\ntheirs\nend\ntail\n' }
@@ -88,7 +88,7 @@ describe('local Git merge draft service', () => {
     expect(renderMergeResult(capture.document, {})).toBe(await readFile(f.source, 'utf8'))
     expect(renderMergeResult(capture.document, { 'conflict-1': 'base' })).toBe(stages.base)
     expect(renderMergeResult(capture.document, { 'conflict-1': 'ours' })).toBe(stages.ours)
-  }, 15_000)
+  }, 30_000)
 
   test('real repeated unequal regions retain ordered independent choices', async () => {
     const gap = Array.from({ length: 9 }, (_, i) => `clean ${i}\n`).join('')
@@ -102,7 +102,7 @@ describe('local Git merge draft service', () => {
     expect(text).toBe(`head\nsame\n${gap}theirs\n${gap}many\nours\nlines\none\ntail\n`)
     expect((await service.save(capture, text)).status).toBe('saved')
     expect(await readFile(f.source, 'utf8')).toBe(text)
-  }, 15_000)
+  }, 30_000)
 
   test.each(['base', 'ours', 'theirs', 'both'] as const)('CRLF/BOM/unterminated EOF choice %s uses exact bytes', async choice => {
     const stages = { base: '\ufeffprefix\r\nbase', ours: '\ufeffprefix\r\nours', theirs: '\ufeffprefix\r\ntheirs' }
@@ -111,7 +111,7 @@ describe('local Git merge draft service', () => {
     expect(text).toBe(choice === 'both' ? '\ufeffprefix\r\nourstheirs' : stages[choice])
     expect((await service.save(capture, text)).status).toBe('saved')
     expect(await readFile(f.source)).toEqual(Buffer.from(text))
-  }, 15_000)
+  }, 30_000)
 
   test.each(['clean', 'ours', 'base'])('refuses manual %s edits in a fresh current row, preserving disk', async side => {
     const f = await fixture(), disk = await readFile(f.source, 'utf8')
@@ -119,7 +119,7 @@ describe('local Git merge draft service', () => {
     await writeFile(f.source, altered)
     await expect(f.create().capture(await f.entry())).rejects.toThrow(/Manual edits/)
     expect(await readFile(f.source, 'utf8')).toBe(altered)
-  }, 15_000)
+  }, 30_000)
 
   test('stale candidate, foreign capture, cloned capture and superseded owner are refused', async () => {
     const f = await fixture(), service = f.create(), row = await f.entry()
@@ -131,7 +131,7 @@ describe('local Git merge draft service', () => {
     expect((await service.save(next, 'new', undefined, () => false)).status).toBe('conflict')
     await writeFile(f.source, (await readFile(f.source, 'utf8')) + 'changed')
     await expect(service.capture(row)).rejects.toThrow(/stale/)
-  }, 15_000)
+  }, 30_000)
 
   test.each(['disk', 'identity', 'stage', 'head', 'config', 'dirty', 'scope', 'owner', 'abort'] as const)('refuses %s change after retaining recovery, including under broker publication', async changed => {
     const f = await fixture(), disk = await readFile(f.source, 'utf8')
@@ -161,7 +161,7 @@ describe('local Git merge draft service', () => {
     expect(publication).toBe(true); expect(result.status).not.toBe('saved')
     expect(await readFile(f.source, 'utf8')).toBe(changed === 'disk' ? 'external' : disk)
     expect(await f.persistence.readRecovery(selected)).toMatchObject({ baseText: disk, text: 'intended exact draft' })
-  }, 15_000)
+  }, 30_000)
 
   test('aborts capture and save before I/O; a late cancellation returns the committed saved receipt', async () => {
     const f = await fixture(), abort = new AbortController()
@@ -172,7 +172,7 @@ describe('local Git merge draft service', () => {
     expect((await service.save(capture, 'cancelled draft', AbortSignal.abort())).status).toBe('conflict')
     expect(await service.save(capture, 'committed exact draft', abort.signal)).toMatchObject({ status: 'saved' })
     expect(await readFile(f.source, 'utf8')).toBe('committed exact draft')
-  }, 15_000)
+  }, 30_000)
 
   test('unavailable selected writer is returned honestly and recovery survives refusal', async () => {
     const f = await fixture(), disk = await readFile(f.source, 'utf8')
@@ -184,7 +184,7 @@ describe('local Git merge draft service', () => {
     expect(await service.save(await service.capture(await f.entry()), 'private draft')).toMatchObject({ status: 'unavailable', message: expect.stringContaining('native') })
     expect(await readFile(f.source, 'utf8')).toBe(disk)
     expect(await f.persistence.readRecovery(selected)).toMatchObject({ text: 'private draft' })
-  }, 15_000)
+  }, 30_000)
 
   test('accepts Git exit 127 for 130 ordered conflicts', async () => {
     const gap = 'gap 1\ngap 2\ngap 3\ngap 4\ngap 5\n'
@@ -193,7 +193,7 @@ describe('local Git merge draft service', () => {
     const f = await fixture(stages), capture = await f.create().capture(await f.entry())
     expect(capture.document.parts.filter(part => part.kind === 'conflict')).toHaveLength(130)
     expect(capture.document.parts.filter(part => part.kind === 'conflict').at(-1)?.id).toBe('conflict-130')
-  }, 15_000)
+  }, 30_000)
 
   test.each(['truncated', 'binary', 'identity', 'oversize', 'invalid-utf8', 'dirty', 'scope', 'attributes'] as const)('capture refuses %s without changing disk or the index', async kind => {
     const f = await fixture(), disk = await readFile(f.source), index = await readFile(f.index)
@@ -209,7 +209,7 @@ describe('local Git merge draft service', () => {
     } }
     await expect(f.create({ files, hasUnsavedBuffer: () => kind === 'dirty', canMutate: () => kind !== 'scope' }).capture(await f.entry())).rejects.toThrow()
     expect(await readFile(f.source)).toEqual(disk); expect(await readFile(f.index)).toEqual(index)
-  }, 15_000)
+  }, 30_000)
 
   test('refuses oversized stage bytes even when the worktree is small', async () => {
     const f = await fixture(), disk = await readFile(f.source)
@@ -218,7 +218,7 @@ describe('local Git merge draft service', () => {
     const index = await readFile(f.index)
     await expect(f.create().capture(await f.entry())).rejects.toThrow(/stage exceeds/)
     expect(await readFile(f.source)).toEqual(disk); expect(await readFile(f.index)).toEqual(index)
-  }, 15_000)
+  }, 30_000)
 
   test.skipIf(windows)('selected native persistence refuses guarded save without enrolling another writer', async () => {
     const f = await fixture(), disk = await readFile(f.source), operations: string[] = []
@@ -250,7 +250,7 @@ describe('local Git merge draft service', () => {
       expect(await readFile(f.source)).toEqual(disk)
       expect(await persistence.readRecovery(selected)).toMatchObject({ text: 'private native draft' })
     } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
-  }, 15_000)
+  }, 30_000)
 
   test('linked worktree capture and save retain its own exact index', async () => {
     const f = await fixture(), linked = join(f.root, '..', 'linked')
@@ -269,5 +269,5 @@ describe('local Git merge draft service', () => {
     expect((await service.save(capture, renderMergeResult(capture.document, { 'conflict-1': 'theirs' }))).status).toBe('saved')
     expect(await readFile(indexPath)).toEqual(index); expect(await readFile(f.index)).toEqual(mainIndex)
     expect(await readFile(join(linked, selected), 'utf8')).toBe(defaults.theirs)
-  }, 15_000)
+  }, 30_000)
 })
