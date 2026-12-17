@@ -161,7 +161,7 @@ jobs:
             platform: win32
     name: editor-platform-${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -181,6 +181,14 @@ jobs:
 
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - name: Build SDK
         working-directory: sdk
@@ -358,14 +366,6 @@ jobs:
           bun --no-env-file --no-install test --isolate
           sdk/src/__tests__/editor-language.test.ts
           sdk/src/__tests__/editor-language-process.test.ts
-
-      - name: Set up Rust for the native authority
-        uses: dtolnay/rust-toolchain@1.99.1
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
 
       - name: Build the native authority for the actual runner OS
         working-directory: rust
