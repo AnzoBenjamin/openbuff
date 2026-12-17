@@ -8,6 +8,7 @@
 
 use crate::{open, serve_connection_with_root};
 use openbuff_intelligence_core::query::IntelligenceEngine;
+use openbuff_intelligence_core::runtime::IntelligenceRuntime;
 use openbuff_intelligence_core::windows_intelligence_pipe_name;
 use std::ffi::c_void;
 use std::fs::File;
@@ -191,7 +192,13 @@ fn authenticate_pipe_client(pipe: &File, expected_sid: &[u8]) -> io::Result<()> 
             CloseHandle(token);
         }
         sid_res.and_then(|actual| {
-            if unsafe { EqualSid(actual.as_ptr() as *mut c_void, expected_sid.as_ptr() as *mut c_void) } != 0 {
+            if unsafe {
+                EqualSid(
+                    actual.as_ptr() as *mut c_void,
+                    expected_sid.as_ptr() as *mut c_void,
+                )
+            } != 0
+            {
                 Ok(())
             } else {
                 Err(io::Error::new(
@@ -267,7 +274,7 @@ impl Drop for ActiveConnGuard {
 
 pub fn daemon(directory: PathBuf) -> Result<(), String> {
     let db = Arc::new(Mutex::new(open(&directory)?));
-    let v2_engine = Arc::new(Mutex::new(IntelligenceEngine::open(&directory)?));
+    let v2_engine = IntelligenceRuntime::new(IntelligenceEngine::open(&directory)?)?;
     let daemon_bound_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let expected_sid = Arc::new(current_process_sid().map_err(|e| e.to_string())?);
     let pipe_name = windows_intelligence_pipe_name(&directory);
@@ -380,10 +387,8 @@ pub fn daemon(directory: PathBuf) -> Result<(), String> {
                 Some(v2_engine.clone()),
                 daemon_bound_root,
             );
-            if let Ok(eng) = v2_engine.lock() {
-                if eng.shutdown_requested() {
-                    shutdown_requested.store(true, Ordering::SeqCst);
-                }
+            if v2_engine.shutdown_requested() {
+                shutdown_requested.store(true, Ordering::SeqCst);
             }
         });
     }

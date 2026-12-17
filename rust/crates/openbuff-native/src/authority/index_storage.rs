@@ -254,10 +254,15 @@ impl Authority {
     /// Hosts `openbuff-intelligence-core` in-process for `native-active` epochs,
     /// enforcing root, namespace, epoch, ticket, and N1 admission checks on every effect.
     pub(super) fn intelligence_v2(&mut self, request: &Value) -> R<Value> {
+        self.prepare_intelligence(request)?.execute(false)
+    }
+
+    pub(super) fn prepare_intelligence(&mut self, request: &Value) -> R<PreparedIntelligence> {
         let method = text_field(request, "method")?;
         let is_mutating = matches!(
             method,
             "apply_mutations"
+                | "query_current"
                 | "reconcile"
                 | "recover"
                 | "shutdown"
@@ -297,81 +302,165 @@ impl Authority {
         // Enforce native-active epoch + scope + ticket checks
         let record = self.require_native(request)?;
         let worktree = scope(request, &record)?.to_owned();
-        if is_mutating {
-            let ticket = text_field(request, "ticket")?;
-            self.require_ticket(ticket)?;
+        let ticket = request.get("ticket").and_then(Value::as_str);
+        if is_mutating || ticket.is_some() {
+            self.require_ticket(text_field(request, "ticket")?)?;
         }
 
         if self.intelligence.is_none() {
             let intel_dir = self.state_dir.join("intelligence");
-            let engine = openbuff_intelligence_core::query::IntelligenceEngine::open(&intel_dir)
-                .map_err(|m| Refusal::new("intelligence-open-failed", m))?;
-            self.intelligence = Some(engine);
-        }
-        let canon_root = self.root.to_string_lossy().to_string();
-        let engine = self.intelligence.as_mut().expect("initialized above");
-        let scope_key = (record.repository_id.clone(), worktree.clone());
-        let mut handle_id = self.intelligence_handles.get(&scope_key).cloned();
-        if handle_id.is_none() {
-            let issued = engine.issue_scoped_handle(
-                "repository-authority",
-                &canon_root,
-                &record.repository_id,
-                &worktree,
-                3_600_000,
-            );
-            handle_id = Some(issued.handle_id.clone());
-            self.intelligence_handles.insert(scope_key.clone(), issued.handle_id);
-        }
-        let build_params = |hid: &str| {
-            let mut p = request
-                .get("params")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("handle".into(), json!(hid));
-                obj.insert("expectedEpoch".into(), json!(record.epoch));
-            }
-            p
-        };
-        let mut active_hid = handle_id.expect("issued above");
-        let mut result = match engine.dispatch_v2(method, build_params(&active_hid)) {
-            Ok(v) => v,
-            Err(e)
-                if e == "Unknown or expired scoped handle"
-                    || e == "Scoped handle expired due to idle timeout"
-                    || e.starts_with("Unknown or expired scoped handle")
-                    || e.starts_with("Scoped handle expired") =>
-            {
+            let mut engine =
+                openbuff_intelligence_core::query::IntelligenceEngine::open(&intel_dir)
+                    .map_err(|m| Refusal::new("intelligence-open-failed", m))?;
+            // Mint both allowed scopes before exposing the runtime. Admission
+            // thereafter never acquires the publisher while holding Authority.
+            for namespace in [&record.namespace, "@objects"] {
                 let issued = engine.issue_scoped_handle(
                     "repository-authority",
-                    &canon_root,
+                    &self.root.to_string_lossy(),
                     &record.repository_id,
-                    &worktree,
+                    namespace,
                     3_600_000,
                 );
-                active_hid = issued.handle_id.clone();
-                self.intelligence_handles
-                    .insert(scope_key.clone(), issued.handle_id);
-                engine
-                    .dispatch_v2(method, build_params(&active_hid))
-                    .map_err(|m| Refusal::new("intelligence-error", m))?
+                self.intelligence_handles.insert(
+                    (record.repository_id.clone(), namespace.to_owned()),
+                    issued.handle_id,
+                );
             }
-            Err(m) => return Err(Refusal::new("intelligence-error", m)),
-        };
-        if method == "shutdown"
-            || (method == "release"
-                && request
-                    .get("params")
-                    .and_then(|p| p.get("pinHandle"))
-                    .is_none())
-        {
-            self.intelligence_handles.remove(&scope_key);
+            self.intelligence = Some(
+                openbuff_intelligence_core::runtime::IntelligenceRuntime::new(engine)
+                    .map_err(|m| Refusal::new("intelligence-open-failed", m))?,
+            );
+            // Register their immutable views while the runtime is still idle.
+            self.intelligence
+                .as_ref()
+                .unwrap()
+                .refresh_views()
+                .map_err(|m| Refusal::new("intelligence-open-failed", m))?;
         }
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("epoch".into(), json!(record.epoch));
-            obj.insert("owner".into(), json!("openbuff-native"));
+        let scope_key = (record.repository_id.clone(), worktree);
+        let handle = self
+            .intelligence_handles
+            .get(&scope_key)
+            .ok_or_else(|| {
+                Refusal::new(
+                    "admission-refused",
+                    "intelligence scope changed; restart required",
+                )
+            })?
+            .clone();
+        self.intelligence
+            .as_ref()
+            .unwrap()
+            .renew_host_handle(&handle)
+            .map_err(|m| Refusal::new("intelligence-error", m))?;
+        let mut params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let fields = params
+            .as_object_mut()
+            .ok_or_else(|| Refusal::new("invalid-index-request", "params must be an object"))?;
+        fields.remove("ownerTicket");
+        fields.insert("handle".into(), json!(handle));
+        fields.insert("expectedEpoch".into(), json!(record.epoch));
+        Ok(PreparedIntelligence {
+            runtime: self.intelligence.as_ref().unwrap().clone(),
+            method: method.into(),
+            params,
+            owner: ticket.unwrap_or("repository-authority-read").into(),
+            epoch: record.epoch,
+            fence: std::sync::Arc::new(IntelligenceFence {
+                gate: self.intelligence_fence.clone(),
+                db_path: PathBuf::from(self.conn.path().ok_or_else(|| {
+                    Refusal::new("intelligence-error", "authority has no durable database")
+                })?),
+                epoch: record.epoch,
+                ticket: ticket.map(str::to_owned),
+            }),
+        })
+    }
+}
+
+pub(super) struct PreparedIntelligence {
+    runtime: openbuff_intelligence_core::runtime::IntelligenceRuntime,
+    method: String,
+    params: Value,
+    owner: String,
+    epoch: i64,
+    fence: std::sync::Arc<IntelligenceFence>,
+}
+impl PreparedIntelligence {
+    pub(super) fn context(&self) -> R<openbuff_intelligence_core::control::RequestContext> {
+        openbuff_intelligence_core::control::RequestContext::from_params(&self.params)
+            .map(|context| context.with_publication(self.fence.clone()))
+            .map_err(|m| Refusal::new("intelligence-error", m))
+    }
+    pub(super) fn execute_in(
+        self,
+        context: openbuff_intelligence_core::control::RequestContext,
+    ) -> R<Value> {
+        let _entered = context.enter();
+        self.execute_current()
+    }
+    pub(super) fn execute(self, fenced: bool) -> R<Value> {
+        let mut context =
+            openbuff_intelligence_core::control::RequestContext::from_params(&self.params)
+                .map_err(|m| Refusal::new("intelligence-error", m))?;
+        if fenced {
+            context = context.with_publication(self.fence.clone());
+        }
+        let _entered = context.enter();
+        self.execute_current()
+    }
+    fn execute_current(self) -> R<Value> {
+        let mut result = self
+            .runtime
+            .dispatch_owned(&self.owner, &self.method, self.params)
+            .map_err(|m| Refusal::new("intelligence-error", m))?;
+        if let Some(fields) = result.as_object_mut() {
+            fields.insert("epoch".into(), json!(self.epoch));
+            fields.insert("owner".into(), json!("openbuff-native"));
         }
         Ok(result)
+    }
+}
+struct IntelligenceFence {
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
+    db_path: PathBuf,
+    epoch: i64,
+    ticket: Option<String>,
+}
+impl openbuff_intelligence_core::control::PublicationFence for IntelligenceFence {
+    fn run(&self, commit: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        // Authority operations hold this same gate while changing epoch/ticket
+        // state. It never calls the publisher, so no authority/publisher cycle.
+        let _guard = loop {
+            openbuff_intelligence_core::control::checkpoint()?;
+            match self.gate.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::park_timeout(std::time::Duration::from_millis(2))
+                }
+                Err(_) => return Err("Authority publication fence unavailable".into()),
+            }
+        };
+        let db =
+            Connection::open_with_flags(&self.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+        let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM authority WHERE id=1 AND epoch=?1 AND phase='native-active' AND backend='native')",[self.epoch],|row|row.get(0)).map_err(|e|e.to_string())?;
+        if !valid {
+            return Err("Authority epoch changed before intelligence publication".into());
+        }
+        if let Some(ticket) = &self.ticket {
+            let valid: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tickets WHERE ticket=?1 AND registered_epoch=?2)",
+                    params![ticket, self.epoch],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !valid {
+                return Err("Authority ticket revoked before intelligence publication".into());
+            }
+        }
+        commit()
     }
 }

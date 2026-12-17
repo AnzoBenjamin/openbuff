@@ -32,9 +32,22 @@ impl Grammar {
                 .get_or_init(|| Query::new(&language, self.source))
                 .as_ref()
                 .map_err(|_| ParseStatus::QueryUnavailable)?;
-            let tree = parser
-                .parse(source, previous)
-                .ok_or(ParseStatus::ParseFailed)?;
+            let mut progress = |_: &tree_sitter::ParseState| {
+                if crate::control::checkpoint().is_err() {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            };
+            let tree = parser.parse_with_options(
+                &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+                previous,
+                Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+            );
+            if tree.is_none() {
+                parser.reset();
+            }
+            let tree = tree.ok_or(ParseStatus::ParseFailed)?;
             Ok((tree, query))
         })
     }

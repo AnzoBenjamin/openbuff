@@ -201,6 +201,7 @@ export const queryIndexParams = {
       kind: z.literal('query_index_result'),
       schemaVersion: z.literal(1),
       indexMutationEpoch: z.number().int().nonnegative().optional(),
+      unknownClosure: z.boolean().optional(),
       totalIndexed: z.number(),
       indexAge: z.number(),
       snapshot: z

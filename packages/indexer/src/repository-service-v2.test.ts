@@ -223,6 +223,10 @@ async function authority() {
       },
       get_status: { protocolVersion: 2, pendingOverlayPaths: 1 },
       reconcile: barrier,
+      query_current: {
+        barrier,
+        query: { ...basis, ...result, focusFiles: focus.results },
+      },
       query: { ...basis, ...result },
       lookup_files: { ...basis, ...focus },
       embedding_inputs: { inputs: [], remaining: 0 },
@@ -305,13 +309,6 @@ unix(
     }
     expect(ids.size).toBe(4)
     basis.overlayRevision = basis.cursor
-    focus.retrievalDigest = 'different'
-    expect(await query()).toMatchObject({
-      pending: false,
-      stale: true,
-      uncertainty: true,
-    })
-    delete focus.retrievalDigest
     result.results = [{ path: 'ranked.ts', uncertainty: true }]
     const uncertain = await query()
     expect(uncertain.results[0]?.uncertainty).toBe(true)
@@ -350,16 +347,20 @@ unix(
     expect(
       calls.find((f) => f.method === 'submit_vectors')?.params,
     ).toMatchObject({ modelFingerprint, inputs })
-    expect(calls.find((f) => f.method === 'query')?.params).toMatchObject({
+    expect(
+      calls.find((f) => f.method === 'query_current')?.params,
+    ).toMatchObject({
       modelFingerprint,
       queryVector,
+      focusPaths: ['focus.ts'],
     })
-    expect(
-      calls.find((f) => f.method === 'lookup_files')?.params.paths,
-    ).toEqual(['focus.ts'])
-    const reconciles = calls.filter((f) => f.method === 'reconcile')
-    expect(reconciles).toHaveLength(8)
-    expect(new Set(reconciles.map((f) => f.params.operationId)).size).toBe(8)
+    expect(calls.filter((f) => f.method === 'lookup_files')).toHaveLength(0)
+    expect(calls.filter((f) => f.method === 'reconcile')).toHaveLength(0)
+    const currentQueries = calls.filter((f) => f.method === 'query_current')
+    expect(currentQueries).toHaveLength(7)
+    expect(new Set(currentQueries.map((f) => f.params.operationId)).size).toBe(
+      7,
+    )
     await closeRepositoryIntelligenceV2Sessions(options.root)
     expect(
       frames.some((f) => f.method === 'shutdown' || f.method === 'release'),
@@ -423,7 +424,7 @@ unix(
     registration.epoch = 4
     replies.epoch = 3
     await expect(query()).rejects.toThrow(/epoch/i)
-    expect(frames.filter((f) => f.method === 'query')).toHaveLength(0)
+    expect(frames.filter((f) => f.method === 'query_current')).toHaveLength(1)
     expect(existsSync(path.join(options.root, '.codebuff-index'))).toBe(false)
   },
 )

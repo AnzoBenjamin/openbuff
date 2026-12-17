@@ -1,6 +1,26 @@
 name: Build CLI Binary
 
 on:
+  workflow_dispatch:
+    inputs:
+      binary-name:
+        required: true
+        type: choice
+        options: [openbuff]
+        default: openbuff
+      new-version:
+        required: true
+        type: string
+        description: 'Already-committed candidate version'
+      checkout-ref:
+        required: true
+        type: string
+        description: 'Full already-versioned candidate commit'
+      qualification-mode:
+        required: true
+        type: choice
+        options: [candidate]
+        default: candidate
   workflow_call:
     inputs:
       binary-name:
@@ -21,6 +41,11 @@ on:
         type: string
         description: 'Git ref to checkout'
         default: ''
+      qualification-mode:
+        required: false
+        type: string
+        description: 'candidate or staging only; production promotes previously qualified archives'
+        default: 'candidate'
       env-overrides:
         required: false
         type: string
@@ -40,6 +65,19 @@ jobs:
         with:
           ref: ${{ inputs.checkout-ref || github.sha }}
 
+      - name: Bind candidate source to its dispatched commit
+        shell: bash
+        env:
+          QUALIFICATION_MODE: ${{ inputs.qualification-mode }}
+          SELECTED_COMMIT: ${{ inputs.checkout-ref || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$QUALIFICATION_MODE" = candidate ]; then
+            [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$|^[a-f0-9]{64}$ ]]
+            test "$SELECTED_COMMIT" = "$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+
       - uses: ./.github/actions/setup-project
 
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -48,8 +86,16 @@ jobs:
         id: contracts
         working-directory: evals
         shell: bash
+        env:
+          QUALIFICATION_MODE: ${{ inputs.qualification-mode }}
+          BINARY_NAME: ${{ inputs.binary-name }}
+          RELEASE_VERSION: ${{ inputs.new-version }}
         run: |
           set -euo pipefail
+          # This contracts lane builds candidates; it never certifies production.
+          case "$QUALIFICATION_MODE" in candidate|staging) ;; *) exit 1 ;; esac
+          [[ "$BINARY_NAME" =~ ^(openbuff|codecane)$ ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]
           revision="$(git rev-parse HEAD)"
           bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/cli-intel-contracts"
           bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/cli-intel-contracts" --contracts-only --commit "$revision"
@@ -94,14 +140,14 @@ jobs:
             arch: x64
             intelligence_backend: rust-sqlite
             legacy_macos: true
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64-legacy
             bun_target: bun-darwin-arm64
             platform: darwin
             arch: arm64
             intelligence_backend: rust-sqlite
             legacy_macos: true
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
             bun_target: bun-darwin-arm64
             platform: darwin
@@ -629,6 +675,8 @@ jobs:
 
       - uses: ./.github/actions/setup-project
 
+      - uses: dtolnay/rust-toolchain@1.99.1
+
       - name: Download staging metadata
         if: inputs.artifact-name != ''
         uses: actions/download-artifact@v8
@@ -727,12 +775,24 @@ jobs:
             echo "$ENV_OVERRIDES" | jq -r 'to_entries | .[] | .key + "=" + .value' >> $GITHUB_ENV
           fi
 
+      - name: Build Windows intelligence service
+        id: windows-intelligence
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rust/Cargo.toml --locked --release -p openbuff-intelligence
+          binary="$PWD/rust/target/release/openbuff-intelligence.exe"
+          test -f "$binary"
+          printf 'binary=%s\n' "$(cygpath -w "$binary")" >> "$GITHUB_OUTPUT"
+
       - name: Build binary
         run: bun run scripts/build-binary.ts ${{ inputs.binary-name }} ${{ inputs.new-version }}
         working-directory: cli
         shell: bash
         env:
           VERBOSE: true
+          OPENBUFF_INTELLIGENCE_BINARY: ${{ steps.windows-intelligence.outputs.binary }}
+          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE: '1'
           OVERRIDE_TARGET: bun-windows-x64
           OVERRIDE_PLATFORM: win32
           OVERRIDE_ARCH: x64
@@ -744,7 +804,7 @@ jobs:
           BINARY_FILE="${{ inputs.binary-name }}.exe"
           # Same shared list as the matrix job (wasm, manifest and
           # tree-sitter-queries/*.scm next to the binary).
-          TARBALL_ARGS=(cli/bin "$BINARY_FILE" win32-x64 embedded)
+          TARBALL_ARGS=(cli/bin "$BINARY_FILE" win32-x64 rust-sqlite)
           FILES_OUTPUT="$(bash cli/scripts/release-tarball-files.sh "${TARBALL_ARGS[@]}")"
           mapfile -t FILES <<< "$FILES_OUTPUT"
           tar -czf ${{ inputs.binary-name }}-win32-x64.tar.gz -C cli/bin "${FILES[@]}"
@@ -759,10 +819,11 @@ jobs:
         # parent env so this reaches the smoke child; keep shell: bash for Git Bash.
         env:
           SMOKE_VERBOSE: '1'
+          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE: '1'
         run: |
           set -euo pipefail
           REPORT="$PWD/release-smoke.txt"
-          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-win32-x64.tar.gz" win32-x64 full embedded | tee "$REPORT"
+          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-win32-x64.tar.gz" win32-x64 full rust-sqlite | tee "$REPORT"
           SMOKE_DIR="$(mktemp -d)"
           SMOKE_HOME="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR" "$SMOKE_HOME"' EXIT
@@ -796,7 +857,7 @@ jobs:
 
           "$BIN" --help >/dev/null
           "$BIN" --smoke-intelligence | tee -a "$REPORT"
-          grep -Fq '"backend":"embedded"' "$REPORT"
+          grep -Fq '"backend":"rust-sqlite"' "$REPORT"
 
           # Long-running check — gives async startup failures time to surface.
           # This is the step that would have caught the post-OpenTUI-upgrade
@@ -825,3 +886,37 @@ jobs:
         with:
           name: ${{ inputs.binary-name }}-win32-x64
           path: ${{ inputs.binary-name }}-win32-x64.tar.gz
+
+  assemble-cli-candidate:
+    if: inputs.binary-name == 'openbuff' && inputs.qualification-mode == 'candidate'
+    needs:
+      [prepare-intelligence-contracts, build-binaries, build-windows-binary]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare-intelligence-contracts.outputs.revision }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: openbuff-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cli-candidate
+      - name: Pack the exact committed CLI wrapper candidate
+        working-directory: cli/release
+        env:
+          CANDIDATE_DIR: ${{ runner.temp }}/cli-candidate
+          RELEASE_VERSION: ${{ inputs.new-version }}
+        run: |
+          set -euo pipefail
+          test "$(node -p 'require("./package.json").version')" = "$RELEASE_VERSION"
+          archive="$(npm pack --ignore-scripts --pack-destination "$CANDIDATE_DIR" --json | jq -er '.[0].filename')"
+          mv "$CANDIDATE_DIR/$archive" "$CANDIDATE_DIR/cli-package.tgz"
+      - name: Retain unqualified CLI candidate for independent qualification
+        uses: actions/upload-artifact@v7
+        with:
+          name: repository-intelligence-candidate-cli
+          path: ${{ runner.temp }}/cli-candidate/
+          if-no-files-found: error

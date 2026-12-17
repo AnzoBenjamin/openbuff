@@ -153,9 +153,10 @@ export function containsUnredactedSecret(value: unknown): boolean {
   return false
 }
 
-export function getGitCommit(): string {
+export function getGitCommit(
+  repoRoot = path.resolve(import.meta.dir, '../..'),
+): string {
   try {
-    const repoRoot = path.resolve(import.meta.dir, '../..')
     return execSync('git rev-parse HEAD', {
       cwd: repoRoot,
       encoding: 'utf8',
@@ -165,9 +166,10 @@ export function getGitCommit(): string {
   }
 }
 
-export function getDirtyTreeDigest(): string {
+export function getDirtyTreeDigest(
+  repoRoot = path.resolve(import.meta.dir, '../..'),
+): string {
   try {
-    const repoRoot = path.resolve(import.meta.dir, '../..')
     const raw = execSync('git status --porcelain=v1 -z -uall', {
       cwd: repoRoot,
       encoding: 'buffer',

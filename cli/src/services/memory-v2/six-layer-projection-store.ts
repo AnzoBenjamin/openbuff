@@ -2,13 +2,17 @@ import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -22,6 +26,7 @@ import {
   ExtractionOutboxJobSchema,
   isRetractedMemoryState,
   MemoryPreferenceRecordSchema,
+  MemoryLifecycleStateSchema,
   normalizeMemoryLayer,
   revertStrategyPolicy,
   sanitizeUntrustedMemoryText,
@@ -50,6 +55,12 @@ export const SIX_LAYER_V8_TABLES = [
 ] as const
 
 export const SIX_LAYER_V8_DDL = `
+  CREATE TABLE IF NOT EXISTS memory_six_layer_durable_records (
+    record_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    lifecycle_override INTEGER NOT NULL DEFAULT 0 CHECK (lifecycle_override IN (0, 1)),
+    record_json TEXT NOT NULL CHECK (json_valid(record_json))
+  );
   CREATE TABLE IF NOT EXISTS memory_six_layer_projections (
     record_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -122,6 +133,20 @@ export function validateSixLayerV8Columns(
     required: readonly string[],
   ) => void,
 ): void {
+  if (
+    database
+      .query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_six_layer_durable_records'",
+      )
+      .get()
+  ) {
+    assertColumns(database, 'memory_six_layer_durable_records', [
+      'record_id',
+      'project_id',
+      'lifecycle_override',
+      'record_json',
+    ])
+  }
   assertColumns(database, 'memory_six_layer_projections', [
     'record_id',
     'project_id',
@@ -183,6 +208,8 @@ export function readSixLayerVisibilityRevision(database: Database): number {
 
 export function nextSixLayerVisibilityRevision(database: Database): number {
   const next = readSixLayerVisibilityRevision(database) + 1
+  if (!Number.isSafeInteger(next))
+    throw new Error('Memory visibility revision exhausted.')
   database
     .query(
       `INSERT INTO memory_projection_metadata(key, value) VALUES (?1, ?2)
@@ -200,6 +227,22 @@ export function clearSixLayerProjection(database: Database): void {
     "DELETE FROM memory_six_layer_projections WHERE lifecycle <> 'forgotten'",
   )
   nextSixLayerVisibilityRevision(database)
+  for (const row of database
+    .query(
+      'SELECT record_json FROM memory_six_layer_durable_records ORDER BY record_id',
+    )
+    .all() as Array<{ record_json: string }>) {
+    const record = SixLayerMemoryRecordSchema.parse(JSON.parse(row.record_json))
+    writeSixLayerRow(
+      database,
+      {
+        ...record,
+        visibilityRevision: nextSixLayerVisibilityRevision(database),
+      },
+      0,
+      record.createdAt,
+    )
+  }
   for (const row of database
     .query(
       "SELECT job_json FROM memory_extraction_outbox WHERE status = 'completed' ORDER BY job_id",
@@ -365,6 +408,40 @@ export function foldEventIntoSixLayerProjection(
     boundRow?.value ||
     'project-local'
   const payload = asObj(event.payload)
+  // Public transitions retain their richer lifecycle intent in the canonical
+  // payload; the ordinary knowledge reducer consumes its retraction/evidence.
+  const transition = asObj(payload.sixLayerTransition)
+  const target = transition.toLifecycle
+  const transitionIds =
+    typeof payload.observationId === 'string'
+      ? [payload.observationId]
+      : Array.isArray(payload.observationIds)
+        ? payload.observationIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : []
+  if (
+    transitionIds.length &&
+    MemoryLifecycleStateSchema.safeParse(target).success
+  ) {
+    for (const recordId of transitionIds)
+      updateSixLayerLifecycleInDb(database, {
+        projectId,
+        recordId,
+        toLifecycle: MemoryLifecycleStateSchema.parse(target),
+        supersededById:
+          typeof transition.supersededById === 'string'
+            ? transition.supersededById
+            : undefined,
+        observedDigest:
+          typeof payload.observedDigest === 'string'
+            ? payload.observedDigest
+            : undefined,
+        occurredAt: event.occurredAt,
+        sequence,
+      })
+    return
+  }
 
   if (event.eventType === 'task.created') {
     const taskId = typeof payload.taskId === 'string' ? payload.taskId : null
@@ -658,6 +735,23 @@ function writeSixLayerRow(
   sourceSequence: number,
   updatedAt: string,
 ): SixLayerMemoryRecord {
+  const durable = database
+    .query(
+      'SELECT record_json FROM memory_six_layer_durable_records WHERE record_id = ?1 AND lifecycle_override = 1',
+    )
+    .get(record.recordId) as { record_json: string } | null
+  if (durable) {
+    const override = SixLayerMemoryRecordSchema.parse(
+      JSON.parse(durable.record_json),
+    )
+    record = {
+      ...record,
+      lifecycle: override.lifecycle,
+      verificationState: override.verificationState,
+      dependencyFingerprints: override.dependencyFingerprints,
+      supersedesId: override.supersedesId,
+    }
+  }
   const existing = readSixLayerRowById(database, record.recordId)
   const canonicalLayer =
     record.canonicalLayer ?? normalizeMemoryLayer(record.layer)
@@ -771,7 +865,9 @@ function updateSixLayerLifecycleInDb(
   // keep the most recently observed digest even when a prior digest recurs.
   const fingerprints = params.observedDigest
     ? [
-        ...existing.dependencyFingerprints.filter((fp) => fp !== params.observedDigest),
+        ...existing.dependencyFingerprints.filter(
+          (fp) => fp !== params.observedDigest,
+        ),
         params.observedDigest,
       ].slice(-128)
     : existing.dependencyFingerprints
@@ -804,6 +900,14 @@ export function upsertSixLayerRecordInDb(
         ...input,
         visibilityRevision,
       })
+      const canonical = database
+        .query('SELECT 1 FROM memory_knowledge WHERE observation_id = ?1')
+        .get(parsed.recordId)
+      if (canonical)
+        throw new Error(
+          'Observation records must change through canonical memory events.',
+        )
+      persistDurableSixLayerRecord(database, parsed, false)
       return writeSixLayerRow(database, parsed, 0, parsed.createdAt)
     })
     .immediate()
@@ -907,6 +1011,26 @@ export function querySixLayerRecordsInDb(
   }
 }
 
+function persistDurableSixLayerRecord(
+  database: Database,
+  record: SixLayerMemoryRecord,
+  override: boolean,
+): void {
+  database
+    .query(
+      `INSERT INTO memory_six_layer_durable_records(record_id, project_id, lifecycle_override, record_json)
+    VALUES (?1, ?2, ?3, ?4) ON CONFLICT(record_id) DO UPDATE SET
+      lifecycle_override = excluded.lifecycle_override, record_json = excluded.record_json
+      WHERE memory_six_layer_durable_records.project_id = excluded.project_id`,
+    )
+    .run(
+      record.recordId,
+      record.projectId,
+      override ? 1 : 0,
+      JSON.stringify(record),
+    )
+}
+
 export function transitionSixLayerLifecycleInDb(
   database: Database,
   request: {
@@ -920,8 +1044,23 @@ export function transitionSixLayerLifecycleInDb(
   },
 ): SixLayerMemoryRecord | null {
   return database
-    .transaction(() =>
-      updateSixLayerLifecycleInDb(database, {
+    .transaction(() => {
+      const current = readSixLayerRowById(database, request.recordId)
+      if (!current || current.projectId !== request.projectId) return null
+      if (
+        current.lifecycle === request.toLifecycle ||
+        (isRetractedMemoryState(current.verificationState, current.lifecycle) &&
+          request.toLifecycle !== 'forgotten')
+      )
+        return current
+      // Remove the prior override inside this transaction so the new one can
+      // be admitted, then store the resulting state as a durable rebuild input.
+      database
+        .query(
+          'DELETE FROM memory_six_layer_durable_records WHERE record_id = ?1 AND lifecycle_override = 1',
+        )
+        .run(request.recordId)
+      const updated = updateSixLayerLifecycleInDb(database, {
         projectId: request.projectId,
         recordId: request.recordId,
         toLifecycle: request.toLifecycle,
@@ -929,8 +1068,10 @@ export function transitionSixLayerLifecycleInDb(
         observedDigest: request.observedDigest,
         occurredAt: request.occurredAt ?? new Date().toISOString(),
         sequence: 0,
-      }),
-    )
+      })
+      if (updated) persistDurableSixLayerRecord(database, updated, true)
+      return updated
+    })
     .immediate()
 }
 
@@ -940,7 +1081,12 @@ const MAX_EPISODE_PATHS = 8
 /** Only canonical task appends create jobs for the receipt-backed worker. */
 export function enqueueTerminalExtractionInDb(
   database: Database,
-  request: { projectId: string; taskId: string; terminalEventId: string; nowIso: string },
+  request: {
+    projectId: string
+    taskId: string
+    terminalEventId: string
+    nowIso: string
+  },
 ): void {
   insertExtractionJob(database, {
     ...request,
@@ -961,7 +1107,9 @@ export function enqueueExtractionOutboxInDb(
   },
 ): ExtractionOutboxJob {
   if (request.extractorVersion === TERMINAL_EXTRACTOR) {
-    throw new Error('Receipt-backed extraction requires a canonical terminal append.')
+    throw new Error(
+      'Receipt-backed extraction requires a canonical terminal append.',
+    )
   }
   return insertExtractionJob(database, request)
 }
@@ -971,7 +1119,12 @@ function insertExtractionJob(
   request: Parameters<typeof enqueueExtractionOutboxInDb>[1],
 ): ExtractionOutboxJob {
   const extractorVersion = request.extractorVersion ?? 'deterministic-v1'
-  const identity = [request.projectId, request.taskId, request.terminalEventId, extractorVersion]
+  const identity = [
+    request.projectId,
+    request.taskId,
+    request.terminalEventId,
+    extractorVersion,
+  ]
   const legacyKey = identity.join(':')
   // Preserve old job IDs. The new format is unambiguous even for colon-bearing IDs.
   const idempotencyKey = extractorVersion === TERMINAL_EXTRACTOR || legacyKey.length > 512
@@ -1037,8 +1190,13 @@ type MutationEvidence = NonNullable<ExtractionOutboxJob['mutationEvidence']>
 
 /** Resolve only the committed postimages in this task before its terminal event.
  * Reads, free text, and the terminal status carry no mutation or success credit. */
-function extractTerminalJob(database: Database, job: ExtractionOutboxJob): ExtractionOutboxJob {
-  const rows = database.query(`
+function extractTerminalJob(
+  database: Database,
+  job: ExtractionOutboxJob,
+): ExtractionOutboxJob {
+  const rows = database
+    .query(
+      `
     SELECT e.event_id, e.payload_json, k.lifecycle
       FROM memory_events t
       JOIN memory_knowledge k ON k.project_id = ?1 AND k.task_id = t.task_id
@@ -1048,13 +1206,19 @@ function extractTerminalJob(database: Database, job: ExtractionOutboxJob): Extra
        AND e.event_type = 'observation.recorded' AND e.sequence < t.sequence
        AND e.session_id = t.session_id AND k.kind = 'outcome'
      ORDER BY e.sequence DESC LIMIT 32
-  `).all(job.projectId, job.terminalEventId, job.taskId) as Array<{
-    event_id: string; payload_json: string; lifecycle: string
+  `,
+    )
+    .all(job.projectId, job.terminalEventId, job.taskId) as Array<{
+    event_id: string
+    payload_json: string
+    lifecycle: string
   }>
   const seen = new Set<string>()
   const mutationEvidence: MutationEvidence = []
   for (const row of rows) {
-    const obs = MemoryObservationSchema.parse(JSON.parse(row.payload_json).observation)
+    const obs = MemoryObservationSchema.parse(
+      JSON.parse(row.payload_json).observation,
+    )
     const source = obs.provenance
     if (source?.origin !== 'tool' || source.recordedBy !== 'sdk-memory-v2' ||
         source.metadata.captureKind !== 'mutation' || !Array.isArray(source.metadata.actions)) continue
@@ -1067,13 +1231,23 @@ function extractTerminalJob(database: Database, job: ExtractionOutboxJob): Extra
       // A later delete, retraction or uncertain edit also masks older writes.
       seen.add(path)
       const digest = action.afterHash
-      if (row.lifecycle !== 'active' || typeof receiptId !== 'string' ||
-          !['create', 'update', 'move'].includes(String(action.action)) ||
-          (action.action === 'update' && action.beforeHash === digest) ||
-          typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(digest) ||
-          !classifyMemoryArtifactPath(path).allowed || sanitizeUntrustedMemoryText(path, 1024).text !== path ||
-          !obs.evidence.some((item) => item.selector.kind === 'file' &&
-            item.selector.path === path && item.contentDigest === digest)) continue
+      if (
+        row.lifecycle !== 'active' ||
+        typeof receiptId !== 'string' ||
+        !['create', 'update', 'move'].includes(String(action.action)) ||
+        (action.action === 'update' && action.beforeHash === digest) ||
+        typeof digest !== 'string' ||
+        !/^sha256:[a-f0-9]{64}$/.test(digest) ||
+        !classifyMemoryArtifactPath(path).allowed ||
+        sanitizeUntrustedMemoryText(path, 1024).text !== path ||
+        !obs.evidence.some(
+          (item) =>
+            item.selector.kind === 'file' &&
+            item.selector.path === path &&
+            item.contentDigest === digest,
+        )
+      )
+        continue
       mutationEvidence.push({ path, digest, eventId: row.event_id, receiptId })
       if (mutationEvidence.length === MAX_EPISODE_PATHS) break
     }
@@ -1089,42 +1263,56 @@ function extractTerminalJob(database: Database, job: ExtractionOutboxJob): Extra
   }
 }
 
-function projectEpisode(database: Database, job: ExtractionOutboxJob, now: string): string[] {
+function projectEpisode(
+  database: Database,
+  job: ExtractionOutboxJob,
+  now: string,
+): string[] {
   const terminal = job.extractorVersion === TERMINAL_EXTRACTOR
-  const evidence = terminal ? job.mutationEvidence ?? [] : []
+  const evidence = terminal ? (job.mutationEvidence ?? []) : []
   if (terminal && !evidence.length) return []
   const supported = evidence.length > 0
   const cand = job.candidate
   const paths = evidence.map((item) => item.path)
   const episodicRecordId = `episode:${job.jobId}`
   const createdAt = terminal ? job.createdAt : now
-  const expiresAt = new Date(Date.parse(createdAt) + 30 * 24 * 3600 * 1000).toISOString()
+  const expiresAt = new Date(
+    Date.parse(createdAt) + 30 * 24 * 3600 * 1000,
+  ).toISOString()
   // A mutation receipt establishes the paths and resulting bytes only. Never
   // promote a legacy candidate's rationale, claimed resolution or test result.
-  writeSixLayerRow(database, SixLayerMemoryRecordSchema.parse({
-    schemaVersion: 1,
-    recordId: episodicRecordId,
-    layer: 'episodic',
-    canonicalLayer: 'episodic',
-    owner: supported ? 'host-receipt' : 'model-proposal',
-    projectId: job.projectId,
-    subject: job.taskId,
-    predicate: 'task-outcome-episode',
-    scopePaths: supported ? paths : cand.changedPaths,
-    dependencyFingerprints: evidence.map((item) => item.digest),
-    evidenceIds: evidence.map((item) => item.eventId),
-    summary: supported
-      ? sanitizeUntrustedMemoryText(`Recorded file changes: ${paths.join(', ')}`, 4096).text
-      : cand.resolvingChange || `Unverified proposal for ${job.taskId}`,
-    detail: supported
-      ? 'Native file mutation confirmed. Task acceptance and validation are unknown.'
-      : sanitizeUntrustedMemoryText(JSON.stringify(cand), 32768).text,
-    lifecycle: supported ? 'supported' : 'candidate',
-    verificationState: supported ? 'verified' : 'unverified',
-    visibilityRevision: nextSixLayerVisibilityRevision(database),
-    expiresAt,
-    createdAt,
-  }), 0, now)
+  writeSixLayerRow(
+    database,
+    SixLayerMemoryRecordSchema.parse({
+      schemaVersion: 1,
+      recordId: episodicRecordId,
+      layer: 'episodic',
+      canonicalLayer: 'episodic',
+      owner: supported ? 'host-receipt' : 'model-proposal',
+      projectId: job.projectId,
+      subject: job.taskId,
+      predicate: 'task-outcome-episode',
+      scopePaths: supported ? paths : cand.changedPaths,
+      dependencyFingerprints: evidence.map((item) => item.digest),
+      evidenceIds: evidence.map((item) => item.eventId),
+      summary: supported
+        ? sanitizeUntrustedMemoryText(
+            `Recorded file changes: ${paths.join(', ')}`,
+            4096,
+          ).text
+        : cand.resolvingChange || `Unverified proposal for ${job.taskId}`,
+      detail: supported
+        ? 'Native file mutation confirmed. Task acceptance and validation are unknown.'
+        : sanitizeUntrustedMemoryText(JSON.stringify(cand), 32768).text,
+      lifecycle: supported ? 'supported' : 'candidate',
+      verificationState: supported ? 'verified' : 'unverified',
+      visibilityRevision: nextSixLayerVisibilityRevision(database),
+      expiresAt,
+      createdAt,
+    }),
+    0,
+    now,
+  )
   return [episodicRecordId]
 }
 
@@ -1258,7 +1446,9 @@ export function listExtractionOutboxInDb(
             LIMIT ?2`,
         )
         .all(request.projectId, limit) as Array<{ job_json: string }>)
-  return rows.map((r) => ExtractionOutboxJobSchema.parse(JSON.parse(r.job_json)))
+  return rows.map((r) =>
+    ExtractionOutboxJobSchema.parse(JSON.parse(r.job_json)),
+  )
 }
 
 /**
@@ -1268,14 +1458,60 @@ export function listExtractionOutboxInDb(
 export class UserGlobalPreferenceStore {
   constructor(private readonly filePath: string) {}
 
+  private snapshot(): {
+    revision: number
+    records: MemoryPreferenceRecord[]
+    token: string
+  } {
+    let text: string
+    try {
+      if (!lstatSync(this.filePath).isFile())
+        throw new Error('Global preferences require a regular private file.')
+      text = readFileSync(this.filePath, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (existsSync(`${this.filePath}.lock`))
+        throw new Error('Global preference creation is in progress.')
+      return { revision: 0, records: [], token: 'absent' }
+    }
+    const raw: unknown = JSON.parse(text)
+    // Read legacy arrays, but never interpret malformed state as empty recall.
+    const envelope = asObj(raw)
+    const records = Array.isArray(raw) ? raw : envelope.records
+    const revision = Array.isArray(raw) ? 0 : envelope.revision
+    if (
+      !Array.isArray(records) ||
+      !Number.isSafeInteger(revision) ||
+      Number(revision) < 0 ||
+      (!Array.isArray(raw) && envelope.schemaVersion !== 1)
+    ) {
+      throw new Error('Invalid global preference store.')
+    }
+    const parsed = records.map((item) =>
+      MemoryPreferenceRecordSchema.parse(item),
+    )
+    if (
+      parsed.some((item) => item.scope !== 'user-global') ||
+      new Set(parsed.map((item) => item.key)).size !== parsed.length ||
+      new Set(parsed.map((item) => item.preferenceId)).size !== parsed.length
+    ) {
+      throw new Error('Invalid global preference scope or identity.')
+    }
+    return {
+      revision: Number(revision),
+      records: parsed,
+      token: createHash('sha256').update(text).digest('hex'),
+    }
+  }
+
+  visibilityToken(): string {
+    return this.snapshot().token
+  }
+
   list(includeRevoked = false): MemoryPreferenceRecord[] {
-    if (!existsSync(this.filePath)) return []
-    const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown
-    if (!Array.isArray(raw)) return []
-    return raw
-      .map((item) => MemoryPreferenceRecordSchema.parse(item))
-      .filter((pref) => pref.scope === 'user-global')
-      .filter((pref) => (includeRevoked ? true : !pref.revokedAt))
+    return this.snapshot().records.filter(
+      (pref) => includeRevoked || !pref.revokedAt,
+    )
   }
 
   upsert(preference: MemoryPreferenceRecord): MemoryPreferenceRecord {
@@ -1289,12 +1525,14 @@ export class UserGlobalPreferenceStore {
       ...validated,
       value: sanitizeUntrustedMemoryText(validated.value, 4096).text,
     })
-    const existing = this.list(true).filter(
-      (p) => p.preferenceId !== sanitized.preferenceId && p.key !== sanitized.key,
-    )
-    existing.push(sanitized)
-    this.writeAtomically(existing)
-    return sanitized
+    return this.mutate((all) => {
+      const next = all.filter(
+        (p) =>
+          p.preferenceId !== sanitized.preferenceId && p.key !== sanitized.key,
+      )
+      next.push(sanitized)
+      return { records: next, result: sanitized }
+    })
   }
 
   revoke(
@@ -1302,27 +1540,120 @@ export class UserGlobalPreferenceStore {
     revokedBy: string,
     revokedAt = new Date().toISOString(),
   ): MemoryPreferenceRecord | null {
-    const all = this.list(true)
-    const idx = all.findIndex((p) => p.preferenceId === preferenceId)
-    if (idx < 0) return null
-    const updated = MemoryPreferenceRecordSchema.parse({
-      ...all[idx]!,
-      revokedAt,
-      revokedBy,
-      updatedAt: revokedAt,
+    return this.mutate((all) => {
+      const idx = all.findIndex((p) => p.preferenceId === preferenceId)
+      if (idx < 0) return { records: all, result: null }
+      if (all[idx]!.revokedAt) return { records: all, result: all[idx]! }
+      const updated = MemoryPreferenceRecordSchema.parse({
+        ...all[idx]!,
+        revokedAt,
+        revokedBy,
+        updatedAt: revokedAt,
+      })
+      all[idx] = updated
+      return { records: all, result: updated }
     })
-    all[idx] = updated
-    this.writeAtomically(all)
-    return updated
   }
 
-  private writeAtomically(records: MemoryPreferenceRecord[]): void {
+  private mutate<T>(
+    change: (all: MemoryPreferenceRecord[]) => {
+      records: MemoryPreferenceRecord[]
+      result: T
+    },
+  ): T {
     const parent = dirname(this.filePath)
     mkdirSync(parent, { recursive: true, mode: 0o700 })
-    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`
-    writeFileSync(tmp, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 })
-    renameSync(tmp, this.filePath)
+    const lock = `${this.filePath}.lock`
+    // Serialize the read/modify/rename across projects and processes. A stale
+    // lock is uncertainty, never permission to overwrite another writer.
+    const deadline = Date.now() + 2000
+    let descriptor: number
+    while (true) {
+      try {
+        descriptor = openSync(lock, 'wx', 0o600)
+        break
+      } catch (error) {
+        if (
+          (error as NodeJS.ErrnoException).code !== 'EEXIST' ||
+          Date.now() >= deadline
+        )
+          throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      }
+    }
+    try {
+      // The lock was created by us; an absent initial snapshot is safe here.
+      const snapshot = existsSync(this.filePath)
+        ? this.snapshot()
+        : { revision: 0, records: [] as MemoryPreferenceRecord[] }
+      const before = JSON.stringify(snapshot.records)
+      const { records, result } = change(snapshot.records)
+      if (JSON.stringify(records) !== before || !existsSync(this.filePath)) {
+        const revision = snapshot.revision + 1
+        if (!Number.isSafeInteger(revision))
+          throw new Error('Global preference revision exhausted.')
+        this.writeAtomically({ schemaVersion: 1, revision, records })
+      }
+      return result
+    } finally {
+      closeSync(descriptor)
+      unlinkSync(lock)
+    }
   }
+
+  private writeAtomically(snapshot: {
+    schemaVersion: 1
+    revision: number
+    records: MemoryPreferenceRecord[]
+  }): void {
+    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`
+    const descriptor = openSync(tmp, 'wx', 0o600)
+    try {
+      writeFileSync(descriptor, `${JSON.stringify(snapshot, null, 2)}\n`)
+      fsyncSync(descriptor)
+    } finally {
+      closeSync(descriptor)
+    }
+    try {
+      renameSync(tmp, this.filePath)
+      if (process.platform !== 'win32') {
+        const directory = openSync(dirname(this.filePath), 'r')
+        try {
+          fsyncSync(directory)
+        } finally {
+          closeSync(directory)
+        }
+      }
+    } finally {
+      if (existsSync(tmp)) unlinkSync(tmp)
+    }
+  }
+}
+
+/** Compose private global changes into each project's existing dispatch basis.
+ * Only an opaque snapshot digest enters project SQLite, never preference text. */
+export function synchronizeGlobalPreferenceVisibility(
+  database: Database,
+  store?: UserGlobalPreferenceStore,
+): void {
+  if (!store) return
+  const token = store.visibilityToken()
+  database
+    .transaction(() => {
+      const key = 'user_global_preference_visibility_basis'
+      const prior = database
+        .query('SELECT value FROM memory_projection_metadata WHERE key = ?1')
+        .get(key) as { value: string } | null
+      if (prior?.value === token || (!prior && token === 'absent')) return
+      nextSixLayerVisibilityRevision(database)
+      database
+        .query(
+          `INSERT INTO memory_projection_metadata(key, value) VALUES (?1, ?2)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(key, token)
+    })
+    .immediate()
 }
 
 export function upsertPreferenceInDb(
@@ -1390,6 +1721,8 @@ export function upsertPreferenceInDb(
           parsed.updatedAt,
         )
       }
+      if (parsed.scope === 'user-global')
+        nextSixLayerVisibilityRevision(database)
       return parsed
     })
     .immediate()
@@ -1408,7 +1741,11 @@ export function revokePreferenceInDb(
 ): MemoryPreferenceRecord | null {
   const revokedAt = request.revokedAt ?? new Date().toISOString()
   if (request.scope === 'user-global' && globalStore) {
-    return globalStore.revoke(request.preferenceId, request.revokedBy, revokedAt)
+    return globalStore.revoke(
+      request.preferenceId,
+      request.revokedBy,
+      revokedAt,
+    )
   }
   return database
     .transaction(() => {
@@ -1442,7 +1779,12 @@ export function revokePreferenceInDb(
               SET revoked_at = ?1, pref_json = ?2, updated_at = ?3
             WHERE preference_id = ?4`,
         )
-        .run(revokedAt, JSON.stringify(updated), revokedAt, updated.preferenceId)
+        .run(
+          revokedAt,
+          JSON.stringify(updated),
+          revokedAt,
+          updated.preferenceId,
+        )
       if (updated.projectId) {
         updateSixLayerLifecycleInDb(database, {
           projectId: updated.projectId,
@@ -1452,6 +1794,8 @@ export function revokePreferenceInDb(
           occurredAt: revokedAt,
           sequence: 0,
         })
+      } else {
+        nextSixLayerVisibilityRevision(database)
       }
       return updated
     })
@@ -1476,13 +1820,13 @@ export function listPreferencesInDb(
         )
         .all(request.projectId) as Array<{ pref_json: string }>)
     : (database
-        .query(
-          'SELECT pref_json FROM memory_preferences ORDER BY pref_key ASC',
-        )
+        .query('SELECT pref_json FROM memory_preferences ORDER BY pref_key ASC')
         .all() as Array<{ pref_json: string }>)
   const local = rows
     .map((r) => MemoryPreferenceRecordSchema.parse(JSON.parse(r.pref_json)))
-    .filter((p) => (request.includeGlobal === false ? p.scope === 'project' : true))
+    .filter((p) =>
+      request.includeGlobal === false ? p.scope === 'project' : true,
+    )
     .filter((p) => (request.includeRevoked ? true : !p.revokedAt))
   const global =
     request.includeGlobal !== false && globalStore
@@ -1599,7 +1943,9 @@ export function listStrategyPoliciesInDb(
         ORDER BY task_class ASC, strategy_id ASC`,
     )
     .all(projectId) as Array<{ cell_json: string }>
-  return rows.map((r) => StrategyPolicyCellSchema.parse(JSON.parse(r.cell_json)))
+  return rows.map((r) =>
+    StrategyPolicyCellSchema.parse(JSON.parse(r.cell_json)),
+  )
 }
 
 export function revertStrategyPolicyInDb(
@@ -1623,7 +1969,11 @@ export function revertStrategyPolicyInDb(
         .get(cellKey) as { cell_json: string } | null
       if (!row) return null
       const current = StrategyPolicyCellSchema.parse(JSON.parse(row.cell_json))
-      const reverted = revertStrategyPolicy(current, request.mode, request.nowIso)
+      const reverted = revertStrategyPolicy(
+        current,
+        request.mode,
+        request.nowIso,
+      )
       database
         .query(
           `UPDATE memory_strategy_outcomes
@@ -1715,9 +2065,7 @@ export function computeDiskBreakdown(
       'context_archive_fts_data',
     ]) {
       const present = database
-        .query(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        )
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
         .get(shadow)
       if (present) {
         const b =
@@ -1815,7 +2163,9 @@ export function getSixLayerStatusSummaryInDb(
     .all(projectId) as Array<{ status: string; cnt: number }>
   for (const row of outboxRows) {
     if (row.status in outboxCounts) {
-      outboxCounts[row.status as ExtractionOutboxJob['status']] = Number(row.cnt)
+      outboxCounts[row.status as ExtractionOutboxJob['status']] = Number(
+        row.cnt,
+      )
     }
   }
 

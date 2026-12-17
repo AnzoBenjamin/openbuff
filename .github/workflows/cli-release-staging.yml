@@ -139,6 +139,7 @@ jobs:
     uses: ./.github/workflows/cli-release-build.yml
     with:
       binary-name: codecane
+      qualification-mode: staging
       new-version: ${{ needs.prepare-and-commit-staging.outputs.new_version }}
       artifact-name: cli-staging-metadata
       checkout-ref: v${{ needs.prepare-and-commit-staging.outputs.new_version }}

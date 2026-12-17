@@ -1,0 +1,201 @@
+name: Repository Intelligence Qualification
+
+# Dispatch this workflow on a ref whose HEAD is release_commit. Trials keep
+# their original signed run IDs; this run binds their unchanged bytes and the
+# candidate build run to a new signed release manifest. It makes no provider calls.
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        type: choice
+        options: [cli, sdk]
+        required: true
+      release_commit:
+        description: 'Full already-versioned commit; must equal this dispatched ref HEAD'
+        type: string
+        required: true
+      release_version:
+        description: 'Already-committed production package version'
+        type: string
+        required: true
+      candidate_run_id:
+        description: 'Successful candidate-mode CLI build or SDK release workflow run on this exact commit'
+        type: string
+        required: true
+      signed_evidence_run_id:
+        description: 'Run retaining externally collected signed bench.json, train.json and paired.json'
+        type: string
+        required: true
+      signed_evidence_artifact:
+        description: 'Artifact containing exactly the three original signed harness bundles'
+        type: string
+        required: true
+        default: repository-intelligence-signed-evidence
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: intelligence-qualification-${{ inputs.product }}-${{ inputs.release_commit }}
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.admit.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_commit }}
+      - uses: ./.github/actions/setup-project
+      - name: Admit exact candidate build run and select native hosts
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          PRODUCT: ${{ inputs.product }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          EVIDENCE_RUN_ID: ${{ inputs.signed_evidence_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$RELEASE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          case "$PRODUCT" in
+            cli) workflow=.github/workflows/cli-release-build.yml ;;
+            sdk) workflow=.github/workflows/sdk-release.yml ;;
+            *) exit 1 ;;
+          esac
+          bun --no-env-file --no-install evals/repository-intelligence/release-workflow.ts \
+            --run-id "$CANDIDATE_RUN_ID" --commit "$RELEASE_COMMIT" \
+            --workflow-path "$workflow" --repository "$GITHUB_REPOSITORY"
+          bun --no-env-file --no-install -e '
+            import fs from "node:fs";
+            import { releaseTargets } from "./evals/repository-intelligence/release-artifacts.ts";
+            if (!/^[1-9][0-9]*$/.test(process.env.EVIDENCE_RUN_ID)) throw new Error("Select explicit evidence run");
+            const product = process.env.PRODUCT;
+            const pkg = JSON.parse(fs.readFileSync(product === "cli" ? "cli/release/package.json" : "sdk/package.json", "utf8"));
+            if (pkg.version !== process.env.RELEASE_VERSION || !/^\d+\.\d+\.\d+$/.test(pkg.version)) throw new Error("Commit the final version before qualification");
+            const hosts = { "linux-x64": "ubuntu-24.04", "linux-arm64": "ubuntu-24.04-arm", "darwin-x64": "macos-15-intel", "darwin-arm64": "macos-15", "win32-x64": "windows-latest" };
+            const matrix = releaseTargets(product).map(target => ({ target, os: hosts[target.replace(/-legacy$/, "")] }));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify(matrix)}\n`);
+          '
+
+  platform-contracts:
+    needs: admit
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.admit.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_commit }}
+      - uses: ./.github/actions/setup-project
+      - name: Download the exact unqualified candidate from the admitted build run
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-intelligence-candidate-${{ inputs.product }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate
+      - name: Run contracts against the extracted candidate on its actual platform
+        shell: bash
+        env:
+          PRODUCT: ${{ inputs.product }}
+          TARGET: ${{ matrix.target }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          CANDIDATE_DIR: ${{ runner.temp }}/candidate
+          CONTRACTS_DIR: ${{ runner.temp }}/platform-contracts
+          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE: '1'
+        run: |
+          set -euo pipefail
+          bun --no-env-file --no-install evals/repository-intelligence/release-qualify.ts contracts \
+            --product "$PRODUCT" --target "$TARGET" --commit "$RELEASE_COMMIT" \
+            --artifact-root "$CANDIDATE_DIR" --dir "$CONTRACTS_DIR" --run-id "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qualification-contracts-${{ matrix.target }}
+          path: ${{ runner.temp }}/platform-contracts/contracts-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  seal:
+    needs: [admit, platform-contracts]
+    runs-on: ubuntu-26.04
+    environment: repository-intelligence-qualification
+    env:
+      ARTIFACT_ROOT: ${{ runner.temp }}/candidate
+      QUALIFICATION_DIR: ${{ runner.temp }}/qualification
+      CONTRACTS_DIR: ${{ runner.temp }}/contracts
+      SIGNED_DIR: ${{ runner.temp }}/signed-evidence
+      KEY_DIR: ${{ runner.temp }}/independent-qualification-keys
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_commit }}
+      - uses: ./.github/actions/setup-project
+      - uses: actions/download-artifact@v8
+        with:
+          name: repository-intelligence-candidate-${{ inputs.product }}
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.ARTIFACT_ROOT }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qualification-contracts-*
+          merge-multiple: true
+          path: ${{ env.CONTRACTS_DIR }}
+      - name: Download original independently signed harness evidence
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.signed_evidence_artifact }}
+          run-id: ${{ inputs.signed_evidence_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.SIGNED_DIR }}
+      - name: Replay complete qualification and sign exact candidate bytes
+        shell: bash
+        env:
+          BROKER_PUBLIC_KEY: ${{ secrets.INTELLIGENCE_BROKER_PUBLIC_KEY }}
+          BROKER_PRIVATE_KEY: ${{ secrets.INTELLIGENCE_BROKER_PRIVATE_KEY }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          PRODUCT: ${{ inputs.product }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$BROKER_PUBLIC_KEY"
+          test -n "$BROKER_PRIVATE_KEY"
+          mkdir "$KEY_DIR" "$QUALIFICATION_DIR"
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          bun --no-env-file --no-install -e '
+            await Bun.write(process.env.KEY_DIR + "/public.pem", process.env.BROKER_PUBLIC_KEY);
+            await Bun.write(process.env.KEY_DIR + "/private.pem", process.env.BROKER_PRIVATE_KEY);
+          '
+          unset BROKER_PUBLIC_KEY BROKER_PRIVATE_KEY
+          bun --no-env-file --no-install evals/repository-intelligence/release-qualify.ts seal \
+            --product "$PRODUCT" --commit "$RELEASE_COMMIT" --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --contracts-dir "$CONTRACTS_DIR" --signed-dir "$SIGNED_DIR" \
+            --broker-public-key "$KEY_DIR/public.pem" --broker-private-key "$KEY_DIR/private.pem" \
+            --dir "$QUALIFICATION_DIR" --run-id "$GITHUB_RUN_ID" --candidate-run-id "$CANDIDATE_RUN_ID" \
+            --repository "$GITHUB_REPOSITORY"
+          bun --no-env-file --no-install evals/repository-intelligence/release-verifier.ts \
+            --dir "$QUALIFICATION_DIR" --broker-public-key "$KEY_DIR/public.pem" \
+            --commit "$RELEASE_COMMIT" --product "$PRODUCT" --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --run-id "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY"
+      - name: Retain qualified evidence from this qualifying run
+        uses: actions/upload-artifact@v7
+        with:
+          name: repository-intelligence-qualification-${{ inputs.product }}
+          path: ${{ env.QUALIFICATION_DIR }}/
+          if-no-files-found: error
+      - name: Retain the same candidate bytes under this qualifying run
+        uses: actions/upload-artifact@v7
+        with:
+          name: repository-intelligence-candidate-${{ inputs.product }}
+          path: ${{ env.ARTIFACT_ROOT }}/
+          if-no-files-found: error

@@ -122,7 +122,7 @@ export async function queryMcpSourceIndex(
       : status.state
   const message = withheld
     ? 'Cached hits withheld pending source reconciliation.'
-    : `Index ${state}. ${results.length} discovery hints. Verify with read_files.`
+    : `Index ${state}. ${results.length} discovery hints. ${answer.unknownClosure ? 'Graph coverage is incomplete; unresolved dependencies can hide callers or routes. ' : ''}Verify with read_files.`
   return {
     kind: 'query_index_result',
     schemaVersion: 1,
@@ -131,6 +131,9 @@ export async function queryMcpSourceIndex(
     totalIndexed,
     indexAge,
     indexMutationEpoch,
+    ...(answer.unknownClosure === undefined
+      ? {}
+      : { unknownClosure: answer.unknownClosure }),
     livePathOmitted,
     uncertainty,
     ...(!withheld && snapshot ? { snapshot } : {}),

@@ -1,17 +1,22 @@
 name: CLI Release Prod
 
+# Version changes are committed BEFORE the candidate is built and qualified.
+# Promotion never rebuilds archives or rewrites the qualified source revision.
 on:
   workflow_dispatch:
     inputs:
-      version_type:
-        description: 'Version bump type'
+      release_commit:
+        description: 'Full already-versioned commit used by the qualification run'
         required: true
-        default: 'patch'
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
+        type: string
+      release_version:
+        description: 'Already-committed production CLI version'
+        required: true
+        type: string
+      qualification_run_id:
+        description: 'Successful run of the protected intelligence qualification workflow'
+        required: true
+        type: string
 
 concurrency:
   group: cli-prod-release
@@ -19,198 +24,61 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
-  validate-release-source:
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: main
-
-      - uses: ./.github/actions/setup-project
-
-      - name: Validate release source
-        shell: bash
-        env:
-          CODEBUFF_GITHUB_ACTIONS: 'true'
-          NEXT_PUBLIC_CB_ENVIRONMENT: test
-        run: |
-          set -euo pipefail
-          bun scripts/check-env-architecture.ts
-          bun run --cwd sdk build
-          bun run --cwd cli prebuild:agents
-          bun run --cwd cli typecheck
-          HOME="$RUNNER_TEMP/openbuff-test-home" bun run --cwd cli test
-
-  prepare-and-commit-prod:
-    needs: validate-release-source
+  promote-qualified-cli:
+    environment: production
     runs-on: ubuntu-26.04
     permissions:
       contents: write
-    outputs:
-      new_version: ${{ steps.bump_version.outputs.new_version }}
-      release_commit: ${{ steps.commit_version.outputs.release_commit }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ref: main
-
-      - uses: ./.github/actions/setup-project
-
-      - name: Calculate and update production version
-        id: bump_version
-        run: |
-          cd cli/release
-
-          # Get current version and bump it
-          CURRENT_VERSION=$(bun -e "console.log(require('./package.json').version)")
-          echo "Current version: $CURRENT_VERSION"
-
-          # Bump version based on input
-          npm version ${{ inputs.version_type }} --no-git-tag-version
-          NEW_VERSION=$(bun -e "console.log(require('./package.json').version)")
-
-          echo "New production version: $NEW_VERSION"
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Configure git
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Commit and push version bump
-        id: commit_version
-        run: |
-          git stash
-          git pull --rebase origin main
-          git stash pop
-          git add cli/release/package.json
-          git commit -m "Bump version to ${{ steps.bump_version.outputs.new_version }}"
-          git push
-          echo "release_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Upload updated package
-        uses: actions/upload-artifact@v7
-        with:
-          name: updated-package
-          path: cli/release/
-
-  build-prod-binaries:
-    needs: prepare-and-commit-prod
-    uses: ./.github/workflows/cli-release-build.yml
-    with:
-      binary-name: openbuff
-      new-version: ${{ needs.prepare-and-commit-prod.outputs.new_version }}
-      artifact-name: updated-package
-      checkout-ref: ${{ needs.prepare-and-commit-prod.outputs.release_commit }}
-      env-overrides: '{"NEXT_PUBLIC_CB_ENVIRONMENT": "prod"}'
-    secrets:
-      OPENBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-
-  # Create GitHub release with all binaries
-  create-prod-release:
-    needs: [prepare-and-commit-prod, build-prod-binaries]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write
+      actions: read
       id-token: write
       attestations: write
+    env:
+      RELEASE_COMMIT: ${{ inputs.release_commit }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+      QUALIFICATION_DIR: ${{ runner.temp }}/intelligence-qualification
+      ARTIFACT_ROOT: ${{ runner.temp }}/intelligence-candidate
+      BROKER_KEY_PATH: ${{ runner.temp }}/independent-broker.pem
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.prepare-and-commit-prod.outputs.release_commit }}
+          ref: ${{ inputs.release_commit }}
 
-      - name: Download all binary artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: binaries/
+      - uses: ./.github/actions/setup-project
 
-      - name: Download updated package
-        uses: actions/download-artifact@v8
-        with:
-          name: updated-package
-          path: cli/release/
-
-      - name: Generate release checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          : > SHA256SUMS
-          while IFS= read -r file; do
-            checksum=$(sha256sum "$file" | awk '{print $1}')
-            printf '%s  %s\n' "$checksum" "$(basename "$file")" >> SHA256SUMS
-          done < <(find binaries -type f -name 'openbuff-*.tar.gz' | sort)
-          test -s SHA256SUMS
-
-      - name: Attest release binaries
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: 'binaries/*/openbuff-*.tar.gz'
-
-      - name: Create and push production tag
-        shell: bash
+      - name: Admit trusted qualification run and independent key
         env:
-          RELEASE_COMMIT: ${{ needs.prepare-and-commit-prod.outputs.release_commit }}
-          RELEASE_VERSION: ${{ needs.prepare-and-commit-prod.outputs.new_version }}
+          GH_TOKEN: ${{ github.token }}
+          BROKER_PUBLIC_KEY: ${{ secrets.INTELLIGENCE_BROKER_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          tag="v${RELEASE_VERSION}"
-          existing_commit=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
-          if [ -n "$existing_commit" ]; then
-            test "$existing_commit" = "$RELEASE_COMMIT"
-            echo "Tag ${tag} already points at ${RELEASE_COMMIT}"
-          else
-            git tag "$tag" "$RELEASE_COMMIT"
-            git push origin "$tag"
-          fi
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test -n "$BROKER_PUBLIC_KEY"
+          bun --no-env-file --no-install evals/repository-intelligence/release-workflow.ts \
+            --run-id "$QUALIFICATION_RUN_ID" --commit "$RELEASE_COMMIT" \
+            --workflow-path .github/workflows/repository-intelligence-qualification.yml --repository "$GITHUB_REPOSITORY"
+          bun -e 'await Bun.write(process.env.BROKER_KEY_PATH, process.env.BROKER_PUBLIC_KEY);'
+          chmod 600 "$BROKER_KEY_PATH"
+          test "$(bun -e 'console.log(require("./cli/release/package.json").version)')" = "$RELEASE_VERSION"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.prepare-and-commit-prod.outputs.new_version }}
-          name: Release v${{ needs.prepare-and-commit-prod.outputs.new_version }}
-          prerelease: false
-          body: |
-            ## Openbuff v${{ needs.prepare-and-commit-prod.outputs.new_version }}
-
-            Binary releases for all supported platforms.
-
-            ### Installation
-            ```bash
-            npm install -g @openbuff/cli
-            ```
-
-            ### Platform Binaries
-            - `openbuff-linux-x64.tar.gz` - Linux x64
-            - `openbuff-linux-arm64.tar.gz` - Linux ARM64
-            - `openbuff-darwin-x64.tar.gz` - macOS 13+ Intel
-            - `openbuff-darwin-x64-legacy.tar.gz` - macOS 11–12 Intel
-            - `openbuff-darwin-arm64-legacy.tar.gz` - macOS 11–12 Apple Silicon
-            - `openbuff-darwin-arm64.tar.gz` - macOS 13+ Apple Silicon
-            - `openbuff-win32-x64.tar.gz` - Windows x64
-          files: |
-            binaries/*/openbuff-*
-            SHA256SUMS
-          repository: AnzoBenjamin/openbuff
-          token: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-
-  # Publish npm package
-  publish-prod-npm:
-    needs: [prepare-and-commit-prod, create-prod-release]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Download updated package
+      - name: Download trusted full qualification evidence
         uses: actions/download-artifact@v8
         with:
-          name: updated-package
-          path: cli/release/
+          name: repository-intelligence-qualification-cli
+          run-id: ${{ inputs.qualification_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.QUALIFICATION_DIR }}
+
+      - name: Download exact qualified candidate archives
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-intelligence-candidate-cli
+          run-id: ${{ inputs.qualification_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.ARTIFACT_ROOT }}
 
       - name: Set up Node.js for npm publishing
         uses: actions/setup-node@v6
@@ -218,9 +86,56 @@ jobs:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org/
 
-      - name: Publish to npm
+      - name: Verify full qualification and generate release checksums
         run: |
-          cd cli/release
-          npm publish --access public --provenance
+          set -euo pipefail
+          bun --no-env-file --no-install evals/repository-intelligence/release-verifier.ts \
+            --dir "$QUALIFICATION_DIR" --broker-public-key "$BROKER_KEY_PATH" \
+            --commit "$RELEASE_COMMIT" --product cli --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --run-id "$QUALIFICATION_RUN_ID" --repository "$GITHUB_REPOSITORY"
+          (cd "$ARTIFACT_ROOT" && sha256sum openbuff-*.tar.gz cli-package.tgz) > "$RUNNER_TEMP/SHA256SUMS"
+
+      - name: Attest qualified release binaries
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: '${{ env.ARTIFACT_ROOT }}/openbuff-*.tar.gz'
+
+      - name: Create and push production tag
+        run: |
+          set -euo pipefail
+          bun --no-env-file --no-install evals/repository-intelligence/release-verifier.ts \
+            --dir "$QUALIFICATION_DIR" --broker-public-key "$BROKER_KEY_PATH" \
+            --commit "$RELEASE_COMMIT" --product cli --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --run-id "$QUALIFICATION_RUN_ID" --repository "$GITHUB_REPOSITORY"
+          tag="v${RELEASE_VERSION}"
+          existing_commit=$(git ls-remote --tags origin "refs/tags/${tag}" | awk '{print $1}')
+          if [ -n "$existing_commit" ]; then
+            test "$existing_commit" = "$RELEASE_COMMIT"
+          else
+            git tag "$tag" "$RELEASE_COMMIT"
+            git push origin "$tag"
+          fi
+
+      - name: Create GitHub Release from qualified archives
+        env:
+          GH_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bun --no-env-file --no-install evals/repository-intelligence/release-verifier.ts \
+            --dir "$QUALIFICATION_DIR" --broker-public-key "$BROKER_KEY_PATH" \
+            --commit "$RELEASE_COMMIT" --product cli --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --run-id "$QUALIFICATION_RUN_ID" --repository "$GITHUB_REPOSITORY"
+          gh release create "v${RELEASE_VERSION}" --verify-tag --target "$RELEASE_COMMIT" \
+            --title "Openbuff v${RELEASE_VERSION}" --generate-notes \
+            "$ARTIFACT_ROOT"/openbuff-*.tar.gz "$RUNNER_TEMP/SHA256SUMS"
+
+      - name: Publish qualified CLI wrapper archive to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          bun --no-env-file --no-install evals/repository-intelligence/release-verifier.ts \
+            --dir "$QUALIFICATION_DIR" --broker-public-key "$BROKER_KEY_PATH" \
+            --commit "$RELEASE_COMMIT" --product cli --version "$RELEASE_VERSION" \
+            --artifact-root "$ARTIFACT_ROOT" --run-id "$QUALIFICATION_RUN_ID" --repository "$GITHUB_REPOSITORY"
+          npm publish "$ARTIFACT_ROOT/cli-package.tgz" --ignore-scripts --access public --provenance --registry=https://registry.npmjs.org/

@@ -203,8 +203,8 @@ impl IntelligenceEngine {
         }
         let result = json!({"state":"completed","generation":outcome.generation,"operationId":op_id,"retrievalDigest":retrieval,"accepted":accepted});
         receipt.persist(&tx, &result, outcome.generation, outcome.journal_cursor)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        install(&mut wt.graph, edges);
+        crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))?;
+        install(std::sync::Arc::make_mut(&mut wt.graph), edges);
         wt.indexed_generation = Some(outcome.generation);
         wt.graph_generation = Some(outcome.generation);
         Ok(result)

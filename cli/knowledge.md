@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Native repository intelligence completion
+
+- CLI index status, recovery, and query execution use the installed `openbuff-intelligence` native sidecar through the shared v2 `SourceIndex` path. Binary builds and release workflows package and verify the target-specific native asset manifest; smoke checks exercise the compiled CLI and fail closed when the manifest is missing or invalid.
+- `cli/src/services/memory-v2/bun-sqlite-memory-repository.ts` and `six-layer-projection-store.ts` preserve lifecycle retractions, active-vs-historical visibility, and projection consistency across concurrent reads and writes; `memory-lifecycle-regressions.test.ts` covers these boundaries.
+
 ## Repository intelligence v2 (2026-12-16)
 
 - `cli/src/utils/project-source-index.ts`, `cli/src/commands/index-native-recovery.ts`, and `cli/src/commands/index-scip.ts` route CLI index status, recovery, and SCIP adoption through the shared native v2 `SourceIndex` contract rather than hydrating a full snapshot in TypeScript.

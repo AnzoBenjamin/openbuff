@@ -164,7 +164,10 @@ const forgetBeta = () =>
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'openbuff-visibility-'))
-  const opened = await BunSQLiteMemoryRepository.open({ repositoryRoot: root })
+  const opened = await BunSQLiteMemoryRepository.open({
+    repositoryRoot: root,
+    userGlobalPreferencesPath: join(root, 'owned-profile', 'preferences.json'),
+  })
   if (opened.status !== 'ok') throw new Error(opened.error.kind)
   repository = opened.repository
   await seed('alpha')
@@ -459,6 +462,175 @@ test('a custom repository without revision reads retains its prepared context ac
     active.mockRestore()
   }
 })
+
+for (const intelligence of [true, false]) {
+  for (const retry of [false, true]) {
+    test(`public lifecycle forget removes actor recall with intelligence=${intelligence}, retry=${retry}`, async () => {
+      afterFirstRequest = async () => {
+        await repository.transitionSixLayerLifecycle({
+          projectId,
+          recordId: 'observation:alpha',
+          toLifecycle: 'forgotten',
+          reason: 'Operator revoked source claim',
+        })
+      }
+      if (retry) server.script.push({ kind: 'status', status: 503 })
+      await run(!retry, { intelligence })
+      expect(server.requests).toHaveLength(2)
+      expect(markers(0)).toEqual(both)
+      expect(markers(1)).not.toContain('marker-alpha-quartz')
+      await run(false, { intelligence })
+      expect(markers(2)).not.toContain('marker-alpha-quartz')
+    }, 15_000)
+  }
+}
+
+test('mixed evidence reaches real actor dispatch without hiding unrelated verified recall', async () => {
+  const selector = { kind: 'file' as const, path: 'support.ts' }
+  const body = 'export const support = true\n'
+  const digest = getExactContentHash(body)
+  writeFileSync(join(root, selector.path), body)
+  const provenance = {
+    origin: 'repository',
+    recordedBy: 'fixture',
+    sourceEventIds: [],
+    metadata: {},
+  }
+  await append('event:alpha-support', 'evidence.attached', {
+    observationId: 'observation:alpha',
+    evidence: [
+      {
+        selector,
+        provenance,
+        capturedAt: new Date().toISOString(),
+        contentDigest: digest,
+        artifact: {
+          artifactId: 'artifact:support',
+          location: selector.path,
+          classification: {
+            kind: 'source',
+            generated: false,
+            sensitivity: 'internal',
+            labels: [],
+          },
+        },
+      },
+    ],
+  })
+  afterFirstRequest = undefined
+  const check = async (reason: string) => {
+    const index = server.requests.length
+    const state = await run(false)
+    expect(markers(index)).toEqual(both)
+    expect(
+      state.memoryV2Context?.result.verifiedKnowledge.map((r) =>
+        String(r.observation.observationId),
+      ),
+    ).toEqual(['observation:beta'])
+    expect(state.memoryV2Context?.result.rereadRequired).toMatchObject([
+      { observationId: 'observation:alpha', selector, reason },
+    ])
+    expect(JSON.stringify(server.requests[index]!.body.messages)).toContain(
+      reason,
+    )
+  }
+  await check('never-verified')
+  expect(
+    (
+      await repository.verify(
+        MemoryVerifyRequestSchema.parse({
+          schemaVersion: 2,
+          projectId,
+          sessionId: 'session:verify-support',
+          action: {
+            kind: 'verify',
+            observationId: 'observation:alpha',
+            selector,
+            observedDigest: digest,
+          },
+        }),
+      )
+    ).outcome,
+  ).toBe('recorded')
+  writeFileSync(join(root, selector.path), 'export const support = false\n')
+  await check('changed')
+})
+
+async function globalPreference() {
+  const at = new Date().toISOString()
+  await repository.upsertPreference({
+    schemaVersion: 1,
+    preferenceId: 'pref:dispatch-global',
+    scope: 'user-global',
+    author: 'operator',
+    key: 'response-style',
+    value: 'PRIVATE_GLOBAL_DISPATCH_CANARY',
+    repoPaths: [],
+    sourceEvidenceIds: [],
+    createdAt: at,
+    updatedAt: at,
+  })
+  afterFirstRequest = async () => {
+    await repository.revokePreference({
+      preferenceId: 'pref:dispatch-global',
+      scope: 'user-global',
+      revokedBy: 'operator',
+    })
+  }
+}
+function hasGlobalPreference(index: number) {
+  return JSON.stringify(server.requests[index]!.body.messages).includes(
+    'PRIVATE_GLOBAL_DISPATCH_CANARY',
+  )
+}
+
+test('global preference revocation refreshes the next actor step and fresh turn', async () => {
+  await globalPreference()
+  await run(true)
+  expect(hasGlobalPreference(0)).toBe(true)
+  expect(hasGlobalPreference(1)).toBe(false)
+  await run(false)
+  expect(hasGlobalPreference(2)).toBe(false)
+})
+
+for (const mode of ['retry', 'overflow', 'generate', 'supervised'] as const) {
+  test(`global preference revocation refreshes actual ${mode} dispatch`, async () => {
+    await globalPreference()
+    server.script.push(
+      mode === 'overflow'
+        ? {
+            kind: 'status',
+            status: 400,
+            body: {
+              error: {
+                code: 'context_length_exceeded',
+                message: 'Maximum context length is 4096 tokens',
+              },
+            },
+          }
+        : { kind: 'status', status: 503 },
+    )
+    await run(false, {
+      generate: mode === 'generate',
+      supervised: mode === 'supervised',
+    })
+    expect(server.requests).toHaveLength(2)
+    expect(hasGlobalPreference(0)).toBe(true)
+    expect(hasGlobalPreference(1)).toBe(false)
+  }, 20_000)
+}
+
+test('uncertain global preferences withhold all prior recall on a provider retry', async () => {
+  await globalPreference()
+  afterFirstRequest = async () => {
+    writeFileSync(join(root, 'owned-profile', 'preferences.json'), '{invalid')
+  }
+  server.script.push({ kind: 'status', status: 503 })
+  await run(false)
+  expect(hasGlobalPreference(0)).toBe(true)
+  expect(hasGlobalPreference(1)).toBe(false)
+  expect(markers(1)).toEqual([])
+}, 15_000)
 
 test('disabled intelligence still checks visibility of the coordinator fallback', async () => {
   await run(true, { intelligence: false })

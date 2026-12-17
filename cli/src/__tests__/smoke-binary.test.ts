@@ -13,6 +13,7 @@ const fixture = fileURLToPath(
 const probeFlags = [
   '--smoke-tree-sitter',
   '--smoke-code-map',
+  '--smoke-intelligence',
   '--smoke-opentui',
 ]
 const bootFlag = '--smoke-bootscreen'

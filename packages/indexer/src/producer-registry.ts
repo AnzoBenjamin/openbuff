@@ -276,8 +276,12 @@ export class ProducerRegistry {
   advertiseCapabilities(): ProjectProducerCapability[] {
     return ALL_CODE_MAP_LANGUAGES.map((lang) => {
       const desc = DEFAULT_PRODUCER_DESCRIPTORS[lang]
-      const hasLsp = Boolean(desc.lspBinary && this.installedBinaries.has(desc.lspBinary))
-      const hasScip = Boolean(desc.scipBinary && this.installedBinaries.has(desc.scipBinary))
+      const hasLsp = Boolean(
+        desc.lspBinary && this.installedBinaries.has(desc.lspBinary),
+      )
+      const hasScip = Boolean(
+        desc.scipBinary && this.installedBinaries.has(desc.scipBinary),
+      )
       if (hasLsp || hasScip) {
         return {
           language: lang,
@@ -323,13 +327,41 @@ export class ProducerRegistry {
       sourceDigest: params.sourceDigest,
     })
 
-    for (const relPath of params.invalidatedPaths) {
-      this.preciseEdgesByProjectFile.delete(`${params.projectRoot}\0${relPath}`)
+    const invalidated = new Set(params.invalidatedPaths)
+    for (const [key, edges] of this.preciseEdgesByProjectFile) {
+      if (!key.startsWith(`${params.projectRoot}\0`)) continue
+      const source = key
+        .slice(params.projectRoot.length + 1)
+        .replace(/^file:/, '')
+      if (
+        invalidated.has(source) ||
+        edges.some((edge) => invalidated.has(edge.to.replace(/^file:/, '')))
+      ) {
+        this.preciseEdgesByProjectFile.delete(key)
+      }
     }
 
     const nextCtrl = new AbortController()
     this.activeControllers.set(params.projectRoot, nextCtrl)
     return nextCtrl.signal
+  }
+
+  /** Advance retrieval generation only after our own native acknowledgement. */
+  acknowledgeProjectGeneration(
+    projectRoot: string,
+    next: { generation: number; sourceDigest: string },
+  ): void {
+    const current = this.projectGenerations.get(projectRoot)
+    if (
+      !current ||
+      current.sourceDigest !== next.sourceDigest ||
+      next.generation <= current.generation
+    ) {
+      throw Error(
+        'Precise publication acknowledgement does not extend the active source basis',
+      )
+    }
+    this.projectGenerations.set(projectRoot, { ...next })
   }
 
   /**

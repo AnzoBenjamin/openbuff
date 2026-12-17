@@ -25,6 +25,7 @@ import { fileURLToPath } from 'url'
 import { resolveGrammarWasmSource } from '../../packages/code-map/src/grammar-wasm-repair'
 import { LANGUAGE_WASM_FILES } from '../../packages/code-map/src/wasm-files'
 import { restoreOpenTuiNativeLoaderSource } from './open-tui-legacy-patch'
+import { packageRepositoryIntelligence } from './repository-intelligence-package'
 
 type TargetInfo = {
   bunTarget: string
@@ -35,8 +36,7 @@ type TargetInfo = {
 const VERBOSE = process.env.VERBOSE === 'true'
 const OVERRIDE_TARGET = process.env.OVERRIDE_TARGET
 const OVERRIDE_PLATFORM = process.env.OVERRIDE_PLATFORM as
-  | NodeJS.Platform
-  | undefined
+  NodeJS.Platform | undefined
 const OVERRIDE_ARCH = process.env.OVERRIDE_ARCH ?? undefined
 const COMPILER_BIN = process.env.OPENBUFF_COMPILER_BIN ?? 'bun'
 const IS_LEGACY_MACOS_BUILD = process.env.OPENBUFF_LEGACY_MACOS_BUILD === 'true'
@@ -97,7 +97,12 @@ class TerminalHttpError extends Error {
  * failures. Client errors like 404 are terminal for this URL.
  */
 function isTransientHttpStatus(status: number): boolean {
-  return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599)
+  return (
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    (status >= 500 && status <= 599)
+  )
 }
 
 /**
@@ -130,7 +135,11 @@ async function fetchWithRetry<T>(
         // path, so cancel it before the response is discarded: an unread
         // body keeps its underlying socket/stream allocated for every
         // discarded attempt in this long-lived build process.
-        lastError = new TerminalHttpError(url, response.status, response.statusText)
+        lastError = new TerminalHttpError(
+          url,
+          response.status,
+          response.statusText,
+        )
         await response.body?.cancel().catch(() => {})
         if (attempt < REGISTRY_FETCH_RETRIES) {
           const backoffMs = 1000 * 2 ** attempt
@@ -280,9 +289,7 @@ async function readBodyWithIdleTimeout(
       // released instead of leaking.
       void reader.cancel().catch(() => undefined)
       idleReject?.(
-        new Error(
-          `${label} stalled: no bytes received for ${idleTimeoutMs}ms`,
-        ),
+        new Error(`${label} stalled: no bytes received for ${idleTimeoutMs}ms`),
       )
     }, idleTimeoutMs)
   }
@@ -492,60 +499,22 @@ async function main() {
     mkdirSync(binDir, { recursive: true })
   }
 
-  // Native hosts package the shared SQLite service. Cross-target builds use
-  // the embedded versioned port unless an exact target sidecar is supplied.
-  const intelligenceName = targetInfo.platform === 'win32' ? 'openbuff-intelligence.exe' : 'openbuff-intelligence'
-  const nativeOverride = process.env.OPENBUFF_INTELLIGENCE_BINARY
-  const rustTargetMap: Record<string, string> = {
-    'linux-x64': 'x86_64-unknown-linux-gnu',
-    'linux-arm64': 'aarch64-unknown-linux-gnu',
-    'darwin-x64': 'x86_64-apple-darwin',
-    'darwin-arm64': 'aarch64-apple-darwin',
-    'win32-x64': 'x86_64-pc-windows-msvc',
+  // Every supported release includes the native service. Cross-target builds
+  // must supply an artifact built for that target rather than dropping to v1.
+  const cargoEnv: NodeJS.ProcessEnv = { ...process.env }
+  if (targetInfo.platform === 'darwin') {
+    cargoEnv.MACOSX_DEPLOYMENT_TARGET = IS_LEGACY_MACOS_BUILD
+      ? '11.0'
+      : (process.env.MACOSX_DEPLOYMENT_TARGET ??
+        (targetInfo.arch === 'x64' ? '13.0' : '11.0'))
   }
-  const rustTarget = rustTargetMap[`${targetInfo.platform}-${targetInfo.arch}`]
-  if (nativeOverride && (!rustTarget || targetInfo.platform === 'win32')) {
-    throw new Error(
-      `Native repository intelligence is unsupported for ${targetInfo.platform}-${targetInfo.arch}`,
-    )
-  }
-  for (const staleSidecar of ['openbuff-intelligence', 'openbuff-intelligence.exe']) {
-    rmSync(join(binDir, staleSidecar), { force: true })
-  }
-  const buildNative =
-    targetInfo.platform !== 'win32' &&
-    Boolean(rustTarget) &&
-    targetInfo.platform === process.platform &&
-    targetInfo.arch === process.arch
-  if (nativeOverride || buildNative) {
-    if (!nativeOverride) {
-      const cargoEnv: NodeJS.ProcessEnv = { ...process.env }
-      if (targetInfo.platform === 'darwin') {
-        cargoEnv.MACOSX_DEPLOYMENT_TARGET =
-          IS_LEGACY_MACOS_BUILD
-            ? '11.0'
-            : (process.env.MACOSX_DEPLOYMENT_TARGET ??
-              (targetInfo.arch === 'x64' ? '13.0' : '11.0'))
-      }
-      const cargoArgs = ['build', '--release', '--locked', '-p', 'openbuff-intelligence']
-      if (rustTarget) {
-        cargoArgs.push('--target', rustTarget)
-      }
-      runCommand('cargo', cargoArgs, { cwd: join(repoRoot, 'rust'), env: cargoEnv })
-    }
-    const nativeSource =
-      nativeOverride ??
-      (rustTarget
-        ? join(repoRoot, 'rust', 'target', rustTarget, 'release', intelligenceName)
-        : join(repoRoot, 'rust', 'target', 'release', intelligenceName))
-    const nativeDest = join(binDir, intelligenceName)
-    copyFileSync(nativeSource, nativeDest)
-    if (targetInfo.platform !== 'win32') chmodSync(nativeDest, 0o755)
-    writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 2, backend: 'rust-sqlite', file: intelligenceName,
-      sha256: createHash('sha256').update(readFileSync(nativeDest)).digest('hex'), platform: targetInfo.platform, arch: targetInfo.arch }, null, 2) + '\n')
-  } else {
-    writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 1, backend: 'embedded', platform: targetInfo.platform, arch: targetInfo.arch }) + '\n')
-  }
+  await packageRepositoryIntelligence({
+    directory: binDir,
+    target: `${targetInfo.platform}-${targetInfo.arch}`,
+    repositoryRoot: repoRoot,
+    executable: process.env.OPENBUFF_INTELLIGENCE_BINARY,
+    env: cargoEnv,
+  })
 
   // Generate bundled agents file before compiling
   log('Generating bundled agents...')
@@ -553,10 +522,14 @@ async function main() {
     cwd: cliRoot,
     env: process.env,
   })
-  runCommand(process.execPath, ['run', 'scripts/generate-init-type-sources.ts'], {
-    cwd: cliRoot,
-    env: process.env,
-  })
+  runCommand(
+    process.execPath,
+    ['run', 'scripts/generate-init-type-sources.ts'],
+    {
+      cwd: cliRoot,
+      env: process.env,
+    },
+  )
 
   // Ensure SDK assets exist before compiling the CLI
   log('Building SDK dependencies...')
@@ -755,7 +728,9 @@ async function main() {
   if (smokeBuiltBinary && !IS_LEGACY_MACOS_BUILD) {
     runBuiltBinarySmoke(outputFile)
   } else if (smokeBuiltBinary) {
-    log('Skipping standalone-binary smoke: not supported on the legacy macOS lane')
+    log(
+      'Skipping standalone-binary smoke: not supported on the legacy macOS lane',
+    )
   }
 
   logAlways(
@@ -1275,7 +1250,9 @@ function readInstalledOpentuiCorePackage(): OpentuiCorePackageInfo {
       'package.json',
     )
     if (!existsSync(corePackagePath)) continue
-    return JSON.parse(readFileSync(corePackagePath, 'utf8')) as OpentuiCorePackageInfo
+    return JSON.parse(
+      readFileSync(corePackagePath, 'utf8'),
+    ) as OpentuiCorePackageInfo
   }
   throw new Error(
     'Could not read the installed @opentui/core version from node_modules/@opentui/core/package.json',
@@ -1753,7 +1730,10 @@ async function findGrammarWasmSource(wasmFile: string): Promise<string> {
   ]
   return resolveGrammarWasmSource({
     wasmFile,
-    candidates: [...candidates, join(repoRoot, 'sdk', 'dist', 'wasm', wasmFile)],
+    candidates: [
+      ...candidates,
+      join(repoRoot, 'sdk', 'dist', 'wasm', wasmFile),
+    ],
     repairDir: join(repoRoot, 'sdk', 'dist', 'wasm'),
   })
 }
@@ -1946,7 +1926,10 @@ export function resolveTargetOpentuiLibc(
 }
 
 async function ensureOpenTuiNativeBundle(targetInfo: TargetInfo) {
-  for (const folder of openTuiBundleFolders(targetInfo.platform, targetInfo.arch)) {
+  for (const folder of openTuiBundleFolders(
+    targetInfo.platform,
+    targetInfo.arch,
+  )) {
     await ensureOpenTuiBundleFolder(folder)
   }
 }
@@ -1977,9 +1960,7 @@ async function ensureOpenTuiBundleFolder(packageFolder: string) {
     ({ packageDir }) => !existsSync(packageDir),
   )
   if (missingTargets.length === 0) {
-    log(
-      `OpenTUI native bundle already present for ${packageName}`,
-    )
+    log(`OpenTUI native bundle already present for ${packageName}`)
     return
   }
 
@@ -2133,9 +2114,7 @@ async function ensureOpenTuiBundleFolder(packageFolder: string) {
         rmSync(stagingDir, { recursive: true, force: true })
         throw error
       }
-      log(
-        `Installed OpenTUI native bundle ${packageName} in ${target.label}`,
-      )
+      log(`Installed OpenTUI native bundle ${packageName} in ${target.label}`)
     }
     logAlways(`Fetched OpenTUI native bundle ${packageName}`)
   } finally {

@@ -21,9 +21,20 @@ import {
   assertNewSdkCandidateDirectory, assertPublicSdkManifest, retainSdkCandidate, sha256File,
 } from './sdk-candidate'
 import {
-  docs, filesBelow, repo, requiredMembers, rgCells, rgMember, runSdkConsumerProbes,
-  sdkPackFilename, sdkProbeEnvironment, sdkProbeRunner, sdkRoot, wasmFiles,
+  baseRequiredMembers,
+  docs,
+  filesBelow,
+  repo,
+  rgCells,
+  rgMember,
+  runSdkConsumerProbes,
+  sdkPackFilename,
+  sdkProbeEnvironment,
+  sdkProbeRunner,
+  sdkRoot,
+  wasmFiles,
 } from './sdk-candidate-probes'
+import { sdkNativePackageMembers } from './package-native'
 
 function readJson(file: string) {
   return JSON.parse(readFileSync(file, 'utf8'))
@@ -59,12 +70,23 @@ type DependencyManifest = {
   peerDependencies?: Record<string, string>
 }
 
-function stageExistingDependencies(consumer: string, dependencies: Record<string, string>, devDependencies: Record<string, string>) {
-  const modulesRoots = [sdkRoot, repo].map(root => join(root, 'node_modules'))
-  const stage = new Map<string, { directory: string; manifest: DependencyManifest; direct: boolean }>()
+function stageExistingDependencies(
+  consumer: string,
+  dependencies: Record<string, string>,
+  devDependencies: Record<string, string>,
+) {
+  const modulesRoots = [sdkRoot, repo].map((root) => join(root, 'node_modules'))
+  const stage = new Map<
+    string,
+    { directory: string; manifest: DependencyManifest; direct: boolean }
+  >()
   const localPackage = (from: string, name: string) => {
     // Never resolve workspace SDK/agent packages or path-like dependency keys.
-    assert(/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) && !/^@(?:codebuff|openbuff)\//.test(name), `Unexpected SDK consumer dependency: ${name}`)
+    assert(
+      /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) &&
+        !/^@(?:codebuff|openbuff)\//.test(name),
+      `Unexpected SDK consumer dependency: ${name}`,
+    )
     const directory = join(from, name)
     const path = join(directory, 'package.json')
     if (!existsSync(path)) return undefined
@@ -72,15 +94,27 @@ function stageExistingDependencies(consumer: string, dependencies: Record<string
     assert.equal(manifest.name, name)
     return { directory, manifest }
   }
-  const direct = { ...Object.fromEntries(Object.entries(devDependencies).filter(([name]) => name.startsWith('@types/'))),
-    '@types/node': '*', ...dependencies }
+  const direct = {
+    ...Object.fromEntries(
+      Object.entries(devDependencies).filter(([name]) =>
+        name.startsWith('@types/'),
+      ),
+    ),
+    '@types/node': '*',
+    ...dependencies,
+  }
   for (const [name, range] of Object.entries(direct)) {
-    const available = modulesRoots.flatMap(root => {
+    const available = modulesRoots.flatMap((root) => {
       const observed = localPackage(root, name)
       return observed ? [observed] : []
     })
-    const match = available.find(dep => Bun.semver.satisfies(dep.manifest.version, range))
-    assert(match, `No existing ${name}@${range} (${available.map(dep => dep.manifest.version).join(', ') || 'none found'}); lock/cache-backed installs are not supported here`)
+    const match = available.find((dep) =>
+      Bun.semver.satisfies(dep.manifest.version, range),
+    )
+    assert(
+      match,
+      `No existing ${name}@${range} (${available.map((dep) => dep.manifest.version).join(', ') || 'none found'}); lock/cache-backed installs are not supported here`,
+    )
     stage.set(name, { ...match, direct: true })
   }
 
@@ -93,13 +127,20 @@ function stageExistingDependencies(consumer: string, dependencies: Record<string
     const directory = realpathSync(info.directory)
     if (visited.has(directory)) return
     visited.add(directory)
-    for (const name of Object.keys({ ...info.manifest.dependencies, ...info.manifest.optionalDependencies, ...info.manifest.peerDependencies })) {
-      for (let from = directory;; from = dirname(from)) {
+    for (const name of Object.keys({
+      ...info.manifest.dependencies,
+      ...info.manifest.optionalDependencies,
+      ...info.manifest.peerDependencies,
+    })) {
+      for (let from = directory; ; from = dirname(from)) {
         const rel = relative(repo, from)
         if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
         const observed = localPackage(join(from, 'node_modules'), name)
         if (!observed) continue
-        if (!stage.has(name) && modulesRoots.some(root => join(root, name) === observed.directory)) {
+        if (
+          !stage.has(name) &&
+          modulesRoots.some((root) => join(root, name) === observed.directory)
+        ) {
           stage.set(name, { ...observed, direct: false })
         }
         visit(observed)
@@ -108,59 +149,153 @@ function stageExistingDependencies(consumer: string, dependencies: Record<string
     }
   }
   for (const info of stage.values()) visit(info)
-  const versions = Object.fromEntries([...stage].sort(([a], [b]) => a.localeCompare(b)).map(([name, dep]) => {
-    const target = join(consumer, 'node_modules', name)
-    mkdirSync(dirname(target), { recursive: true })
-    symlinkSync(realpathSync(dep.directory), target, 'junction')
-    return [name, dep.manifest.version]
-  }))
-  return { versions, hoistedTransitives: [...stage].filter(([, dep]) => !dep.direct).map(([name]) => name).sort() }
+  const versions = Object.fromEntries(
+    [...stage]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, dep]) => {
+        const target = join(consumer, 'node_modules', name)
+        mkdirSync(dirname(target), { recursive: true })
+        symlinkSync(realpathSync(dep.directory), target, 'junction')
+        return [name, dep.manifest.version]
+      }),
+  )
+  return {
+    versions,
+    hoistedTransitives: [...stage]
+      .filter(([, dep]) => !dep.direct)
+      .map(([name]) => name)
+      .sort(),
+  }
 }
 
-async function verify(options: { skipBuild?: boolean; candidateDir?: string; requirePackedLifecycle?: boolean }) {
-  const candidateDir = options.candidateDir === undefined ? undefined : assertNewSdkCandidateDirectory(options.candidateDir)
-  console.log('Scope: extracted local SDK tarball with existing workspace dependencies; no dependency installs, release operations or live providers.')
-  console.log('Not covered: clean npm ci (see scripts/verify-installed.ts), CLI executable/CLI SDK bundle, other host runtime cells.')
+async function verify(options: {
+  skipBuild?: boolean
+  candidateDir?: string
+  requirePackedLifecycle?: boolean
+}) {
+  const candidateDir =
+    options.candidateDir === undefined
+      ? undefined
+      : assertNewSdkCandidateDirectory(options.candidateDir)
+  console.log(
+    'Scope: extracted local SDK tarball with existing workspace dependencies; no dependency installs, release operations or live providers.',
+  )
+  console.log(
+    'Not covered: clean npm ci (see scripts/verify-installed.ts), CLI executable/CLI SDK bundle, other host runtime cells.',
+  )
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'openbuff-sdk-verify-')))
   try {
-    const run = sdkProbeRunner(sdkProbeEnvironment(work))
+    const probeEnvironment = sdkProbeEnvironment(work)
+    const run = sdkProbeRunner(probeEnvironment)
     assertPublicSdkManifest(readJson(join(sdkRoot, 'package.json')))
     if (!options.skipBuild) {
       await assertLocalBuildInputs()
-      run(process.execPath, ['--no-env-file', '--no-install', 'run', 'build'], sdkRoot)
+      // Native build inputs are host-selected only; consumer probes receive no
+      // compiler, executable override or artifact-directory environment values.
+      const buildRun = sdkProbeRunner({
+        ...probeEnvironment,
+        OPENBUFF_SDK_NATIVE_ASSETS_DIR:
+          process.env.OPENBUFF_SDK_NATIVE_ASSETS_DIR,
+        OPENBUFF_SDK_INTELLIGENCE_BINARY:
+          process.env.OPENBUFF_SDK_INTELLIGENCE_BINARY,
+        OPENBUFF_SDK_NATIVE_MODE: candidateDir
+          ? 'production'
+          : process.env.OPENBUFF_SDK_NATIVE_MODE,
+        CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR,
+      })
+      buildRun(
+        process.execPath,
+        ['--no-env-file', '--no-install', 'run', 'build'],
+        sdkRoot,
+      )
     } else {
-      console.log('Using prebuilt dist: artifact origin must be established separately.')
+      console.log(
+        'Using prebuilt dist: artifact origin must be established separately.',
+      )
     }
-    run(process.execPath, ['--no-env-file', '--no-install', 'run', 'typecheck'], sdkRoot)
+    run(
+      process.execPath,
+      ['--no-env-file', '--no-install', 'run', 'typecheck'],
+      sdkRoot,
+    )
 
     // Snapshot only the expected build/package paths. Reject private fixture,
     // profile, source and dependency entries, including stray data inside dist.
-    const packagedDocs = docs.filter(file => existsSync(join(sdkRoot, file)))
-    const allowed = new Set([...requiredMembers, ...packagedDocs, ...rgCells.map(rgMember)])
+    const packagedDocs = docs.filter((file) => existsSync(join(sdkRoot, file)))
+    const nativeMembers = await sdkNativePackageMembers(
+      join(sdkRoot, 'dist'),
+      Boolean(candidateDir),
+    )
+    const requiredMembers = [...baseRequiredMembers, ...nativeMembers]
+    const allowed = new Set([
+      ...requiredMembers,
+      ...packagedDocs,
+      ...rgCells.map(rgMember),
+    ])
     for (const file of requiredMembers) {
-      assert(existsSync(join(sdkRoot, file)), `Incomplete SDK build: missing ${file}; require a successful SDK build before packaging`)
+      assert(
+        existsSync(join(sdkRoot, file)),
+        `Incomplete SDK build: missing ${file}; require a successful SDK build before packaging`,
+      )
     }
-    const members = ['package.json', ...packagedDocs, ...filesBelow(sdkRoot, 'dist')].sort()
-    const hashes = Object.fromEntries(members.map(file => {
-      assert(allowed.has(file), `Unexpected SDK candidate member: ${file}`)
-      return [file, sha256File(join(sdkRoot, file))]
-    }))
-    const wasmManifest = readJson(join(sdkRoot, 'dist/wasm/tree-sitter-manifest.json'))
+    const members = [
+      'package.json',
+      ...packagedDocs,
+      ...filesBelow(sdkRoot, 'dist'),
+    ].sort()
+    const hashes = Object.fromEntries(
+      members.map((file) => {
+        assert(allowed.has(file), `Unexpected SDK candidate member: ${file}`)
+        return [file, sha256File(join(sdkRoot, file))]
+      }),
+    )
+    const wasmManifest = readJson(
+      join(sdkRoot, 'dist/wasm/tree-sitter-manifest.json'),
+    )
     assert.equal(wasmManifest.schemaVersion, 1)
-    assert.deepEqual(wasmManifest.files, Object.fromEntries(wasmFiles.map(file => [file, hashes[`dist/wasm/${file}`]])))
+    assert.deepEqual(
+      wasmManifest.files,
+      Object.fromEntries(
+        wasmFiles.map((file) => [file, hashes[`dist/wasm/${file}`]]),
+      ),
+    )
 
     const packDir = join(work, 'pack')
     mkdirSync(packDir)
-    const packages = JSON.parse(run('npm', [
-      'pack', '--ignore-scripts', '--offline', '--json', '--pack-destination', packDir,
-      '--cache', join(work, 'npm-cache'), '--userconfig', join(work, 'user.npmrc'),
-      '--globalconfig', join(work, 'global.npmrc'), sdkRoot,
-    ], work, true))
+    const packages = JSON.parse(
+      run(
+        'npm',
+        [
+          'pack',
+          '--ignore-scripts',
+          '--offline',
+          '--json',
+          '--pack-destination',
+          packDir,
+          '--cache',
+          join(work, 'npm-cache'),
+          '--userconfig',
+          join(work, 'user.npmrc'),
+          '--globalconfig',
+          join(work, 'global.npmrc'),
+          sdkRoot,
+        ],
+        work,
+        true,
+      ),
+    )
     const filename = sdkPackFilename(packages)
     const archive = join(packDir, filename)
     const testedSha256 = sha256File(archive)
-    const tarMembers = run('tar', ['-tzf', archive], work, true).trim().split('\n').sort()
-    assert.deepEqual(tarMembers, members.map(file => `package/${file}`), 'Exact npm tarball member list differs from the build snapshot')
+    const tarMembers = run('tar', ['-tzf', archive], work, true)
+      .trim()
+      .split('\n')
+      .sort()
+    assert.deepEqual(
+      tarMembers,
+      members.map((file) => `package/${file}`),
+      'Exact npm tarball member list differs from the build snapshot',
+    )
     const relocated = join(work, 'unpack')
     const consumer = join(work, 'consumer')
     const sdkPackage = join(consumer, 'node_modules/@openbuff/sdk')
@@ -168,52 +303,125 @@ async function verify(options: { skipBuild?: boolean; candidateDir?: string; req
     mkdirSync(dirname(sdkPackage), { recursive: true })
     run('tar', ['-xzf', archive, '-C', relocated], work)
     renameSync(join(relocated, 'package'), sdkPackage)
-    for (const file of members) assert.equal(sha256File(join(sdkPackage, file)), hashes[file], `Pack changed ${file}`)
+    for (const file of members)
+      assert.equal(
+        sha256File(join(sdkPackage, file)),
+        hashes[file],
+        `Pack changed ${file}`,
+      )
     const pkg = readJson(join(sdkPackage, 'package.json'))
     // Capture the dependency declarations before narrowing to the public identity contract.
     const { dependencies, devDependencies } = pkg
     assertPublicSdkManifest(pkg)
-    const dependencyEvidence = stageExistingDependencies(consumer, dependencies, devDependencies)
+    const dependencyEvidence = stageExistingDependencies(
+      consumer,
+      dependencies,
+      devDependencies,
+    )
     const hostCell = `${process.arch}-${process.platform}`
 
     const bundledRipgrep = Boolean(hashes[rgMember(hostCell)])
-    await runSdkConsumerProbes({ work, consumer, bundledRipgrep, runNode: args => { run('node', args, consumer) } })
+    await runSdkConsumerProbes({
+      work,
+      consumer,
+      bundledRipgrep,
+      requireProductionNative: nativeMembers.some((file) =>
+        file.startsWith('dist/native/'),
+      ),
+      runNode: (args) => {
+        run('node', args, consumer)
+      },
+    })
     if (!bundledRipgrep) {
-      console.log(`Skipped bundled ripgrep runtime cell ${hostCell}: no vendored binary in the candidate.`)
+      console.log(
+        `Skipped bundled ripgrep runtime cell ${hostCell}: no vendored binary in the candidate.`,
+      )
     }
     if (options.requirePackedLifecycle) {
-      run(process.execPath, ['--no-env-file', '--no-install', 'run', './cli/scripts/prebuild-agents.ts'], repo)
-      run('bash', ['scripts/run-offline-base2.sh', '--packed-consumer', consumer], repo)
+      run(
+        process.execPath,
+        [
+          '--no-env-file',
+          '--no-install',
+          'run',
+          './cli/scripts/prebuild-agents.ts',
+        ],
+        repo,
+      )
+      run(
+        'bash',
+        ['scripts/run-offline-base2.sh', '--packed-consumer', consumer],
+        repo,
+      )
     }
     // Do not expose a completed handoff until all extracted consumer checks
     // succeed and the compressed bytes still match the tested identity.
-    assert.equal(sha256File(archive), testedSha256, 'SDK archive changed during verification')
+    assert.equal(
+      sha256File(archive),
+      testedSha256,
+      'SDK archive changed during verification',
+    )
     const evidence = {
-      name: pkg.name, version: pkg.version, sha256: testedSha256, members: hashes, hostCell,
-      build: options.skipBuild ? 'prebuilt-dist' as const : 'built-in-this-invocation' as const,
-      bun: Bun.version, node: run('node', ['--version'], work, true).trim(),
+      name: pkg.name,
+      version: pkg.version,
+      sha256: testedSha256,
+      members: hashes,
+      hostCell,
+      build: options.skipBuild
+        ? ('prebuilt-dist' as const)
+        : ('built-in-this-invocation' as const),
+      bun: Bun.version,
+      node: run('node', ['--version'], work, true).trim(),
       npm: run('npm', ['--version'], work, true).trim(),
-      dependencies: { kind: 'existing-workspace-links-not-lock-verified', ...dependencyEvidence },
+      dependencies: {
+        kind: 'existing-workspace-links-not-lock-verified',
+        ...dependencyEvidence,
+      },
       ripgrep: hashes[rgMember(hostCell)] ? 'passed' : 'skipped-not-in-archive',
-      lifecycle: options.requirePackedLifecycle ? 'packed-esm-loopback-passed' : 'not-run',
+      nativeTargets: nativeMembers
+        .filter((file) =>
+          file.endsWith('repository-intelligence-manifest.json'),
+        )
+        .map((file) => file.split('/').slice(0, -1).join('/')),
+      lifecycle: options.requirePackedLifecycle
+        ? 'packed-esm-loopback-passed'
+        : 'not-run',
     }
-    const retained = candidateDir && retainSdkCandidate(candidateDir, archive, evidence)
-    console.log('P73_CANDIDATE ' + JSON.stringify({ archive: filename, retained, ...evidence }))
-    console.log(`SDK candidate checks passed for ${hostCell}. Other platform runtime cells were not run; not release acceptance.`)
+    const retained =
+      candidateDir && retainSdkCandidate(candidateDir, archive, evidence)
+    console.log(
+      'P73_CANDIDATE ' +
+        JSON.stringify({ archive: filename, retained, ...evidence }),
+    )
+    console.log(
+      `SDK candidate checks passed for ${hostCell}. Other platform runtime cells were not run; not release acceptance.`,
+    )
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: {
-    'skip-build': { type: 'boolean' }, 'candidate-dir': { type: 'string' },
-    'require-packed-lifecycle': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
-  } })
+  const { values } = parseArgs({
+    options: {
+      'skip-build': { type: 'boolean' },
+      'candidate-dir': { type: 'string' },
+      'require-packed-lifecycle': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  })
   if (values.help) {
-    console.log('Usage from sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--require-packed-lifecycle] [--candidate-dir <new-abs-path>]')
-    console.log('Choose a new directory with an existing canonical parent on POSIX. --skip-build retains inspection evidence only, not a release handoff.')
+    console.log(
+      'Usage from sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--require-packed-lifecycle] [--candidate-dir <new-abs-path>]',
+    )
+    console.log(
+      'Choose a new directory with an existing canonical parent on POSIX. --skip-build retains inspection evidence only, not a release handoff.',
+    )
   } else {
-    await verify({ skipBuild: values['skip-build'], candidateDir: values['candidate-dir'], requirePackedLifecycle: values['require-packed-lifecycle'] })
+    await verify({
+      skipBuild: values['skip-build'],
+      candidateDir: values['candidate-dir'],
+      requirePackedLifecycle: values['require-packed-lifecycle'],
+    })
   }
 }

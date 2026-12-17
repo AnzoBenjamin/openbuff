@@ -305,6 +305,7 @@ impl NativeWorkspaceWatcher {
                         self.inotify_fd = fd;
                         self.wd_to_rel_dir.clear();
                         self.rel_dir_to_wd.clear();
+                        self.wd_identities.clear();
                     }
                     #[cfg(any(test, not(target_os = "linux")))]
                     Backend::Recursive(_) => self.watched_dirs.clear(),

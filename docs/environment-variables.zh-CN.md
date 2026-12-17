@@ -1,4 +1,4 @@
-<!-- translation-source: docs/environment-variables.md; sha256: 803d6211919dc8dc2e760610d612c06d6edc030d5aceabd78aa8924dc27eefe7 -->
+<!-- translation-source: docs/environment-variables.md; sha256: 83e979f0fdbeaa3794e4612e0d91706c7341ab7f96a56ae813640887601facaa -->
 <a id="environment-variables"></a><!-- translation-anchor -->
 
 # 环境变量
@@ -50,6 +50,9 @@ Bun 按以下顺序加载（最后加载的优先级最高）：
 - `OPENBUFF_LOCAL_MODE` 控制本地/BYOK 模式。**不支持** `CODEBUFF_LOCAL_MODE`（已在 BYOK 清理中移除）。
 - `OPENBUFF_PROVIDER_CONFIG` 指向提供商配置 JSON。**不支持** `CODEBUFF_PROVIDER_CONFIG`（已在 BYOK 清理中移除）。
 - `OPENBUFF_INTELLIGENCE_BINARY` 在受支持的宿主上指定可信本地索引可执行文件的绝对路径。`OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1` 要求自动选择时原生后端可用。
+- `OPENBUFF_SDK_NATIVE_MODE` 选择 SDK 构建打包方式：`host`（未提供资源目录时的默认值）保留同级边车程序；`production` 要求在 `dist/native/<target>/` 下提供全部五个目标。
+- `OPENBUFF_SDK_NATIVE_ASSETS_DIR` 是 SDK 构建输入目录的绝对路径，恰好包含 `linux-x64`、`linux-arm64`、`darwin-x64`、`darwin-arm64` 和 `win32-x64`，各目录均有原生可执行文件和 `repository-intelligence-manifest.json`。设置它会将模式默认为 `production`；暂存前检查清单、哈希与可执行文件目标头。生产发布候选包要求完整的目标集合。
+- `OPENBUFF_SDK_INTELLIGENCE_BINARY` 可在 SDK `host` 模式中选择边车程序的构建输入。生产模式拒绝这种单二进制覆盖。这些 SDK 构建变量不是消费者运行时查找路径。
 - `OPENBUFF_BENCH_QWEN3_EMBEDDING_SHA256` 为仓库基准测试启用本地混合检索测量。请设置本地 Ollama 服务中已安装的 `qwen3-embedding:0.6b` 模型的小写摘要。基准测试会检查模型身份，并记录缺失或降级的测量结果。
 - `OPENBUFF_REPOSITORY_AUTHORITY_SOCKET` 为具有原生守护进程存储绑定的工作树选择绝对 Unix 套接字路径或本地 Windows 命名管道（`\\.\pipe\openbuff-authority-<name>`）。SDK 从捕获的宿主环境中读取它。切换之前，SDK 运行及其分离工作会一直保持守护进程登记，直到清理完成，而 TS 变更代理会为各次写入单独登记。切换之后，SDK 文件变更、规范化索引发布和私有轮次快照都使用守护进程。托管工作树面板使用同一个套接字来承担工作器的管辖、保存验证回执，以及发布到专用本地 Git 引用。
 - `OPENBUFF_WORKTREE_VALIDATION_COMMAND` 是宿主为托管 Worktrees 面板提供的 JSON argv 数组。第一个元素是可执行文件的绝对路径。确认发布时，Openbuff 会在每个选定的检出目录中以同一份捕获的契约运行该命令，并要求具有匹配的成功回执。

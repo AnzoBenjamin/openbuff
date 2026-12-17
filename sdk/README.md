@@ -247,6 +247,10 @@ Do not grant them merely because a model or repository asks.
 
 Use `createSourceIndex` for a trusted local directory. The controller selects one backend and checks repository authority. An explicit native request fails if unavailable. The default makes no embedding calls. A host that injects `sourceIndex` into a run owns its lifetime. Call `close()` when finished to drain pending queries and release the native connection after its last user.
 
+Production packages include verified sidecars under `dist/native/<target>/` for Linux and macOS x64/arm64 and Windows x64. ESM and CommonJS resolve the installed target's manifest, checksum and executable header from the bundle location. Source/host builds use a sibling sidecar. Native queries bind policy reconciliation, results and focus files to one snapshot; `signal` and `timeoutMs` cancel only the scoped request and preserve shared connections.
+
+SDK runs use `SourceIndex.attachProducerHost` to attach their own authenticated LSP host. Installed tools pass native execution admission; edits invalidate pending work and precise submissions bind the source generation. Cleanup releases that run's producers. Missing or refused tools retain structural coverage; unresolved graph dependencies expose `unknownClosure`. See [repository intelligence](../docs/repository-intelligence.md) for packaging inputs, regression coverage and the still-open release qualification requirements.
+
 <!-- sdk-example: source-index.ts -->
 ```ts
 import { createSourceIndex } from '@openbuff/sdk'

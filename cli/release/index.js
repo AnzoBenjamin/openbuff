@@ -162,6 +162,36 @@ function getTreeSitterAssetProblems(dir) {
   return problems
 }
 
+function getRepositoryIntelligenceAssetProblems(dir, platformKey = getPlatformKey(), required = false) {
+  const manifestName = 'repository-intelligence-manifest.json'
+  const manifestPath = path.join(dir, manifestName)
+  const nativeNames = ['openbuff-intelligence', 'openbuff-intelligence.exe']
+  const present = nativeNames.filter(name => fs.existsSync(path.join(dir, name)))
+  let stat
+  try { stat = fs.lstatSync(manifestPath) } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return required || present.length ? [manifestName] : []
+  }
+  if (!stat.isFile()) return [`${manifestName}:invalid`]
+  let manifest
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) } catch { return [`${manifestName}:invalid`] }
+  const [platform, arch] = platformKey.split('-')
+  if (manifest?.platform !== platform || manifest.arch !== arch) return [`${manifestName}:target`]
+  if (manifest.backend === 'embedded') {
+    return manifest.protocolVersion === 1 && !present.length && !('file' in manifest) && !('sha256' in manifest)
+      ? [] : [`${manifestName}:invalid`]
+  }
+  const nativeName = platform === 'win32' ? 'openbuff-intelligence.exe' : 'openbuff-intelligence'
+  if (manifest.backend !== 'rust-sqlite' || manifest.protocolVersion !== 2 || manifest.file !== nativeName ||
+      typeof manifest.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(manifest.sha256) ||
+      present.length !== 1 || present[0] !== nativeName) return [`${manifestName}:invalid`]
+  const executable = path.join(dir, nativeName)
+  const metadata = fs.lstatSync(executable)
+  if (!metadata.isFile()) return [`${nativeName}:invalid`]
+  return crypto.createHash('sha256').update(fs.readFileSync(executable)).digest('hex') === manifest.sha256
+    ? [] : [`${nativeName}:checksum`]
+}
+
 function cleanupOldBinaryBackups(binaryPath, now = Date.now()) {
   const dir = path.dirname(binaryPath)
   const prefix = `${path.basename(binaryPath)}.old.`
@@ -1044,29 +1074,9 @@ async function downloadBinary(version, options = {}) {
       )
     }
 
-    const intelligenceManifest = path.join(config.tempDownloadDir, 'repository-intelligence-manifest.json')
-    const companions = managedSiblings.filter(({ name }) => /^openbuff-intelligence(?:\.exe)?$/.test(name))
-    if (assertExtractedRegularFile(config.tempDownloadDir, intelligenceManifest)) {
-      const declared = JSON.parse(fs.readFileSync(intelligenceManifest, 'utf8'))
-      const [platform, arch] = platformKey.split('-')
-      if (declared?.platform !== platform || declared.arch !== arch) {
-        throw new Error('Repository intelligence target mismatch')
-      }
-      if (declared.backend === 'rust-sqlite') {
-        if (platform === 'win32' || declared.protocolVersion !== 2 ||
-            declared.file !== 'openbuff-intelligence' || companions.length !== 1 ||
-            companions[0].name !== declared.file) {
-          throw new Error('Invalid repository intelligence executable or protocol')
-        }
-        if (await hashFile(companions[0].source) !== declared.sha256) {
-          throw new Error('Repository intelligence checksum mismatch')
-        }
-      } else if (declared.backend !== 'embedded' || declared.protocolVersion !== 1 ||
-                 companions.length || 'file' in declared || 'sha256' in declared) {
-        throw new Error('Invalid repository intelligence manifest')
-      }
-    } else if (companions.length) {
-      throw new Error('Missing repository intelligence manifest for sidecar')
+    const intelligenceProblems = getRepositoryIntelligenceAssetProblems(config.tempDownloadDir, platformKey, true)
+    if (intelligenceProblems.length) {
+      throw new Error(`Invalid repository intelligence package: ${intelligenceProblems.join(', ')}`)
     }
 
     if (process.platform !== 'win32') fs.chmodSync(tempBinaryPath, 0o755)
@@ -1259,7 +1269,7 @@ async function ensureBinaryExists(options = {}) {
   }
 
   const assetProblems = currentVersion
-    ? getTreeSitterAssetProblems(config.configDir)
+    ? [...getTreeSitterAssetProblems(config.configDir), ...getRepositoryIntelligenceAssetProblems(config.configDir)]
     : []
   let pendingVersion = options.pendingVersion
   if (pendingVersion === undefined) {
@@ -1311,7 +1321,7 @@ async function ensureBinaryExists(options = {}) {
 
   if (assetProblems.length) {
     logError(
-      `Repairing incomplete tree-sitter assets: ${assetProblems.join(', ')}`,
+      `Repairing incomplete release assets: ${assetProblems.join(', ')}`,
     )
   }
 
@@ -1814,6 +1824,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  getRepositoryIntelligenceAssetProblems,
   createProgressWriter,
   printInstallFailureGuidance,
   createProgressBar,

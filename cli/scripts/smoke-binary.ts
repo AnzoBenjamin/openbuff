@@ -98,6 +98,9 @@ function buildSmokeEnv(): Record<string, string> {
   }
   env.NO_COLOR = '1'
   env.TERM = 'dumb'
+  env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE = '1'
+  delete env.OPENBUFF_INTELLIGENCE_BINARY
+  delete env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
   return env
 }
 
@@ -340,6 +343,14 @@ async function main(): Promise<void> {
     'code-map',
   )
   vLog('smoke-binary: code-map symbols/calls/imports OK.')
+
+  await requireProbe(
+    binary,
+    '--smoke-intelligence',
+    /"smoke":"repository intelligence ok","backend":"rust-sqlite"/,
+    'native repository intelligence',
+  )
+  vLog('smoke-binary: native query/edit/delete/reopen OK.')
 
   await requireProbe(binary, '--smoke-opentui', /opentui smoke ok/, 'OpenTUI')
   vLog('smoke-binary: OpenTUI native init OK.')

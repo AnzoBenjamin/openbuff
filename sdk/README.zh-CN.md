@@ -1,4 +1,4 @@
-<!-- translation-source: sdk/README.md; sha256: 225086dec305ce8f8144c06c223ec50b38af20f98579d61a4b29564352227969 -->
+<!-- translation-source: sdk/README.md; sha256: a3168f01c60b811d38366f5f63ea00c37c0773e1a99d95b74d2ec86d5f4f721f -->
 # Openbuff SDK
 
 [English](README.md) | 简体中文
@@ -263,6 +263,10 @@ try {
 ### 本地源索引
 
 对受信任的本地目录使用 `createSourceIndex`。控制器选择一个后端并检查仓库权限。显式请求原生后端时，如果该后端不可用，请求将失败。默认不会调用嵌入服务。向运行注入 `sourceIndex` 的宿主负责其生命周期。使用完毕后调用 `close()`，等待未完成的查询结束，并在最后一个用户退出后释放原生连接。
+
+生产包在 `dist/native/<target>/` 下提供经过验证的边车程序，覆盖 Linux 和 macOS 的 x64/arm64，以及 Windows x64。ESM 和 CommonJS 从包位置解析已安装目标的清单、校验和与可执行文件头。源码/宿主构建使用同级边车程序。原生查询将策略对账、结果和关注文件绑定到同一快照；`signal` 与 `timeoutMs` 仅取消限定作用域的请求，保留共享连接。
+
+SDK 运行使用 `SourceIndex.attachProducerHost` 附加各自经过认证的 LSP 宿主。已安装的工具须通过原生执行准入；编辑使待处理工作失效，精确提交绑定源代次。清理会释放该次运行的生产者。工具缺失或执行被拒绝时保留结构覆盖；未解析的图依赖公开 `unknownClosure`。打包输入、回归覆盖和仍未完成的发布认证要求参见[仓库智能](../docs/repository-intelligence.zh-CN.md)。
 
 <!-- sdk-example: source-index.ts -->
 ```ts

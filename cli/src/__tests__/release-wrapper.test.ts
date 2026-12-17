@@ -149,6 +149,15 @@ function createMockHttpGet(
 function extractValidRelease(cwd: string, binaryName: string) {
   writeFileSync(path.join(cwd, binaryName), 'installed-binary')
   writeValidTreeSitterAssets(cwd)
+  writeFileSync(
+    path.join(cwd, 'repository-intelligence-manifest.json'),
+    JSON.stringify({
+      backend: 'embedded',
+      protocolVersion: 1,
+      platform: 'linux',
+      arch: 'x64',
+    }),
+  )
 }
 
 function runWrapperWithMockPlatform({
@@ -692,33 +701,126 @@ describe('release wrapper update safety', () => {
   test.each(wrappers)(
     '%s rejects an unbound sidecar, mismatched target, protocol or hash before installation',
     async (wrapperName, wrapperPath) => {
-      const tempDir = mkdtempSync(path.join(tmpdir(), 'openbuff-native-install-'))
+      const tempDir = mkdtempSync(
+        path.join(tmpdir(), 'openbuff-native-install-'),
+      )
       const archive = Buffer.from('release-archive')
       const { config, fileName } = createDownloadHarness(tempDir, wrapperName)
       const { downloadBinary } = require(path.join(repoRoot, wrapperPath))
-      const valid = { backend: 'rust-sqlite', protocolVersion: 2, platform: 'linux', arch: 'x64',
-        file: 'openbuff-intelligence', sha256: createHash('sha256').update('sidecar').digest('hex') }
-      const install = (manifest?: object) => downloadBinary('2.0.0', {
-        config, platformKey: 'linux-x64', httpGet: createMockHttpGet(fileName, archive),
-        extractArchive: ({ cwd }: { cwd: string }) => {
-          extractValidRelease(cwd, config.binaryName)
-          writeFileSync(path.join(cwd, valid.file), 'sidecar')
-          if (manifest) writeFileSync(path.join(cwd, 'repository-intelligence-manifest.json'), JSON.stringify(manifest))
-        },
-      })
+      const valid = {
+        backend: 'rust-sqlite',
+        protocolVersion: 2,
+        platform: 'linux',
+        arch: 'x64',
+        file: 'openbuff-intelligence',
+        sha256: createHash('sha256').update('sidecar').digest('hex'),
+      }
+      const install = (manifest?: object) =>
+        downloadBinary('2.0.0', {
+          config,
+          platformKey: 'linux-x64',
+          httpGet: createMockHttpGet(fileName, archive),
+          extractArchive: ({ cwd }: { cwd: string }) => {
+            extractValidRelease(cwd, config.binaryName)
+            writeFileSync(path.join(cwd, valid.file), 'sidecar')
+            if (manifest)
+              writeFileSync(
+                path.join(cwd, 'repository-intelligence-manifest.json'),
+                JSON.stringify(manifest),
+              )
+          },
+        })
       try {
-        for (const bad of [undefined, {...valid, platform: 'darwin'}, {...valid, protocolVersion: 3},
-          {...valid, backend: 'embedded', protocolVersion: 1}, {...valid, sha256: 'a'.repeat(64)}]) {
+        for (const bad of [
+          undefined,
+          { ...valid, platform: 'darwin' },
+          { ...valid, protocolVersion: 3 },
+          { ...valid, backend: 'embedded', protocolVersion: 1 },
+          { ...valid, sha256: 'a'.repeat(64) },
+        ]) {
           await expect(install(bad)).rejects.toThrow(/repository intelligence/i)
           expect(existsSync(config.binaryPath)).toBe(false)
         }
         await install(valid)
-        expect(readFileSync(path.join(tempDir, valid.file), 'utf8')).toBe('sidecar')
+        expect(readFileSync(path.join(tempDir, valid.file), 'utf8')).toBe(
+          'sidecar',
+        )
       } finally {
         rmSync(tempDir, { recursive: true, force: true })
       }
     },
   )
+
+  test('release installs the verified Windows intelligence .exe and repairs later corruption', async () => {
+    const tempDir = mkdtempSync(
+      path.join(tmpdir(), 'openbuff-windows-native-install-'),
+    )
+    const archive = Buffer.from('windows-release-archive')
+    const { config } = createDownloadHarness(tempDir, 'release')
+    config.binaryName = 'openbuff.exe'
+    config.binaryPath = path.join(tempDir, config.binaryName)
+    const fileName = 'openbuff-win32-x64.tar.gz'
+    const {
+      downloadBinary,
+      getRepositoryIntelligenceAssetProblems,
+      ensureBinaryExists,
+    } = require(path.join(repoRoot, 'cli/release/index.js'))
+    const manifest = {
+      backend: 'rust-sqlite',
+      protocolVersion: 2,
+      platform: 'win32',
+      arch: 'x64',
+      file: 'openbuff-intelligence.exe',
+      sha256: createHash('sha256').update('windows-sidecar').digest('hex'),
+    }
+    try {
+      const install = () =>
+        downloadBinary('2.0.0', {
+          config,
+          platformKey: 'win32-x64',
+          httpGet: createMockHttpGet(fileName, archive),
+          extractArchive: ({ cwd }: { cwd: string }) => {
+            extractValidRelease(cwd, config.binaryName)
+            writeFileSync(path.join(cwd, manifest.file), 'windows-sidecar')
+            writeFileSync(
+              path.join(cwd, 'repository-intelligence-manifest.json'),
+              JSON.stringify(manifest),
+            )
+          },
+        })
+      await install()
+      expect(readFileSync(path.join(tempDir, manifest.file), 'utf8')).toBe(
+        'windows-sidecar',
+      )
+      expect(
+        getRepositoryIntelligenceAssetProblems(tempDir, 'win32-x64'),
+      ).toEqual([])
+      writeFileSync(path.join(tempDir, manifest.file), 'corrupt')
+      expect(
+        getRepositoryIntelligenceAssetProblems(tempDir, 'win32-x64'),
+      ).toEqual(['openbuff-intelligence.exe:checksum'])
+      // The injected download records repair selection; this is package
+      // validation, not execution credit for Windows on a Linux host.
+      const requested: string[] = []
+      await ensureBinaryExists({
+        config,
+        currentVersion: '2.0.0',
+        packagedVersion: null,
+        pendingVersion: null,
+        consoleError: () => {},
+        downloadBinary: async (version: string) => {
+          requested.push(version)
+          await install()
+        },
+      })
+      expect(requested).toEqual(['2.0.0'])
+      expect(
+        getRepositoryIntelligenceAssetProblems(tempDir, 'win32-x64'),
+      ).toEqual([])
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
 
   test.each(wrappers)(
     '%s installs a verified binary and every tree-sitter asset',
@@ -1337,10 +1439,7 @@ describe('release wrapper update safety', () => {
         expect(hungProbe).toBeInstanceOf(Promise)
         await expect(hungProbe).resolves.toBeNull()
 
-        writeFileSync(
-          binaryPath,
-          `#!/usr/bin/env node\nconsole.log('3.2.1')\n`,
-        )
+        writeFileSync(binaryPath, `#!/usr/bin/env node\nconsole.log('3.2.1')\n`)
         chmodSync(binaryPath, 0o755)
         await expect(probeBinaryVersion(config, 5000)).resolves.toBe('3.2.1')
       } finally {
@@ -1702,7 +1801,7 @@ describe('release wrapper tree-sitter queries (N09)', () => {
           platformKey: 'linux-x64',
           httpGet: createMockHttpGet(fileName, archive),
           extractArchive: ({ cwd }: { cwd: string }) => {
-            writeFileSync(path.join(cwd, config.binaryName), 'installed-binary')
+            extractValidRelease(cwd, config.binaryName)
             writeQueryAssets(cwd)
           },
         })

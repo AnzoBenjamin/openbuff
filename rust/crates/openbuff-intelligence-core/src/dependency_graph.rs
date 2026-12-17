@@ -130,7 +130,20 @@ impl DependencyGraph {
     }
 
     pub fn has_unknown_closure(&self, file: &str) -> bool {
-        self.unknown_closure_files.contains(file)
+        let mut pending = vec![file.to_owned()];
+        let mut seen = BTreeSet::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if self.unknown_closure_files.contains(&path) {
+                return true;
+            }
+            if let Some(targets) = self.imports.get(&path) {
+                pending.extend(targets.iter().cloned());
+            }
+        }
+        false
     }
 
     pub fn remove_file(&mut self, file: &str) {

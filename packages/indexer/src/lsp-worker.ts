@@ -14,6 +14,7 @@ import { readFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { statProjectFiles } from './file-walker'
 import {
   DEFAULT_PRODUCER_DESCRIPTORS,
   type SupportedCodeMapLanguage,
@@ -47,6 +48,8 @@ export interface LspWorkerRequest {
   language: SupportedCodeMapLanguage
   /** Repo-relative file paths to analyze with the LSP worker. */
   relativePaths: readonly string[]
+  /** Deleted documents to close on a warm host before collecting replacements. */
+  closedPaths?: readonly string[]
   /** Override binary path/name (defaults to `DEFAULT_PRODUCER_DESCRIPTORS[language].lspBinary`). */
   binary?: string
   /** Override argv passed to the LSP binary (defaults to `DEFAULT_LSP_SERVER_ARGS[language]`). */
@@ -66,18 +69,118 @@ export interface LspWorkerRequest {
 }
 
 export interface LspWorkerResult {
-  status:
-    | 'ok'
-    | 'unavailable'
-    | 'refused'
-    | 'aborted'
-    | 'timeout'
-    | 'failed'
+  status: 'ok' | 'unavailable' | 'refused' | 'aborted' | 'timeout' | 'failed'
   language: SupportedCodeMapLanguage
   binary?: string
   edges: IndexEdge[]
   durationMs: number
   reason?: string
+}
+
+export interface LspRelationshipPort {
+  documentSymbols(relativePath: string, signal?: AbortSignal): Promise<unknown>
+  definition(
+    relativePath: string,
+    position: { line: number; character: number },
+    signal?: AbortSignal,
+  ): Promise<unknown>
+  references(
+    relativePath: string,
+    position: { line: number; character: number },
+    signal?: AbortSignal,
+  ): Promise<unknown>
+}
+
+/** Collect through a host's already admitted LSP resource, without spawning.
+ * All positions are LSP UTF-16 positions; the host handles negotiated encoding.
+ */
+export async function collectLspRelationships(
+  req: LspWorkerRequest,
+  port: LspRelationshipPort,
+): Promise<LspWorkerResult> {
+  const started = performance.now()
+  const edges = new Map<string, IndexEdge>()
+  const root = path.resolve(req.projectRoot)
+  const eligible = await statProjectFiles(root, [...req.relativePaths], [])
+  const available = new Set(eligible.map((file) => file.relativePath))
+  let successfulProbes = 0
+  const add = (from: string, to: string, name?: string) => {
+    if (from === to) return
+    const key = `${from}\0${to}`
+    edges.set(key, {
+      from,
+      to,
+      type: 'references',
+      weight: 1,
+      confidence: 'precise',
+      ...(name ? { label: name } : {}),
+    })
+  }
+  try {
+    for (const relativePath of available) {
+      if (req.signal?.aborted)
+        throw req.signal.reason ?? Error('Producer cancelled')
+      const probes: Array<{ line: number; character: number; name?: string }> =
+        []
+      if (req.probes?.length) {
+        probes.push(
+          ...req.probes
+            .filter((p) => p.relativePath === relativePath)
+            .map((p) => ({
+              line: p.line,
+              character: p.character,
+              name: p.symbolName,
+            })),
+        )
+      } else {
+        collectSymbolPositions(
+          await port.documentSymbols(relativePath, req.signal),
+          probes,
+        )
+      }
+      for (const probe of probes.slice(0, MAX_PROBES_PER_FILE)) {
+        if (req.signal?.aborted)
+          throw req.signal.reason ?? Error('Producer cancelled')
+        const position = { line: probe.line, character: probe.character }
+        const definitions = await port.definition(
+          relativePath,
+          position,
+          req.signal,
+        )
+        for (const uri of extractLocationUris(definitions)) {
+          const target = toRepoRelativePath(root, uri)
+          if (target) add(relativePath, target, probe.name)
+        }
+        const references = await port.references(
+          relativePath,
+          position,
+          req.signal,
+        )
+        successfulProbes++
+        for (const uri of extractLocationUris(references)) {
+          const target = toRepoRelativePath(root, uri)
+          if (target) add(target, relativePath, probe.name)
+        }
+      }
+    }
+    return {
+      status: successfulProbes ? 'ok' : 'unavailable',
+      ...(!successfulProbes
+        ? { reason: 'no-successful-relationship-probes' }
+        : {}),
+      language: req.language,
+      edges: [...edges.values()],
+      durationMs: performance.now() - started,
+    }
+  } catch (error) {
+    return {
+      status: req.signal?.aborted ? 'aborted' : 'failed',
+      language: req.language,
+      edges: [],
+      durationMs: performance.now() - started,
+      reason: error instanceof Error ? error.message : String(error),
+    }
+  }
 }
 
 interface LspPosition {
@@ -218,7 +321,10 @@ class StdioLspSession {
     }
   >()
 
-  constructor(private readonly child: ReturnType<typeof spawn>) {
+  constructor(
+    private readonly child: ReturnType<typeof spawn>,
+    private readonly root: string,
+  ) {
     child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
     child.on('error', (err) => this.failAll(err))
     child.on('close', () => {
@@ -264,10 +370,55 @@ class StdioLspSession {
       if (this.buffer.length < bodyStart + length) return
       const body = this.buffer.subarray(bodyStart, bodyStart + length).toString('utf8')
       this.buffer = this.buffer.subarray(bodyStart + length)
-      let msg: { id?: number; result?: unknown; error?: { message?: string } }
+      let msg: {
+        id?: number | string
+        method?: string
+        params?: { items?: unknown[] }
+        result?: unknown
+        error?: { message?: string }
+      }
       try {
         msg = JSON.parse(body)
       } catch {
+        continue
+      }
+      if (msg.method && msg.id !== undefined) {
+        const result =
+          msg.method === 'workspace/configuration'
+            ? (msg.params?.items ?? []).map(() => ({}))
+            : msg.method === 'workspace/workspaceFolders'
+              ? [
+                  {
+                    uri: pathToFileURL(this.root).href,
+                    name: path.basename(this.root),
+                  },
+                ]
+              : msg.method === 'workspace/applyEdit'
+                ? {
+                    applied: false,
+                    failureReason: 'Indexing cannot apply workspace edits',
+                  }
+                : null
+        const supported = [
+          'workspace/configuration',
+          'workspace/workspaceFolders',
+          'client/registerCapability',
+          'client/unregisterCapability',
+          'window/workDoneProgress/create',
+          'workspace/applyEdit',
+        ].includes(msg.method)
+        this.writeMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          ...(supported
+            ? { result }
+            : {
+                error: {
+                  code: -32601,
+                  message: 'Unsupported indexing client request',
+                },
+              }),
+        })
         continue
       }
       if (typeof msg.id === 'number') {
@@ -289,7 +440,10 @@ class StdioLspSession {
       throw new Error('LSP worker stdin closed')
     }
     const body = Buffer.from(JSON.stringify(payload), 'utf8')
-    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii')
+    const header = Buffer.from(
+      `Content-Length: ${body.length}\r\n\r\n`,
+      'ascii',
+    )
     this.child.stdin.write(Buffer.concat([header, body]))
   }
 
@@ -297,7 +451,10 @@ class StdioLspSession {
     this.writeMessage({ jsonrpc: '2.0', method, params })
   }
 
-  request(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  request(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<unknown> {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
@@ -398,7 +555,7 @@ export async function runLspWorker(
     spawnErrorCode = err.code
   })
 
-  const session = new StdioLspSession(child)
+  const session = new StdioLspSession(child, resolvedRoot)
   const edgeMap = new Map<string, IndexEdge>()
   const addEdge = (from: string, to: string, symbol?: string) => {
     if (from === to) return
@@ -416,7 +573,7 @@ export async function runLspWorker(
   }
 
   try {
-    await session.request('initialize', {
+    const initialized = await session.request('initialize', {
       processId: process.pid,
       rootUri: pathToFileURL(resolvedRoot).href,
       capabilities: {
@@ -428,9 +585,37 @@ export async function runLspWorker(
       },
     })
     session.notify('initialized', {})
+    const advertised = (
+      initialized as {
+        capabilities?: {
+          definitionProvider?: unknown
+          referencesProvider?: unknown
+          documentSymbolProvider?: unknown
+        }
+      } | null
+    )?.capabilities
+    if (
+      (!advertised?.definitionProvider && !advertised?.referencesProvider) ||
+      (!req.probes?.length && !advertised?.documentSymbolProvider)
+    ) {
+      return {
+        status: 'unavailable',
+        language: req.language,
+        binary,
+        edges: [],
+        durationMs: performance.now() - started,
+        reason: 'language-server-missing-relationship-capabilities',
+      }
+    }
+    let successfulRelationshipRequests = 0
 
     const openedUris = new Map<string, string>()
-    for (const rel of req.relativePaths) {
+    const eligibleFiles = await statProjectFiles(
+      resolvedRoot,
+      [...req.relativePaths],
+      [],
+    )
+    for (const { relativePath: rel } of eligibleFiles) {
       if (req.signal?.aborted || timedOut) break
       const abs = path.resolve(resolvedRoot, rel)
       const safeRel = path.relative(resolvedRoot, abs).replace(/\\/g, '/')
@@ -477,8 +662,11 @@ export async function runLspWorker(
           const symbols = await session.request('textDocument/documentSymbol', {
             textDocument: { uri },
           })
-          const found: Array<{ line: number; character: number; name?: string }> =
-            []
+          const found: Array<{
+            line: number
+            character: number
+            name?: string
+          }> = []
           collectSymbolPositions(symbols, found)
           if (found.length) probesByFile.set(rel, found)
         } catch {
@@ -494,10 +682,13 @@ export async function runLspWorker(
         if (req.signal?.aborted || timedOut) break
         const position = { line: probe.line, character: probe.character }
         try {
-          const defs = await session.request('textDocument/definition', {
-            textDocument: { uri },
-            position,
-          })
+          const defs = advertised.definitionProvider
+            ? await session.request('textDocument/definition', {
+                textDocument: { uri },
+                position,
+              })
+            : []
+          if (advertised.definitionProvider) successfulRelationshipRequests++
           for (const targetUri of extractLocationUris(defs)) {
             const targetRel = toRepoRelativePath(resolvedRoot, targetUri)
             if (targetRel) addEdge(rel, targetRel, probe.name)
@@ -506,11 +697,14 @@ export async function runLspWorker(
           // Best-effort per probe.
         }
         try {
-          const refs = await session.request('textDocument/references', {
-            textDocument: { uri },
-            position,
-            context: { includeDeclaration: false },
-          })
+          const refs = advertised.referencesProvider
+            ? await session.request('textDocument/references', {
+                textDocument: { uri },
+                position,
+                context: { includeDeclaration: false },
+              })
+            : []
+          if (advertised.referencesProvider) successfulRelationshipRequests++
           for (const refUri of extractLocationUris(refs)) {
             const refRel = toRepoRelativePath(resolvedRoot, refUri)
             if (refRel) addEdge(refRel, rel, probe.name)
@@ -529,7 +723,16 @@ export async function runLspWorker(
     }
 
     return {
-      status: aborted ? 'aborted' : timedOut ? 'timeout' : 'ok',
+      status: aborted
+        ? 'aborted'
+        : timedOut
+          ? 'timeout'
+          : successfulRelationshipRequests
+            ? 'ok'
+            : 'unavailable',
+      ...(!aborted && !timedOut && !successfulRelationshipRequests
+        ? { reason: 'no-successful-relationship-probes' }
+        : {}),
       language: req.language,
       binary,
       edges: [...edgeMap.values()],

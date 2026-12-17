@@ -1,4 +1,4 @@
-<!-- translation-source: docs/repository-intelligence.md; sha256: 228ab5e4ff9326d7b13478be0131cc8dbf0310fc43f36f3e0fbc451a675e1edc -->
+<!-- translation-source: docs/repository-intelligence.md; sha256: 6811d48a2ec530792a05fbfb254f1b303298af95b4bd3517995e0752c8dbb8e1 -->
 <a id="repository-intelligence-and-durable-records"></a><!-- translation-anchor -->
 
 # 仓库智能与持久化记录
@@ -47,12 +47,22 @@
 倒排记录，而不重写单体式解析/索引 JSON。持久化变更
 日志跟踪变更路径和缺口。保留机制在发布/CAS 所有权控制下，保留当前头、
 被引用对象和固定代次。
+对账在发布前将文件内容和解析结果暂存到私有磁盘存储中。有界的持久解析工作器复用
+增量语法树；独立的只读 WAL 连接通过按所有者公平调度的队列提供快照读取。
+权限宿主在提交栅栏处重新检查纪元和写入者票据。
 
 对账期间可以查询最后一个有效的发现代次。在
 离线变更和监视器缺口完成对账前，它会被标记为未验证。
 已知脏路径即使大小和时间戳都匹配，也会重新计算哈希。`waitUntilReady`
 允许使用缓存的发现；需要已对账源的调用方使用
-`waitUntilReconciled`（或显式对账选项）。
+`waitUntilReconciled`（或显式对账选项）。Linux 监视将描述符与路径的双向映射绑定到
+目录身份，因此重命名目录并重新创建旧路径后，两处订阅仍然有效。覆盖丢失会记录缺口并
+触发对账。隔离恢复会清除受影响工作树的查询投影，直到源重建成功；后续代次 ID 超过
+所有保留的 ID，包括已隔离代次和已提交操作。
+
+原生 `query_current` 将策略对账屏障、查询和关注文件查找绑定到同一个捕获的快照。
+请求期限或取消通过限定作用域的 `targetRequestId` 生效，保留并发调用方和共享连接。
+变更响应丢失时仍需通过操作 ID 确认结果。
 
 `/index status` 显示选定的后端。`maxFiles` 限制可索引的文件数量。
 监视范围有缺口时，即使所有文件均已索引，也无法确认新鲜度。SDK 工具和 MCP
@@ -61,8 +71,13 @@
 再在同一聊天中用 `/index recover --apply <receipt>` 提交一次性回执。
 
 `/index scip` 可运行已安装、受信任且受支持的编译器工具。原生提交有数量限制，
-并绑定当前源摘要与代次。每个获准的生产者都会推进检索代次。依赖变更会使相关
-引用失效。词法和图搜索可离线运行。配置嵌入服务并启用语义索引后，查询和符合条件的
+并绑定当前源摘要与代次。SDK 运行通过 `SourceIndex.attachProducerHost` 附加各自的
+生产者宿主：已安装的语言服务器使用 SDK 原生 LSP 执行准入和受约束的文档读取。
+变更立即使待处理工作失效；`submitPrecise` 拒绝过时代次，运行清理仅分离该次运行的
+生产者。工具缺失或执行被拒绝时，仍明确报告结构覆盖。语言感知的导入解析覆盖全部
+14 种受支持语言；未解析、歧义或外部依赖会在图查询中公开 `unknownClosure`。
+每个获准的生产者都会推进检索代次。依赖变更会使相关引用失效。词法和图搜索可离线运行。
+配置嵌入服务并启用语义索引后，查询和符合条件的
 源元数据可能发送给选定的提供商。嵌入式索引还可能发送源代码样本。
 记忆嵌入有单独的设置，可能发送符合条件的文本。
 
@@ -83,6 +98,12 @@
 有效性仍然与归档完整程度分离。事件尾部准入不再决定旧的固定事实是否
 可检索。可选语义检索会遍历符合条件的语料库，
 而非只考虑近期前缀。
+
+六层生命周期变更持久化规范事件，并以事务方式更新活跃检索。纠正、取代、过期、退役
+和遗忘会撤回旧声明，重新打开存储和重建投影后仍然有效。独立记录具有不依赖生成投影
+的持久存储。部分验证或已变化的支持证据保留针对选择器的重读义务。私有用户全局偏好
+修订号在跨项目和重启后使检索缓存失效，无需将偏好值复制到项目数据库；全局状态
+不可读时不提供检索内容。
 
 宿主提示词组装将上下文划分为独立的 `user`、`working`、`claim` 和 `procedure` 分带
 （`RepositoryContextPacket.bands`），并在输出 `sourceBriefing` 时避免与 `MEMORY_V2_CONTEXT`
@@ -196,13 +217,37 @@ FTS 使用外部内容。追加快照时存储新的
 
 ## 配置与打包
 
-发布流程为 Linux 和 macOS 的 x64 与 arm64 安装包提供 Rust v2 边车程序。
-Linux arm64 任务交叉编译该服务，并在 QEMU 下检查解压后的安装包。
-原生 arm64 认证还需要在 arm64 硬件上单独运行。Windows x64 安装包目前使用嵌入式 v1
-（独立的 Windows 原生 IPC 传输尚未完成完整发布认证；绑定权限场景下由 `openbuff-native` 托管 Rust 引擎）。
-`repository-intelligence-manifest.json` 记录目标、后端、协议以及适用时的原生
-可执行文件和 SHA-256。受信任的宿主可将 `OPENBUFF_INTELLIGENCE_BINARY` 设置为
-可执行文件的绝对路径。请求失败时继续使用选定的发布者。重新打开工作区时重新检查权限。
+CLI 候选构建为 Linux 和 macOS 的 x64、arm64，以及 Windows x64 打包 Rust v2
+边车程序；Windows 使用原生命名管道传输。CLI 还构建两个旧版 macOS 变体。
+Linux arm64 候选冒烟测试使用 QEMU；认证需要另行进行原生 arm64 运行。
+每份 `repository-intelligence-manifest.json` 记录目标、后端、协议、可执行文件与
+SHA-256。受信任的宿主可将
+`OPENBUFF_INTELLIGENCE_BINARY` 设置为可执行文件的绝对路径。请求失败时继续使用
+选定的发布者。重新打开工作区时重新检查权限。
+
+生产 SDK 构建要求 `OPENBUFF_SDK_NATIVE_MODE=production`，以及指向绝对路径的
+`OPENBUFF_SDK_NATIVE_ASSETS_DIR`，其中恰好包含 `linux-x64`、`linux-arm64`、
+`darwin-x64`、`darwin-arm64` 和 `win32-x64` 目录，每个目录都有其清单和目标可执行文件。
+这些文件随包发布到 `dist/native/<target>/` 下。ESM 与 CommonJS 从已安装的包位置解析，
+验证所选清单、校验和及可执行文件头。源码/宿主构建保留同级边车程序；宿主模式可通过
+`OPENBUFF_SDK_INTELLIGENCE_BINARY` 选择构建输入。
+
+生产晋级使用已提交版本号的候选包，不重新构建。调度 `cli-release-build.yml` 时传入
+`binary-name=openbuff`、`new-version`、`checkout-ref` 和 `qualification-mode=candidate`，
+或调度 `sdk-release.yml` 并传入 `mode=candidate`、`release_commit` 和 `release_version`。
+随后在同一精确提交上调度 `repository-intelligence-qualification.yml`，传入 `product`、
+`release_commit`、`release_version`、`candidate_run_id`、`signed_evidence_run_id` 和
+`signed_evidence_artifact`（默认为 `repository-intelligence-signed-evidence`）。该流程在
+各原生平台上运行解压后的候选包契约，包括 CLI 的旧版变体，并使用原始、独立签名的
+`bench.json`、`train.json` 和 `paired.json`。
+
+受保护的 `repository-intelligence-qualification` 环境提供 `INTELLIGENCE_BROKER_PUBLIC_KEY`
+和 `INTELLIGENCE_BROKER_PRIVATE_KEY`。签名发布清单绑定仓库、候选/认证运行、产品/版本、
+提交、源树、工作树变更摘要、证据/制品哈希和打包二进制身份。通过 `cli-release-prod.yml`
+或带 `mode=promote` 的 `sdk-release.yml` 晋级时，传入 `release_commit`、`release_version`
+和 `qualification_run_id`。其生产环境提供独立的 `INTELLIGENCE_BROKER_PUBLIC_KEY`；
+晋级在发布前重新运行完整门禁并验证制品绑定。认证流程本身不调用提供商；真实配对
+证据必须事先存在。
 
 SDK 用户可以传入 `repositoryIntelligence: false` 来禁用自动上下文包，
 也可以传入为其本地/虚拟源提供 `query` 的源适配器，或提供
@@ -278,6 +323,17 @@ SQLite 已分配页、WAL/FTS 开销和逻辑载荷分别
 <a id="validation-and-measurements"></a><!-- translation-anchor -->
 
 ## 验证与测量
+
+当前修复的重点回归测试路径：
+
+- 监视身份与隔离：`rust/crates/openbuff-intelligence-core/tests/watch_recovery.rs` 和 `rust/crates/openbuff-intelligence-core/src/publication.rs`。
+- 策略/工作树快照与取消：`packages/indexer/src/source-index-concurrency.test.ts`、`packages/indexer/src/repository-service-deadline.test.ts` 和 `sdk/src/__tests__/query-index-worktree.test.ts`。
+- 暂存、读取器与权限栅栏：`rust/crates/openbuff-intelligence-core/src/runtime/tests.rs` 和 `rust/crates/openbuff-native/tests/intelligence-runtime.rs`。
+- 语言图与生产者：`rust/crates/openbuff-intelligence-core/tests/language_graph.rs`、`packages/indexer/src/__tests__/live-producers.test.ts` 和 `sdk/src/__tests__/live-producer-host.test.ts`（可用时包括已安装的 clangd）。
+- 记忆生命周期与打包：`cli/src/services/memory-v2/__tests__/memory-lifecycle-regressions.test.ts`、`sdk/src/__tests__/native-packaging.test.ts` 和 `evals/repository-intelligence/__tests__/release-qualification.test.ts`。
+
+以上描述已实现的行为和重点回归覆盖。最终构建与认证仍在进行中；本次文档更新
+不证明外部平台运行或真实提供商调用已完成。
 
 从仓库根目录使用显式 `./` 路径运行，避免 Bun 同时选择
 证据目录中的历史源副本：

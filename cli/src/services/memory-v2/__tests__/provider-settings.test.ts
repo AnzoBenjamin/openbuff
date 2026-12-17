@@ -233,7 +233,11 @@ describe('CLI memory policy', () => {
       repoPaths: ['private.ts'],
     })
     const file = join(profile, 'memory', 'preferences.json')
-    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([preference])
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+      schemaVersion: 1,
+      revision: 1,
+      records: [preference],
+    })
     if (process.platform !== 'win32') {
       expect(statSync(dirname(file)).mode & 0o777).toBe(0o700)
       expect(statSync(file).mode & 0o777).toBe(0o600)

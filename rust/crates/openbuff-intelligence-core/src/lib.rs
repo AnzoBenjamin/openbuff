@@ -1,3 +1,4 @@
+pub mod control;
 pub mod dependency_graph;
 pub mod journal;
 pub mod kv_store;
@@ -7,6 +8,8 @@ pub mod publication;
 pub mod query;
 pub mod rank;
 pub mod ranking;
+pub mod runtime;
+pub mod scheduler;
 pub mod symbols;
 pub mod vector;
 pub mod watch;
@@ -20,6 +23,7 @@ pub const IPC_PROTOCOL_V2: u32 = 2;
 pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "open_generation",
     "query",
+    "query_current",
     "lookup_files",
     "embedding_inputs",
     "submit_vectors",
@@ -528,9 +532,13 @@ mod tests {
 
     #[test]
     fn windows_intelligence_pipe_name_is_deterministic_and_normalizes_verbatim_paths() {
-        let a = windows_intelligence_pipe_name(Path::new(r"C:\Users\Dev\AppData\Local\Temp\ob-i\abc"));
-        let b = windows_intelligence_pipe_name(Path::new(r"\\?\c:\users\dev\appdata\local\temp\ob-i\abc\"));
-        let c = windows_intelligence_pipe_name(Path::new("C:/Users/Dev/AppData/Local/Temp/ob-i/abc"));
+        let a =
+            windows_intelligence_pipe_name(Path::new(r"C:\Users\Dev\AppData\Local\Temp\ob-i\abc"));
+        let b = windows_intelligence_pipe_name(Path::new(
+            r"\\?\c:\users\dev\appdata\local\temp\ob-i\abc\",
+        ));
+        let c =
+            windows_intelligence_pipe_name(Path::new("C:/Users/Dev/AppData/Local/Temp/ob-i/abc"));
         assert_eq!(a, b);
         assert_eq!(a, c);
         assert!(a.starts_with(r"\\.\pipe\openbuff-intelligence-"));

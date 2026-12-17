@@ -43,12 +43,26 @@ and publish atomically. Updates maintain changed file relationships and lexical
 postings instead of rewriting a monolithic parse/index JSON. A durable mutation
 journal tracks changed paths and gaps. Retention preserves current heads,
 referenced objects and pinned generations under publication/CAS ownership.
+Reconciliation stages file contents and parse results in a private disk-backed
+store before publication. Bounded persistent parser workers reuse incremental
+trees; independent read-only WAL connections serve snapshots through fair owner
+queues. The authority rechecks its epoch and writer ticket at the commit fence.
 
 The last valid discovery generation can be queried during reconciliation. It is
 marked unverified until offline changes and watcher gaps are reconciled. Known
 dirty paths are rehashed even when size and timestamps match. `waitUntilReady`
 allows cached discovery; callers requiring reconciled sources use
-`waitUntilReconciled` (or the explicit reconciliation option).
+`waitUntilReconciled` (or the explicit reconciliation option). Linux watches bind
+both descriptor/path mappings to directory identity, so renaming a directory and
+recreating its old path preserves both subscriptions. Lost coverage records a gap
+and triggers reconciliation. Quarantine recovery clears the affected worktree's
+query projections until a successful source rebuild; later generation IDs exceed
+all retained IDs, including quarantined generations and committed operations.
+
+Native `query_current` combines the policy reconciliation barrier, query and
+focused file lookup at one captured snapshot. A request deadline or cancellation
+uses its scoped `targetRequestId`; it preserves concurrent callers and shared
+connections. A lost mutation response still requires operation-ID resolution.
 
 `/index status` shows the selected backend. `maxFiles` limits eligible files.
 A watch gap can leave all files indexed while freshness remains unverified.
@@ -59,6 +73,13 @@ receipt in the same chat with `/index recover --apply <receipt>`.
 
 `/index scip` runs supported, trusted compiler tools when available. Native
 submissions are bounded and tied to the current source digest and generation.
+SDK runs attach their own producer host through `SourceIndex.attachProducerHost`:
+installed language servers use the SDK's native LSP execution admission and
+contained document reads. Changes invalidate pending work immediately;
+`submitPrecise` rejects obsolete generations, and run cleanup detaches only that
+run's producers. Missing or refused tools retain explicit structural coverage.
+Language-aware import resolution covers all 14 supported languages; unresolved,
+ambiguous or external dependencies expose `unknownClosure` in graph queries.
 Each accepted producer advances the retrieval generation. Dependency edits
 invalidate affected references. Lexical and graph search work offline.
 Enabling semantic indexing with an embedder can disclose queries and eligible
@@ -84,6 +105,15 @@ candidates and dependency validity remain separate from archive fullness.
 Event-tail admission no longer controls whether an old pinned fact is
 retrievable. Optional semantic retrieval progresses through the eligible corpus
 instead of considering only a recent prefix.
+
+Six-layer lifecycle changes persist canonical events and update active recall
+transactionally. Corrections, supersession, expiry, retirement and forgetting
+retract the old claim across reopen and projection rebuild. Standalone records
+have durable backing independent of generated projections. Partly verified or
+changed support retains selector-specific reread obligations. Private user-global
+preference revisions invalidate recall across projects and restarts without
+copying preference values into project databases; unreadable global state
+withholds recall.
 
 Host prompt assembly partitions context into distinct `user`, `working`, `claim`,
 and `procedure` bands (`RepositoryContextPacket.bands`) and emits `sourceBriefing`
@@ -195,16 +225,43 @@ runtime output placed among source inputs.
 
 ## Configuration and packaging
 
-The release workflow bundles a Rust v2 sidecar for Linux and macOS on x64
-and arm64. The Linux arm64 job cross-compiles the service and checks the
-extracted package under QEMU. Native arm64 qualification requires a separate
-run on arm64 hardware. Windows x64 packages currently ship embedded v1
-(standalone Windows native IPC transport remains open for full release
-qualification; `openbuff-native` hosts the Rust engine for bound authority).
-`repository-intelligence-manifest.json` records the target, backend and protocol,
-plus the native executable and SHA-256 where applicable. A trusted host can set
+CLI candidate builds package the Rust v2 sidecar for Linux and macOS on x64
+and arm64, plus Windows x64 with native named-pipe transport. The CLI also builds
+both legacy macOS variants. Linux arm64 candidate smoke uses QEMU; qualification
+requires a separate native arm64 run. Each `repository-intelligence-manifest.json`
+records target, backend, protocol, executable and SHA-256. A trusted host can set
 `OPENBUFF_INTELLIGENCE_BINARY` to an absolute executable path. A failed request
 keeps the selected publisher. Reopening a workspace rechecks authority.
+
+Production SDK builds require `OPENBUFF_SDK_NATIVE_MODE=production` and an absolute
+`OPENBUFF_SDK_NATIVE_ASSETS_DIR` containing exactly `linux-x64`, `linux-arm64`,
+`darwin-x64`, `darwin-arm64` and `win32-x64` directories, each with its manifest
+and target executable. These ship under `dist/native/<target>/`. ESM and CommonJS
+resolve from the installed bundle location and verify the selected manifest,
+checksum and executable header. Source/host builds retain a sibling sidecar;
+`OPENBUFF_SDK_INTELLIGENCE_BINARY` can select its build input in host mode.
+
+Production promotion consumes an already-versioned committed candidate without
+rebuilding it. Dispatch `cli-release-build.yml` with `binary-name=openbuff`,
+`new-version`, `checkout-ref` and `qualification-mode=candidate`, or
+`sdk-release.yml` with `mode=candidate`, `release_commit` and `release_version`.
+Then dispatch `repository-intelligence-qualification.yml` on that exact commit
+with `product`, `release_commit`, `release_version`, `candidate_run_id`,
+`signed_evidence_run_id` and `signed_evidence_artifact` (default
+`repository-intelligence-signed-evidence`). It runs extracted candidate contracts
+on each native platform, including the CLI's legacy variants, and consumes the
+original independently signed `bench.json`, `train.json` and `paired.json`.
+
+The protected `repository-intelligence-qualification` environment supplies
+`INTELLIGENCE_BROKER_PUBLIC_KEY` and `INTELLIGENCE_BROKER_PRIVATE_KEY`. The signed
+release manifest binds repository, candidate/qualification runs, product/version,
+commit, source tree, dirty-tree digest, evidence/artifact hashes and packaged
+binary identity. Promotion through `cli-release-prod.yml`, or `sdk-release.yml`
+with `mode=promote`, takes `release_commit`, `release_version` and
+`qualification_run_id`. Its production environment supplies the independent
+`INTELLIGENCE_BROKER_PUBLIC_KEY`; promotion replays the full gate and artifact
+bindings before publishing. Qualification itself makes no provider calls; live
+paired evidence must already exist.
 
 SDK users can pass `repositoryIntelligence: false` to disable automatic packets,
 a source adapter with `query` for their local/virtual source, or supplied
@@ -279,6 +336,18 @@ backend selection (`auto` by default, `embedded` and `rust-sqlite` both require
 `diagnostics` (`telemetryOptIn: false`).
 
 ## Validation and measurements
+
+Focused regression anchors for the current repairs:
+
+- Watch identity and quarantine: `rust/crates/openbuff-intelligence-core/tests/watch_recovery.rs` and `rust/crates/openbuff-intelligence-core/src/publication.rs`.
+- Policy/worktree snapshots and cancellation: `packages/indexer/src/source-index-concurrency.test.ts`, `packages/indexer/src/repository-service-deadline.test.ts` and `sdk/src/__tests__/query-index-worktree.test.ts`.
+- Staging, readers and authority fencing: `rust/crates/openbuff-intelligence-core/src/runtime/tests.rs` and `rust/crates/openbuff-native/tests/intelligence-runtime.rs`.
+- Language graphs and producers: `rust/crates/openbuff-intelligence-core/tests/language_graph.rs`, `packages/indexer/src/__tests__/live-producers.test.ts` and `sdk/src/__tests__/live-producer-host.test.ts` (includes installed clangd when available).
+- Memory lifecycle and packaging: `cli/src/services/memory-v2/__tests__/memory-lifecycle-regressions.test.ts`, `sdk/src/__tests__/native-packaging.test.ts` and `evals/repository-intelligence/__tests__/release-qualification.test.ts`.
+
+These describe implemented behavior and focused regression coverage. Final builds
+and qualification are still in progress; external platform runs and live provider
+calls are not established by this documentation update.
 
 Run from the repository root with explicit `./` paths so Bun does not also select
 historical source copies in evidence directories:
