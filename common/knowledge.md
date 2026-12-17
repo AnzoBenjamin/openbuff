@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Native repository intelligence completion
+
+- `common/src/types/contracts/repository-intelligence.ts` carries the shared v2 contracts used by the native Rust runtime, indexer, SDK, and CLI, including bounded query and evidence payloads. `query-index.ts` exposes the aligned retrieval modes and request bounds.
+- `repository-authority-client.ts` remains the shared authority transport boundary: native index and mutation operations retain request deadlines, cancellation, and explicit refusal semantics across callers.
+
 ## Repository intelligence v2 (2026-12-16)
 
 - `common/src/types/contracts/repository-intelligence.ts` defines the version-2 native IPC, handle, generation/overlay freshness, coverage, and bounded query/evidence contracts shared by the Rust hosts (`openbuff-intelligence` over Unix sockets and Windows named pipes), indexer, SDK, and CLI.

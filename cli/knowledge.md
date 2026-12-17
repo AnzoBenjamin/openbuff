@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Native repository intelligence completion
+
+- CLI index status, recovery, and query execution use the installed `openbuff-intelligence` native sidecar through the shared v2 `SourceIndex` path. Binary builds and release workflows package and verify the target-specific native asset manifest; smoke checks exercise the compiled CLI and fail closed when the manifest is missing or invalid.
+- `cli/src/services/memory-v2/bun-sqlite-memory-repository.ts` and `six-layer-projection-store.ts` preserve lifecycle retractions, active-vs-historical visibility, and projection consistency across concurrent reads and writes; `memory-lifecycle-regressions.test.ts` covers these boundaries.
+
 ## Repository intelligence v2 (2026-12-16)
 
 - `cli/src/utils/project-source-index.ts`, `cli/src/commands/index-native-recovery.ts`, and `cli/src/commands/index-scip.ts` route CLI index status, recovery, and SCIP adoption through the shared native v2 `SourceIndex` contract rather than hydrating a full snapshot in TypeScript.
@@ -9,7 +14,7 @@
 ## Repository intelligence P0 (2026-12-12)
 
 - `/index recover` and `/index recover --apply <receipt>` provide read-only lock diagnosis and receipt-verified quarantined recovery; `/index status` reads `getStatus()` directly; `formatIndexStatusChip` prioritizes `recovery-required` and `degraded` ahead of `refreshing`.
-- `workspace-git-revisions.test.ts` uses a 20s timeout on `divergentFixture` tests to tolerate slow Windows CI runners.
+- `workspace-git-revisions.test.ts`, `workspace-git-index.test.ts`, and `workspace-git-merge.test.ts` use 20s–30s timeouts on multi-process Git fixture tests to tolerate slow Windows CI runners.
 
 ## Workspace rendering and input
 

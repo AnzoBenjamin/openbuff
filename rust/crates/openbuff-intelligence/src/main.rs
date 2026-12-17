@@ -6,6 +6,7 @@ use openbuff_intelligence_core::kv_store::{
     ensure_kv_schema, kv_batch, kv_get, kv_query, kv_stats, KvBatch, KvKey, KvQuery, KvScope,
 };
 use openbuff_intelligence_core::query::IntelligenceEngine;
+use openbuff_intelligence_core::runtime::IntelligenceRuntime;
 use openbuff_intelligence_core::{
     negotiate_v2_handshake, IpcV2HandshakeRequest, IPC_PROTOCOL_V2, SUPPORTED_CAPABILITIES,
 };
@@ -112,7 +113,7 @@ fn dispatch_v1(db: &mut Connection, method: &str, input: Value) -> Result<Value,
 }
 
 fn dispatch_v2_connection(
-    v2_engine: &Option<Arc<Mutex<IntelligenceEngine>>>,
+    v2_engine: &Option<IntelligenceRuntime>,
     connection_handle: &mut Option<String>,
     daemon_bound_root: &Arc<Mutex<Option<String>>>,
     method: &str,
@@ -187,16 +188,13 @@ fn dispatch_v2_connection(
             .get("ttlMs")
             .and_then(Value::as_i64)
             .unwrap_or(300_000);
-        let mut engine = engine_arc
-            .lock()
-            .map_err(|_| "Intelligence engine mutex poisoned".to_string())?;
-        let handle = engine.issue_scoped_handle(
+        let handle = engine_arc.issue_scoped_handle(
             client_id,
             &canonical_root,
             repository_id,
             worktree_id,
             ttl_ms,
-        );
+        )?;
         *connection_handle = Some(handle.handle_id.clone());
         return Ok(json!({
             "accepted": true,
@@ -216,98 +214,155 @@ fn dispatch_v2_connection(
         return Err("Repository protocol v2 requires hello capability handshake first".into());
     }
 
-    let mut engine = engine_arc
-        .lock()
-        .map_err(|_| "Intelligence engine mutex poisoned".to_string())?;
     if params.get("handle").and_then(Value::as_str) != connection_handle.as_deref() {
         return Err("Handle does not belong to this connection".into());
     }
-    engine.dispatch_v2(method, params)
+    engine_arc.dispatch_v2(method, params)
 }
 
-fn serve_connection_with_root<R: BufRead, W: Write>(
+fn serve_connection_with_root<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     db: &Mutex<Connection>,
-    v2_engine: Option<Arc<Mutex<IntelligenceEngine>>>,
+    v2_engine: Option<IntelligenceRuntime>,
     daemon_bound_root: Arc<Mutex<Option<String>>>,
 ) {
     let mut connection_handle = None;
-    loop {
-        let mut line = Vec::new();
-        let read = (&mut *reader)
-            .take((MAX_MESSAGE + 1) as u64)
-            .read_until(b'\n', &mut line);
-        if read.is_err()
-            || line.is_empty()
-            || line.len() > MAX_MESSAGE
-            || line.last() != Some(&b'\n')
-        {
-            break;
-        }
-        let request = match serde_json::from_slice::<Request>(&line) {
-            Ok(r) => r,
-            Err(_) => break,
-        };
-        if request.id.is_empty() || request.id.len() > 128 {
-            break;
-        }
-        let is_shutdown =
-            request.protocol_version == IPC_PROTOCOL_V2 && request.method == "shutdown";
-        let result = match request.protocol_version {
-            VERSION_V1 => db
-                .lock()
-                .map_err(|_| "Repository writer unavailable".to_string())
-                .and_then(|mut db| dispatch_v1(&mut db, &request.method, request.params)),
-            IPC_PROTOCOL_V2 => dispatch_v2_connection(
-                &v2_engine,
-                &mut connection_handle,
-                &daemon_bound_root,
-                &request.method,
-                request.params,
-            ),
-            _ => Err("Repository protocol version mismatch".into()),
-        };
+    let writer = Mutex::new(writer);
+    let inflight = std::sync::atomic::AtomicUsize::new(0);
+    let respond = |id: &str, result: Result<Value, String>| {
         let response = match result {
-            Ok(value) => json!({"id": request.id, "ok": true, "result": value}),
-            Err(message) => json!({"id": request.id, "ok": false, "error": {"message": message}}),
+            Ok(value) => json!({"id":id,"ok":true,"result":value}),
+            Err(message) => json!({"id":id,"ok":false,"error":{"message":message}}),
         };
         let bytes = response.to_string();
-        if bytes.len() > MAX_MESSAGE
-            || writeln!(writer, "{}", bytes).is_err()
-            || writer.flush().is_err()
-        {
-            break;
+        let mut writer = writer.lock().map_err(|_| ())?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(());
         }
-        if request.method == "close" || is_shutdown {
-            break;
+        writeln!(writer, "{bytes}")
+            .and_then(|_| writer.flush())
+            .map_err(|_| ())
+    };
+    std::thread::scope(|workers| {
+        let mut pending_workers: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+        loop {
+            let mut index = 0;
+            while index < pending_workers.len() {
+                if pending_workers[index].is_finished() {
+                    let _ = pending_workers.swap_remove(index).join();
+                } else {
+                    index += 1;
+                }
+            }
+            let mut line = Vec::new();
+            let read = (&mut *reader)
+                .take((MAX_MESSAGE + 1) as u64)
+                .read_until(b'\n', &mut line);
+            if read.is_err()
+                || line.is_empty()
+                || line.len() > MAX_MESSAGE
+                || line.last() != Some(&b'\n')
+            {
+                break;
+            }
+            let request = match serde_json::from_slice::<Request>(&line) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            if request.id.is_empty() || request.id.len() > 128 {
+                break;
+            }
+            // v2 frames carry IDs, so terminal replies may arrive out of order.
+            // Keep reading cancel frames while execution is in a worker.
+            if request.protocol_version == IPC_PROTOCOL_V2
+                && !matches!(request.method.as_str(), "hello" | "cancel" | "close")
+            {
+                let admitted = request.params["handle"].as_str() == connection_handle.as_deref()
+                    && connection_handle.is_some();
+                if !admitted {
+                    if respond(
+                        &request.id,
+                        Err("Handle does not belong to this connection".into()),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if inflight.load(std::sync::atomic::Ordering::Acquire) >= 16 {
+                    if respond(&request.id, Err("Connection request queue full".into())).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                inflight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let engine = v2_engine.clone();
+                let respond = &respond;
+                let inflight = &inflight;
+                pending_workers.push(workers.spawn(move || {
+                    let result = engine
+                        .ok_or_else(|| "Repository v2 intelligence engine unavailable".to_owned())
+                        .and_then(|engine| engine.dispatch_v2(&request.method, request.params));
+                    let _ = respond(&request.id, result);
+                    inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }));
+                continue;
+            }
+            let result = match request.protocol_version {
+                VERSION_V1 => db
+                    .lock()
+                    .map_err(|_| "Repository writer unavailable".into())
+                    .and_then(|mut db| dispatch_v1(&mut db, &request.method, request.params)),
+                IPC_PROTOCOL_V2 => dispatch_v2_connection(
+                    &v2_engine,
+                    &mut connection_handle,
+                    &daemon_bound_root,
+                    &request.method,
+                    request.params,
+                ),
+                _ => Err("Repository protocol version mismatch".into()),
+            };
+            if respond(&request.id, result).is_err() || request.method == "close" {
+                break;
+            }
         }
-    }
+        if let (Some(engine), Some(handle)) = (&v2_engine, &connection_handle) {
+            engine.cancel_owner(handle);
+        }
+    });
     if let (Some(engine), Some(handle)) = (v2_engine, connection_handle) {
-        if let Ok(mut engine) = engine.lock() {
-            let _ = engine.dispatch_v2("release", json!({"handle":handle}));
-        }
+        let _ = engine.dispatch_v2("release", json!({"handle":handle}));
     }
 }
 
-fn serve_connection_full<R: BufRead, W: Write>(
+fn serve_connection_full<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     db: &Mutex<Connection>,
-    v2_engine: Option<Arc<Mutex<IntelligenceEngine>>>,
+    v2_engine: Option<IntelligenceRuntime>,
 ) {
-    serve_connection_with_root(
-        reader,
-        writer,
-        db,
-        v2_engine,
-        Arc::new(Mutex::new(None)),
-    );
+    serve_connection_with_root(reader, writer, db, v2_engine, Arc::new(Mutex::new(None)));
 }
 
 #[allow(dead_code)]
-fn serve_connection<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, db: &Mutex<Connection>) {
+fn serve_connection<R: BufRead, W: Write + Send>(
+    reader: &mut R,
+    writer: &mut W,
+    db: &Mutex<Connection>,
+) {
     serve_connection_full(reader, writer, db, None);
+}
+
+#[cfg(unix)]
+fn configure_peer(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    // macOS can inherit O_NONBLOCK from the listener. The frame reader needs
+    // blocking I/O so a gap between writes does not end the connection.
+    stream.set_nonblocking(false)?;
+    let timeout = Some(Duration::from_secs(60));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
 }
 
 #[cfg(unix)]
@@ -336,7 +391,7 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
         return Ok(());
     }
     let db = Arc::new(Mutex::new(open(&directory)?));
-    let v2_engine = Arc::new(Mutex::new(IntelligenceEngine::open(&directory)?));
+    let v2_engine = IntelligenceRuntime::new(IntelligenceEngine::open(&directory)?)?;
     let daemon_bound_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Ok(meta) = std::fs::symlink_metadata(&socket) {
         use std::os::unix::fs::FileTypeExt;
@@ -399,8 +454,9 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                 let shutdown_requested = shutdown_requested.clone();
                 std::thread::spawn(move || {
                     let _guard = guard;
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                    if configure_peer(&stream).is_err() {
+                        return;
+                    }
                     if let Ok(copy) = stream.try_clone() {
                         serve_connection_with_root(
                             &mut BufReader::new(copy),
@@ -410,10 +466,8 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                             daemon_bound_root,
                         );
                     }
-                    if let Ok(eng) = v2_engine.lock() {
-                        if eng.shutdown_requested() {
-                            shutdown_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
+                    if v2_engine.shutdown_requested() {
+                        shutdown_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
             }
@@ -456,7 +510,7 @@ fn main() {
     }
     let result = if args[0] == "--stdio" {
         open(&directory).and_then(|db| {
-            let v2_engine = Arc::new(Mutex::new(IntelligenceEngine::open(&directory)?));
+            let v2_engine = IntelligenceRuntime::new(IntelligenceEngine::open(&directory)?)?;
             serve_connection_full(
                 &mut BufReader::new(std::io::stdin()),
                 &mut std::io::stdout(),
@@ -476,7 +530,10 @@ fn main() {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            Err("Local repository service unavailable on this platform; use embedded storage".into())
+            Err(
+                "Local repository service unavailable on this platform; use embedded storage"
+                    .into(),
+            )
         }
     };
     if let Err(message) = result {
@@ -488,6 +545,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_peer_does_not_keep_listener_nonblocking_mode() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (peer, _client) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        configure_peer(&peer).unwrap();
+
+        // SAFETY: peer owns this live descriptor and F_GETFL takes no argument.
+        let flags = unsafe { libc::fcntl(peer.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert!(peer.read_timeout().unwrap().is_some());
+        assert!(peer.write_timeout().unwrap().is_some());
+    }
+
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         ensure_kv_schema(&db).unwrap();
@@ -586,7 +662,7 @@ mod tests {
         let canon = std::fs::canonicalize(&ws).unwrap().to_string_lossy().to_string();
 
         let db = Mutex::new(open(&state).unwrap());
-        let eng = Arc::new(Mutex::new(IntelligenceEngine::open(&state).unwrap()));
+        let eng = IntelligenceRuntime::new(IntelligenceEngine::open(&state).unwrap()).unwrap();
 
         // Step 1: v2 hello
         let hello_req = format!(
@@ -617,12 +693,22 @@ mod tests {
         let mut session = None;
         let bound_root = Arc::new(Mutex::new(None));
         let engine = Some(eng);
-        let mut call = |method, params| dispatch_v2_connection(&engine, &mut session, &bound_root, method, params);
-        let hello = call("hello",json!({"canonicalRoot":canon,"repositoryId":"repo-x","worktreeId":"wt-x"})).unwrap();
-        assert!(call("reconcile",json!({"handle":handle})).is_err());
+        let mut call = |method, params| {
+            dispatch_v2_connection(&engine, &mut session, &bound_root, method, params)
+        };
+        let hello = call(
+            "hello",
+            json!({"canonicalRoot":canon,"repositoryId":"repo-x","worktreeId":"wt-x"}),
+        )
+        .unwrap();
+        assert!(call("reconcile", json!({"handle":handle})).is_err());
         let handle = &hello["handle"];
-        call("reconcile",json!({"handle":handle})).unwrap();
-        let result = call("query",json!({"handle":handle,"mode":"search","query":"greetV2Engine"})).unwrap();
+        call("reconcile", json!({"handle":handle})).unwrap();
+        let result = call(
+            "query",
+            json!({"handle":handle,"mode":"search","query":"greetV2Engine"}),
+        )
+        .unwrap();
         assert_eq!(result["results"][0]["path"], "src/hello.ts");
 
         let _ = std::fs::remove_dir_all(&dir);

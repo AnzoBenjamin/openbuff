@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
+import { parseArgs } from 'node:util'
+
 const WORKFLOW_API_URL =
   'https://api.github.com/repos/AnzoBenjamin/openbuff/actions/workflows/cli-release-prod.yml'
 const WORKFLOW_WEB_URL =
   'https://github.com/AnzoBenjamin/openbuff/actions/workflows/cli-release-prod.yml'
 const RELEASE_ACTIONS_URL = 'https://github.com/AnzoBenjamin/openbuff/actions'
-const VERSION_TYPES = new Set(['patch', 'minor', 'major'])
 
 type FetchLike = typeof fetch
 
@@ -30,15 +31,23 @@ function formatTimestamp() {
   return now.toLocaleDateString('en-US', options)
 }
 
-export function validateVersionType(
-  value: string,
-): 'patch' | 'minor' | 'major' {
-  if (!VERSION_TYPES.has(value)) {
+export type ReleaseInputs = {
+  release_commit: string
+  release_version: string
+  qualification_run_id: string
+}
+
+export function validateReleaseInputs(inputs: ReleaseInputs): ReleaseInputs {
+  if (
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(inputs.release_commit) ||
+    !/^\d+\.\d+\.\d+$/.test(inputs.release_version) ||
+    !/^[1-9][0-9]*$/.test(inputs.qualification_run_id)
+  ) {
     fail(
-      `Invalid release version type '${value}'. Expected one of: patch, minor, major.`,
+      'Provide a full already-versioned release commit, production version and successful qualification run ID.',
     )
   }
-  return value as 'patch' | 'minor' | 'major'
+  return inputs
 }
 
 export function getGitHubToken(env: NodeJS.ProcessEnv): string {
@@ -70,7 +79,7 @@ async function requireGitHubSuccess(response: Response, action: string) {
 }
 
 export async function triggerWorkflow(
-  versionType: string,
+  releaseInputs: ReleaseInputs,
   options: {
     token: string
     fetchImpl?: FetchLike
@@ -79,7 +88,7 @@ export async function triggerWorkflow(
     verificationAttempts?: number
   },
 ): Promise<{ runId: number; htmlUrl: string }> {
-  const validatedVersionType = validateVersionType(versionType)
+  const inputs = validateReleaseInputs(releaseInputs)
   const fetchImpl = options.fetchImpl ?? fetch
   const sleep = options.sleep ?? ((milliseconds) => Bun.sleep(milliseconds))
   const now = options.now ?? Date.now
@@ -96,7 +105,7 @@ export async function triggerWorkflow(
     headers,
     body: JSON.stringify({
       ref: 'main',
-      inputs: { version_type: validatedVersionType },
+      inputs,
     }),
   })
   await requireGitHubSuccess(dispatchResponse, 'Workflow dispatch')
@@ -143,23 +152,40 @@ export async function triggerWorkflow(
 }
 
 async function main() {
-  const versionType = validateVersionType(process.argv[2] ?? 'patch')
+  const { values } = parseArgs({
+    options: {
+      commit: { type: 'string' },
+      version: { type: 'string' },
+      'qualification-run-id': { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  })
+  if (values.help) {
+    log(
+      'Usage: bun cli/scripts/release.ts --commit <full-versioned-sha> --version <version> --qualification-run-id <successful-run>',
+    )
+    return
+  }
+  const inputs = validateReleaseInputs({
+    release_commit: values.commit ?? '',
+    release_version: values.version ?? '',
+    qualification_run_id: values['qualification-run-id'] ?? '',
+  })
   const token = getGitHubToken(process.env)
 
-  log('🚀 Initiating release...')
+  log('Initiating qualified release...')
   log(`Date: ${formatTimestamp()}`)
-  log('✅ Using configured GitHub token')
-  log(`Version bump type: ${versionType}`)
+  log(`Version: ${inputs.release_version}; commit: ${inputs.release_commit}`)
 
-  const run = await triggerWorkflow(versionType, { token })
-  log(`🎉 Release workflow verified: run ${run.runId}`)
+  const run = await triggerWorkflow(inputs, { token })
+  log(`Release workflow verified: run ${run.runId}`)
   log(`Monitor progress at: ${run.htmlUrl || RELEASE_ACTIONS_URL}`)
 }
 
 if (require.main === module) {
   main().catch((error) => {
     console.error(
-      `❌ Release failed: ${error instanceof Error ? error.message : String(error)}`,
+      `Release failed: ${error instanceof Error ? error.message : String(error)}`,
     )
     process.exitCode = 1
   })

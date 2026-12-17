@@ -8,7 +8,7 @@ members = ["crates/*"]
 # (X-3b charter: one place to audit MSRV impact before any bump).
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-rusqlite = { version = "=0.42.0", features = ["bundled"] }
+rusqlite = { version = "=0.42.0", features = ["bundled", "hooks"] }
 sha2 = "0.10"
 libc = "=0.2.190"
 landlock = "0.4"

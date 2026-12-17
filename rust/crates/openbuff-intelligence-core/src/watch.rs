@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod inotify;
 #[cfg(any(test, not(target_os = "linux")))]
 mod recursive;
 #[cfg(test)]
@@ -410,6 +412,8 @@ pub struct NativeWorkspaceWatcher {
     wd_to_rel_dir: BTreeMap<i32, String>,
     #[cfg(target_os = "linux")]
     rel_dir_to_wd: BTreeMap<String, i32>,
+    #[cfg(target_os = "linux")]
+    wd_identities: BTreeMap<i32, inotify::DirectoryIdentity>,
     #[cfg(any(test, not(target_os = "linux")))]
     watched_dirs: BTreeSet<String>,
     #[cfg(any(test, not(target_os = "linux")))]
@@ -475,6 +479,8 @@ impl NativeWorkspaceWatcher {
             wd_to_rel_dir: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             rel_dir_to_wd: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            wd_identities: BTreeMap::new(),
             #[cfg(any(test, not(target_os = "linux")))]
             watched_dirs: BTreeSet::new(),
             #[cfg(any(test, not(target_os = "linux")))]
@@ -595,50 +601,6 @@ impl NativeWorkspaceWatcher {
         }
         #[cfg(all(target_os = "linux", not(test)))]
         unreachable!()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn add_inotify_watch(&mut self, abs_dir: &Path, rel_dir: &str) -> Result<bool, WatchEventKind> {
-        {
-            if self.rel_dir_to_wd.contains_key(rel_dir) {
-                return Ok(true);
-            }
-            if self.wd_to_rel_dir.len() >= self.max_watchers {
-                return Err(WatchEventKind::Gap {
-                    reason: "max-watchers-exceeded".into(),
-                });
-            }
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            let c_path =
-                CString::new(abs_dir.as_os_str().as_bytes()).map_err(|_| WatchEventKind::Gap {
-                    reason: "invalid-directory-path".into(),
-                })?;
-            let mask = libc::IN_CREATE
-                | libc::IN_DELETE
-                | libc::IN_DELETE_SELF
-                | libc::IN_MODIFY
-                | libc::IN_CLOSE_WRITE
-                | libc::IN_ATTRIB
-                | libc::IN_MOVED_FROM
-                | libc::IN_MOVED_TO
-                | libc::IN_MOVE_SELF
-                | libc::IN_ONLYDIR
-                | libc::IN_DONT_FOLLOW;
-            let wd = unsafe { libc::inotify_add_watch(self.inotify_fd, c_path.as_ptr(), mask) };
-            if wd < 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(WatchEventKind::Gap {
-                    reason: format!(
-                        "inotify-add-watch-failed:{}",
-                        err.raw_os_error().unwrap_or(-1)
-                    ),
-                });
-            }
-            self.wd_to_rel_dir.insert(wd, rel_dir.to_string());
-            self.rel_dir_to_wd.insert(rel_dir.to_string(), wd);
-            Ok(true)
-        }
     }
 
     fn subscribe_and_walk_root(&mut self) -> Vec<ObservedWatchEvent> {
@@ -800,8 +762,16 @@ impl NativeWorkspaceWatcher {
                     };
 
                     if (ev.mask & libc::IN_IGNORED) != 0 {
-                        self.wd_to_rel_dir.remove(&ev.wd);
-                        self.rel_dir_to_wd.remove(&parent_rel);
+                        self.forget_inotify_watch(ev.wd);
+                        out.push(self.record_gap(".", "inotify-subscription-removed"));
+                        continue;
+                    }
+                    if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_UNMOUNT)) != 0
+                        || ((ev.mask & libc::IN_MOVE_SELF) != 0
+                            && !self.inotify_identity_matches(ev.wd, &parent_rel))
+                    {
+                        self.retire_inotify_subtree(&parent_rel);
+                        out.push(self.record_gap(".", "inotify-directory-identity-changed"));
                         continue;
                     }
 
@@ -839,12 +809,12 @@ impl NativeWorkspaceWatcher {
                             new_dirs_to_walk.push((abs, rel_path.clone()));
                         }
                         if (ev.mask & (libc::IN_MOVED_FROM | libc::IN_DELETE)) != 0 {
-                            out.push(self.emit(
-                                rel_path,
-                                WatchEventKind::Gap {
-                                    reason: "directory-moved-or-removed".into(),
-                                },
-                            ));
+                            // Watches follow inodes across moves. Retire the whole
+                            // old subtree before a recreated path can reuse it, and
+                            // reconcile from the surviving root (the old path may
+                            // no longer exist).
+                            self.retire_inotify_subtree(&rel_path);
+                            out.push(self.record_gap(".", "directory-moved-or-removed"));
                         }
                         continue;
                     }

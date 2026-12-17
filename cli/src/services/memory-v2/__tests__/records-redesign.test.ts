@@ -1277,13 +1277,16 @@ test('the same symbol key cannot reuse verification from another occurrence', as
       workspaceSnapshotId: 'workspace-one',
     }),
   )
-  expect(
-    result.outcome === 'result'
-      ? result.result.verifiedKnowledge[0]?.verifiedEvidence.map(
-          (e) => e.selector,
-        )
-      : [],
-  ).toEqual([selector])
+  expect(result.outcome).toBe('result')
+  if (result.outcome !== 'result') throw new Error(result.error.message)
+  expect(result.result.verifiedKnowledge).toEqual([])
+  expect(result.result.rereadRequired).toMatchObject([
+    {
+      observationId: first.observationId,
+      selector: first.evidence[1]!.selector,
+      reason: 'never-verified',
+    },
+  ])
   const second = first.evidence[1]!
   await append(repository, [
     event('evidence.verified', 'event-symbol-occurrence-two-verified', {

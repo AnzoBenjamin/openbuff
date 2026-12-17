@@ -1,10 +1,17 @@
+import {
+  controlledRequest,
+  requestAbortError,
+  type NativeRequestControl,
+} from './request-control'
+export type { NativeRequestControl } from './request-control'
 import { createHash } from 'node:crypto'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
-import { mkdir, lstat, readFile, realpath } from 'node:fs/promises'
+import { mkdir, lstat, realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { resolveNativeIntelligenceExecutable } from './native-executable'
+export { resolveNativeIntelligenceExecutable } from './native-executable'
 import {
   getRepositoryAuthoritySocket,
   hasRepositoryAuthorityBinding,
@@ -91,16 +98,34 @@ export interface RepositoryIntelligenceV2Client {
   readonly handle: string
   readonly supportedCapabilities: string[]
   openGeneration(): Promise<Record<string, unknown>>
-  query(request: RepositoryV2QueryRequest): Promise<Record<string, unknown>>
+  query(
+    request: RepositoryV2QueryRequest,
+    control?: NativeRequestControl,
+  ): Promise<Record<string, unknown>>
+  /** One publication policy barrier and one snapshot-bound read. */
+  queryCurrent(
+    request: RepositoryV2QueryRequest & {
+      maxWatchers?: number
+      maxFiles?: number
+      focusPaths?: readonly string[]
+    },
+    control?: NativeRequestControl,
+  ): Promise<{
+    barrier: Record<string, unknown>
+    query: Record<string, unknown>
+  }>
   lookupFiles(request: {
     paths: readonly string[]
     exclude?: string[]
   }): Promise<Record<string, unknown>>
-  embeddingInputs(request: {
-    modelFingerprint: string
-    limit: number
-    exclude?: string[]
-  }): Promise<{
+  embeddingInputs(
+    request: {
+      modelFingerprint: string
+      limit: number
+      exclude?: string[]
+    },
+    control?: NativeRequestControl,
+  ): Promise<{
     inputs: Array<EmbeddingChunk & { text: string }>
     remaining: number
     /** Complete at this generation after all returned inputs are accepted. */
@@ -114,32 +139,41 @@ export interface RepositoryIntelligenceV2Client {
     edges: Array<{ from: string; to: string }>
     exclude?: string[]
   }): Promise<{ accepted: number; generation: number; retrievalDigest: string }>
-  submitVectors(request: {
-    modelFingerprint: string
-    inputs: Array<EmbeddingChunk & { vector: number[] }>
-  }): Promise<{ accepted: number }>
+  submitVectors(
+    request: {
+      modelFingerprint: string
+      inputs: Array<EmbeddingChunk & { vector: number[] }>
+    },
+    control?: NativeRequestControl,
+  ): Promise<{ accepted: number }>
   readEvidence(request: {
     path: string
     startLine?: number
     maxLines?: number
   }): Promise<Record<string, unknown>>
-  applyMutations(request: {
-    operationId?: string
-    maxPendingEvents?: number
-    changes?: RepositoryV2MutationChange[]
-    editorDrafts?: RepositoryV2EditorDraft[]
-    exclude?: string[]
-  }): Promise<Record<string, unknown>>
-  reconcile(request?: {
-    operationId?: string
-    /** A no-op query barrier has no write to recover. */
-    queryBarrier?: boolean
-    expectedEpoch?: number
-    force?: boolean
-    maxWatchers?: number
-    maxFiles?: number
-    exclude?: string[]
-  }): Promise<Record<string, unknown>>
+  applyMutations(
+    request: {
+      operationId?: string
+      maxPendingEvents?: number
+      changes?: RepositoryV2MutationChange[]
+      editorDrafts?: RepositoryV2EditorDraft[]
+      exclude?: string[]
+    },
+    control?: NativeRequestControl,
+  ): Promise<Record<string, unknown>>
+  reconcile(
+    request?: {
+      operationId?: string
+      /** A no-op query barrier has no write to recover. */
+      queryBarrier?: boolean
+      expectedEpoch?: number
+      force?: boolean
+      maxWatchers?: number
+      maxFiles?: number
+      exclude?: string[]
+    },
+    control?: NativeRequestControl,
+  ): Promise<Record<string, unknown>>
   watchHealth(): Promise<Record<string, unknown>>
   getStatus(): Promise<Record<string, unknown> & { pending: boolean }>
   subscribeStatus(): Promise<Record<string, unknown> & { pending: boolean }>
@@ -148,6 +182,7 @@ export interface RepositoryIntelligenceV2Client {
   cancel(request: {
     pinHandle?: string
     operationId?: string
+    targetRequestId?: string
   }): Promise<Record<string, unknown>>
   release(pinHandle?: string): Promise<Record<string, unknown>>
   shutdown(): Promise<Record<string, unknown>>
@@ -222,7 +257,7 @@ async function ensurePrivateDirectory(dirPath: string): Promise<void> {
     !metadata.isDirectory() ||
     metadata.isSymbolicLink() ||
     (process.getuid && metadata.uid !== process.getuid()) ||
-    (process.platform !== 'win32' && (metadata.mode & 0o077))
+    (process.platform !== 'win32' && metadata.mode & 0o077)
   ) {
     throw new RepositoryServiceError(
       'Repository service directory is not private',
@@ -283,12 +318,18 @@ async function createFramedSocketTransport(options: {
       reject(error: Error): void
       timer: ReturnType<typeof setTimeout>
       mutation: boolean
+      cleanup(): void
     }
   >()
+  const retired = new Set<string>()
+  const retire = (id: string) => {
+    retired.add(id)
+  }
   const timeout = options.timeoutMs ?? 15_000
   const fail = (reason: string) => {
     for (const item of pending.values()) {
       clearTimeout(item.timer)
+      item.cleanup()
       item.reject(
         new RepositoryServiceError(
           reason,
@@ -325,6 +366,7 @@ async function createFramedSocketTransport(options: {
       candidate.once('connect', () => {
         clearTimeout(connectTimer)
         socket = candidate
+        retired.clear()
         resolve()
       })
       candidate.on('error', (error) => {
@@ -363,10 +405,15 @@ async function createFramedSocketTransport(options: {
           try {
             const reply = JSON.parse(line.toString('utf8'))
             const item = pending.get(reply.id)
-            if (!item || typeof reply.ok !== 'boolean')
+            if (typeof reply.ok !== 'boolean')
               throw new Error('Invalid repository response')
+            if (!item) {
+              if (retired.delete(reply.id)) continue
+              throw new Error('Unknown repository response')
+            }
             pending.delete(reply.id)
             clearTimeout(item.timer)
+            item.cleanup()
             if (reply.ok) item.resolve(reply.result)
             else
               item.reject(
@@ -463,6 +510,7 @@ async function createFramedSocketTransport(options: {
     method: string,
     params: unknown,
     isMutation = false,
+    control?: NativeRequestControl,
   ): Promise<T> {
     // A v2 hello and all later requests must use the very same socket.
     if (protocolVersion === 1) await connect()
@@ -470,6 +518,12 @@ async function createFramedSocketTransport(options: {
       throw new RepositoryServiceError(
         'Repository connection closed before send',
         'unavailable',
+      )
+    control?.signal?.throwIfAborted()
+    if (pending.size + retired.size >= 1024)
+      throw new RepositoryServiceError(
+        'Repository request budget exhausted while earlier replies remain outstanding',
+        'protocol',
       )
     const target = socket!
     const id = `request-${++sequence}`
@@ -480,23 +534,75 @@ async function createFramedSocketTransport(options: {
         'protocol',
       )
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id)
-        reject(
-          new RepositoryServiceError(
-            'Repository request timed out',
-            isMutation ? 'indeterminate' : 'unavailable',
+      let sent = false
+      const cleanup = () => control?.signal?.removeEventListener('abort', abort)
+      const cancel = (error: Error) => {
+        if (!pending.delete(id)) return
+        clearTimeout(timer)
+        cleanup()
+        if (sent) retire(id)
+        const request = params as Record<string, unknown>
+        if (
+          sent &&
+          protocolVersion === 2 &&
+          typeof request?.requestId === 'string' &&
+          method !== 'cancel'
+        ) {
+          void call(
+            2,
+            'cancel',
+            { handle: request.handle, targetRequestId: request.requestId },
+            false,
+            { deadlineMs: Date.now() + 1_000 },
+          ).catch(() => {})
+        }
+        reject(error)
+      }
+      const abort = () => cancel(requestAbortError(control!))
+      const duration = Math.max(
+        0,
+        Math.min(
+          timeout,
+          (control?.deadlineMs ?? Date.now() + timeout) - Date.now(),
+        ),
+      )
+      const timer = setTimeout(
+        () =>
+          cancel(
+            Object.assign(
+              new RepositoryServiceError(
+                'Repository request timed out',
+                isMutation ? 'indeterminate' : 'unavailable',
+                (params as Record<string, unknown>)?.operationId as
+                  string | undefined,
+              ),
+              { name: 'TimeoutError' },
+            ),
           ),
-        )
-        target.destroy()
-      }, timeout)
+        duration,
+      )
       pending.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
         timer,
         mutation: isMutation,
+        cleanup,
       })
+      control?.signal?.addEventListener('abort', abort, { once: true })
+      if (control?.signal?.aborted) {
+        abort()
+        return
+      }
+      if (duration === 0) {
+        cancel(
+          Object.assign(new Error('Repository request deadline exceeded'), {
+            name: 'TimeoutError',
+          }),
+        )
+        return
+      }
       try {
+        sent = true
         target.write(frame, (error) => {
           if (error) target.destroy(error)
         })
@@ -606,20 +712,27 @@ async function createNativeClient(
     },
     // This allocates a reader pin. A lost response must not allocate another.
     openGeneration: () => call('open_generation', {}, true),
-    query: (request) => call('query', { ...request }),
+    query: (request, control) => call('query', { ...request }, false, control),
+    queryCurrent: (request, control) =>
+      call('query_current', { ...request, queryBarrier: true }, true, control),
     lookupFiles: (request) => call('lookup_files', request),
-    embeddingInputs: (request) => call('embedding_inputs', request),
+    embeddingInputs: (request, control) =>
+      call('embedding_inputs', request, false, control),
     submitPrecise: (request) => call('submit_precise', request, true),
-    submitVectors: (request) => call('submit_vectors', request, true),
+    submitVectors: (request, control) =>
+      call('submit_vectors', request, true, control),
     readEvidence: (request) => call('read_evidence', request),
-    applyMutations: (request) => call('apply_mutations', request, true),
-    reconcile: (request) => call('reconcile', request, true),
+    applyMutations: (request, control) =>
+      call('apply_mutations', request, true, control),
+    reconcile: (request, control) => call('reconcile', request, true, control),
     watchHealth: () => call('watch_health'),
     getStatus: () => status('get_status'),
     subscribeStatus: () => status('subscribe_status'),
     recover: () => call('recover', {}, true),
     operationStatus: (operationId) => call('operation_status', { operationId }),
-    cancel: (request) => call('cancel', request, true),
+    // operationId is the cancellation target, not a new durable write ID.
+    // Preserve pin-only cancellation without manufacturing an operation target.
+    cancel: (request) => call('cancel', request),
     release: (pinHandle) => call('release', { pinHandle }, true),
     shutdown: () =>
       call('shutdown', {}, true).finally(() => transport.close(false)),
@@ -629,107 +742,6 @@ async function createNativeClient(
     }),
     close: () => transport.close(),
   }
-}
-
-let cachedVerifiedManifestExec: { execPath: string; binary: string } | undefined
-
-export async function resolveNativeIntelligenceExecutable(
-  env: NodeJS.ProcessEnv = process.env,
-  repoBaseDir?: string,
-): Promise<string | undefined> {
-  const override = env.OPENBUFF_INTELLIGENCE_BINARY?.trim()
-  if (override) {
-    if (!path.isAbsolute(override)) {
-      throw new RepositoryServiceError(
-        'OPENBUFF_INTELLIGENCE_BINARY must be an absolute path',
-        'protocol',
-      )
-    }
-    const stat = await lstat(override).catch(() => undefined)
-    if (!stat || !stat.isFile() || stat.isSymbolicLink()) {
-      throw new RepositoryServiceError(
-        'OPENBUFF_INTELLIGENCE_BINARY does not point to a regular file',
-        'unavailable',
-      )
-    }
-    return override
-  }
-
-  const execDir = path.dirname(process.execPath)
-  const manifestPath = path.join(
-    execDir,
-    'repository-intelligence-manifest.json',
-  )
-  const manifestStat = await lstat(manifestPath).catch(() => undefined)
-  if (manifestStat?.isFile() && !manifestStat.isSymbolicLink()) {
-    if (cachedVerifiedManifestExec?.execPath === process.execPath) {
-      return cachedVerifiedManifestExec.binary
-    }
-    const declared = JSON.parse(await readFile(manifestPath, 'utf8')) as {
-      backend?: string
-      protocolVersion?: number
-      file?: string
-      platform?: string
-      arch?: string
-      sha256?: string
-    }
-    if (declared.backend === 'embedded') {
-      return undefined
-    }
-    const fileName =
-      process.platform === 'win32'
-        ? 'openbuff-intelligence.exe'
-        : 'openbuff-intelligence'
-    const candidate = path.join(execDir, fileName)
-    const binStat = await lstat(candidate).catch(() => undefined)
-    const resolvedDir = await realpath(execDir).catch(() => execDir)
-    if (
-      declared.protocolVersion !== 2 ||
-      declared.file !== fileName ||
-      declared.platform !== process.platform ||
-      declared.arch !== process.arch ||
-      !binStat?.isFile() ||
-      binStat.isSymbolicLink() ||
-      (await realpath(candidate).catch(() => undefined)) !==
-        path.join(resolvedDir, fileName) ||
-      createHash('sha256')
-        .update(await readFile(candidate))
-        .digest('hex') !== declared.sha256
-    ) {
-      throw new RepositoryServiceError(
-        'Bundled repository service failed integrity verification',
-        'protocol',
-      )
-    }
-    cachedVerifiedManifestExec = {
-      execPath: process.execPath,
-      binary: candidate,
-    }
-    return candidate
-  }
-
-  if (env.CODEBUFF_IS_BINARY === 'true') {
-    return undefined
-  }
-
-  const fallbackRoot =
-    repoBaseDir ??
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
-  const binName =
-    process.platform === 'win32'
-      ? 'openbuff-intelligence.exe'
-      : 'openbuff-intelligence'
-  for (const rel of [
-    path.join('rust', 'target', 'release', binName),
-    path.join('rust', 'target', 'debug', binName),
-  ]) {
-    const candidate = path.join(fallbackRoot, rel)
-    const stat = await lstat(candidate).catch(() => undefined)
-    if (stat?.isFile() && !stat.isSymbolicLink()) {
-      return candidate
-    }
-  }
-  return undefined
 }
 
 type MatchedChannel = QueryIndexResult['matchedOn'][number]
@@ -777,6 +789,8 @@ interface NativeIndexOptions {
 }
 
 export interface NativeSessionLease {
+  /** A released controller cannot acquire a late connection after cancellation. */
+  released?: boolean
   release?: () => Promise<void>
 }
 
@@ -792,6 +806,8 @@ function retain(
   shared: SharedSession,
   lease?: NativeSessionLease,
 ) {
+  if (lease?.released)
+    return Promise.reject(new Error('Source index lease closed'))
   if (!shared.owners.has(lease)) {
     shared.owners.add(lease)
     if (lease)
@@ -884,7 +900,9 @@ async function nativeSession(
 export async function getNativeIndexClient(
   options: NativeIndexOptions,
 ): Promise<RepositoryIntelligenceV2Client> {
-  return (await nativeSession(options)).client
+  const { client } = await nativeSession(options)
+  if (options.lease?.released) throw new Error('Source index lease closed')
+  return client
 }
 
 export async function closeRepositoryIntelligenceV2Sessions(
@@ -906,6 +924,8 @@ export interface NativeV2QueryAdapterResult {
   vectorMethod?: 'hnsw' | 'exhaustive'
   omittedChannels?: string[]
   sourceDigest?: string
+  /** Structural navigation may have unresolved language/dependency edges. */
+  unknownClosure?: boolean
   pending: boolean
   uncertainty: boolean
   unresolvedGaps: string[]
@@ -941,30 +961,32 @@ export async function queryRepositoryIntelligenceV2(
     modelFingerprint?: string
     queryVector?: number[]
     linearRanker?: unknown
+    signal?: AbortSignal
+    deadlineMs?: number
   },
 ): Promise<NativeV2QueryAdapterResult> {
   const session = await nativeSession(options)
-  const barrier = await session.client.reconcile({
-    queryBarrier: true,
-    maxWatchers: options.maxWatches,
-    maxFiles: options.maxFiles,
-    exclude: options.exclude,
-  })
   const mode = options.mode ?? 'search'
-  const rawResp = await session.client.query({
-    mode,
-    query: options.query,
-    limit: options.limit ?? 20,
-    pathPrefixes: options.pathPrefixes,
-    fileTypes: options.fileTypes,
-    exclude: options.exclude,
-    linearRanker: options.linearRanker,
-    modelFingerprint: options.modelFingerprint,
-    queryVector: options.queryVector,
-    from: options.from,
-    to: options.to,
-    target: options.from ?? options.to,
-  })
+  const { barrier, query: rawResp } = await session.client.queryCurrent(
+    {
+      mode,
+      query: options.query,
+      limit: options.limit ?? 20,
+      pathPrefixes: options.pathPrefixes,
+      fileTypes: options.fileTypes,
+      exclude: options.exclude,
+      linearRanker: options.linearRanker,
+      modelFingerprint: options.modelFingerprint,
+      queryVector: options.queryVector,
+      from: options.from,
+      to: options.to,
+      target: options.from ?? options.to,
+      maxWatchers: options.maxWatches,
+      maxFiles: options.maxFiles,
+      focusPaths: options.focusPaths && [...new Set(options.focusPaths)],
+    },
+    { signal: options.signal, deadlineMs: options.deadlineMs },
+  )
 
   const generation =
     typeof rawResp.generation === 'number' ? rawResp.generation : 1

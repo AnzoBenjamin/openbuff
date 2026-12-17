@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,11 +10,18 @@ import {
 } from '../../cli/src/services/memory-v2/intelligence-migration'
 import { closeIndexStorage } from '../../packages/indexer/src/durable-index-store'
 import { IndexManager } from '../../packages/indexer/src/index-manager'
-import { diagnoseIndexLock, recoverIndexLock } from '../../packages/indexer/src/index-store'
+import {
+  diagnoseIndexLock,
+  recoverIndexLock,
+} from '../../packages/indexer/src/index-store'
 import { buildMetadataIndex } from '../../packages/indexer/src/metadata-indexer'
 import { queryIndex } from '../../packages/indexer/src/query'
 import { openRepositoryIntelligenceV2Client } from '../../packages/indexer/src/repository-service-client'
-import { incidentSuiteId, recordIncidentInventory, reproductionFile } from './incident-inventory'
+import {
+  incidentSuiteId,
+  recordIncidentInventory,
+  reproductionFile,
+} from './incident-inventory'
 import {
   computeBundleChecksum,
   ContractCaseResultSchema,
@@ -29,17 +37,21 @@ function resolveNativeBinary(
   repoRoot: string,
   buildIfMissing = false,
 ): string | null {
-  const releasePath = path.join(
-    repoRoot,
-    'rust/target/release/openbuff-intelligence',
-  )
-  const debugPath = path.join(
-    repoRoot,
-    'rust/target/debug/openbuff-intelligence',
-  )
+  const explicit = process.env.OPENBUFF_INTELLIGENCE_BINARY
+  if (explicit) {
+    if (!path.isAbsolute(explicit) || !fs.lstatSync(explicit).isFile())
+      throw new Error('Contracts require an absolute regular native binary')
+    return explicit
+  }
+  const file =
+    process.platform === 'win32'
+      ? 'openbuff-intelligence.exe'
+      : 'openbuff-intelligence'
+  const releasePath = path.join(repoRoot, 'rust/target/release', file)
+  const debugPath = path.join(repoRoot, 'rust/target/debug', file)
   if (fs.existsSync(releasePath)) return releasePath
   if (fs.existsSync(debugPath)) return debugPath
-  if (buildIfMissing && process.platform !== 'win32') {
+  if (buildIfMissing) {
     const build = spawnSync(
       'cargo',
       [
@@ -131,6 +143,13 @@ export async function runContracts(
     outDir?: string
     skipSubprocessSuite?: boolean
     buildNativeIfMissing?: boolean
+    releaseCandidate?: {
+      product: 'cli' | 'sdk'
+      target: string
+      archive: string
+      archiveSha256: string
+      consumerSmoke?: 'packaged-cli-native-passed'
+    }
   },
 ) {
   const repoRoot = path.resolve(import.meta.dir, '../..')
@@ -138,21 +157,38 @@ export async function runContracts(
     repoRoot,
     options?.buildNativeIfMissing ?? false,
   )
+  const nativeSha256 = nativeBin
+    ? createHash('sha256').update(fs.readFileSync(nativeBin)).digest('hex')
+    : undefined
   const cases: ContractCaseResult[] = []
 
   // 1. Incident reproductions suite (ts-sqlite + runtime + CLI SQLite)
   if (!options?.skipSubprocessSuite) {
     cases.push(
       await timeCase(incidentSuiteId, 'ts-sqlite', async () => {
-        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-incident-report-'))
+        const directory = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'openbuff-incident-report-'),
+        )
         const report = path.join(directory, 'junit.xml')
         try {
-          const proc = spawnSync(process.execPath, [
-            '--no-env-file', '--no-install', 'test', '--isolate',
-            '--reporter=junit', `--reporter-outfile=${report}`, `./${reproductionFile}`,
-          ], { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 })
+          const proc = spawnSync(
+            process.execPath,
+            [
+              '--no-env-file',
+              '--no-install',
+              'test',
+              '--isolate',
+              '--reporter=junit',
+              `--reporter-outfile=${report}`,
+              `./${reproductionFile}`,
+            ],
+            { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 },
+          )
           if (proc.error) throw proc.error
-          if (proc.status !== 0) throw new Error(proc.stderr || proc.stdout || 'reproductions failed')
+          if (proc.status !== 0)
+            throw new Error(
+              proc.stderr || proc.stdout || 'reproductions failed',
+            )
           return recordIncidentInventory(fs.readFileSync(report, 'utf8'))
         } finally {
           fs.rmSync(directory, { recursive: true, force: true })
@@ -377,7 +413,7 @@ export async function runContracts(
   }
 
   // 7. Rust native daemon v2 contract cases
-  if (nativeBin && process.platform !== 'win32') {
+  if (nativeBin) {
     cases.push(
       await timeCase('cross-backend-query-parity', 'rust-native', async () => {
         const wsDir = fs.realpathSync(
@@ -405,7 +441,10 @@ export async function runContracts(
               query: 'calculateInvoiceTotal',
               limit: 5,
             })) as {
-              results: Array<{ path: string; explain?: { eligibility: string } }>
+              results: Array<{
+                path: string
+                explain?: { eligibility: string }
+              }>
             }
             if (!explain.results.some((r) => r.path === 'src/invoice.ts')) {
               throw new Error('rust-native explain missed src/invoice.ts')
@@ -473,7 +512,7 @@ export async function runContracts(
         }
       }),
     )
-  } else if (process.platform !== 'win32') {
+  } else {
     cases.push(
       ContractCaseResultSchema.parse({
         caseId: 'cross-backend-query-parity',
@@ -485,8 +524,18 @@ export async function runContracts(
     )
   }
 
+  if (
+    nativeBin &&
+    createHash('sha256').update(fs.readFileSync(nativeBin)).digest('hex') !==
+      nativeSha256
+  )
+    throw new Error('Native executable changed during contracts')
   const passed = cases.length > 0 && cases.every((c) => c.passed)
   const payload = {
+    ...(nativeSha256 && { nativeBinarySha256: nativeSha256 }),
+    ...(options?.releaseCandidate && {
+      releaseCandidate: options.releaseCandidate,
+    }),
     subprocessSuiteIncluded: !options?.skipSubprocessSuite,
     totalCases: cases.length,
     passedCases: cases.filter((c) => c.passed).length,

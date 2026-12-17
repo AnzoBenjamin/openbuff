@@ -1,4 +1,5 @@
-import { lstat, realpath } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
 import { getPackagedCliAssetDir } from '@codebuff/code-map/utils'
@@ -7,7 +8,10 @@ import {
   getHostReadProjectRoot,
   isProjectOnlyReadPolicy,
 } from '@codebuff/common/util/project-path-containment'
-import { createSourceIndex, type SourceIndexReader } from '@codebuff/indexer/source-index'
+import {
+  createSourceIndex,
+  type SourceIndexReader,
+} from '@codebuff/indexer/source-index'
 import { statProjectFiles } from '@codebuff/indexer/file-walker'
 import { sanitizeIndexCacheDir } from '@codebuff/indexer/index-store'
 
@@ -117,20 +121,127 @@ async function lstatIfPresent(file: string) {
   }
 }
 
-/** The durable index writes repository identity files. Do not follow a
- * worktree gitdir, commondir or identity-file link outside this authority. */
-async function hasLocalGitMetadata(root: string): Promise<boolean> {
+/** Read only bounded, unaliased metadata. Never execute Git or follow its
+ * configuration while admitting a host source. */
+async function readGitMetadata(file: string): Promise<string> {
+  const before = await lstat(file, { bigint: true })
+  if (
+    !before.isFile() ||
+    before.nlink !== 1n ||
+    before.size > 16_384n ||
+    (await realpath(file)) !== file
+  )
+    throw new Error('Unsafe Git metadata')
+  const handle = await open(
+    file,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  )
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (
+      opened.dev !== before.dev ||
+      opened.ino !== before.ino ||
+      opened.ctimeNs !== before.ctimeNs
+    )
+      throw new Error('Git metadata changed')
+    const bytes = Buffer.alloc(Number(before.size))
+    let offset = 0
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(
+        bytes,
+        offset,
+        bytes.length - offset,
+        offset,
+      )
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    const after = await handle.stat({ bigint: true })
+    if (
+      offset !== bytes.length ||
+      after.size !== before.size ||
+      after.ctimeNs !== before.ctimeNs
+    )
+      throw new Error('Git metadata changed')
+    return bytes.toString('utf8')
+  } finally {
+    await handle.close()
+  }
+}
+
+async function unaliasedDirectory(directory: string): Promise<boolean> {
+  return (
+    (await lstat(directory)).isDirectory() &&
+    (await realpath(directory)) === directory
+  )
+}
+
+/** Default discovery may create durable identity files only in this root.
+ * A host source may read a linked worktree after reciprocal Git registration
+ * proves the gitdir belongs to this exact root. It owns any external writer
+ * authority; this tool does not create a source for redirected metadata. */
+async function hasLocalGitMetadata(
+  root: string,
+  hostSource = false,
+): Promise<boolean> {
+  try {
+    return await verifyGitMetadata(root, hostSource)
+  } catch {
+    return false
+  }
+}
+
+async function verifyGitMetadata(
+  root: string,
+  hostSource: boolean,
+): Promise<boolean> {
   const git = path.join(root, '.git')
   const entry = await lstatIfPresent(git)
   if (!entry) return true
-  if (
+  let gitDir = git
+  let commonDir = git
+  if (entry.isFile() && hostSource) {
+    const pointer = /^gitdir: ([^\0\r\n]+)\r?\n?$/.exec(
+      await readGitMetadata(git),
+    )
+    if (!pointer) return false
+    gitDir = path.resolve(root, pointer[1]!)
+    if (!(await unaliasedDirectory(gitDir))) return false
+    const common = await readGitMetadata(path.join(gitDir, 'commondir'))
+    if (!/^[^\0\r\n]+\r?\n?$/.test(common)) return false
+    commonDir = path.resolve(gitDir, common.trimEnd())
+    // Linked worktrees register beneath the common repository, with a backlink
+    // to their own .git file. A pointer to another checkout cannot borrow it.
+    if (
+      path.dirname(gitDir) !== path.join(commonDir, 'worktrees') ||
+      !(await unaliasedDirectory(commonDir)) ||
+      !(await unaliasedDirectory(path.join(commonDir, 'objects')))
+    )
+      return false
+    const backlink = await readGitMetadata(path.join(gitDir, 'gitdir'))
+    if (
+      !/^[^\0\r\n]+\r?\n?$/.test(backlink) ||
+      path.resolve(gitDir, backlink.trimEnd()) !== git
+    )
+      return false
+    const head = await readGitMetadata(path.join(gitDir, 'HEAD'))
+    if (
+      !/^(?:ref: refs\/[^\0\r\n ]+|[a-f0-9]{40}|[a-f0-9]{64})\r?\n?$/.test(head)
+    )
+      return false
+  } else if (
     !entry.isDirectory() ||
+    (await realpath(git)) !== git ||
     (await lstatIfPresent(path.join(git, 'commondir')))
   )
     return false
-  for (const name of ['openbuff-repository-id', 'openbuff-worktree-id']) {
-    const identity = await lstatIfPresent(path.join(git, name))
-    if (identity && (!identity.isFile() || identity.nlink !== 1)) return false
+  for (const directory of new Set([commonDir, gitDir])) {
+    for (const name of ['openbuff-repository-id', 'openbuff-worktree-id']) {
+      const identity = await lstatIfPresent(path.join(directory, name))
+      if (identity && (!identity.isFile() || identity.nlink !== 1)) return false
+    }
   }
   return true
 }
@@ -152,32 +263,55 @@ export async function findIndexedTestReferences(
   const maxSeeds = 10
   const limit = 50
   const seeds = [...new Set(files.filter(isQueryablePath))]
-  const references = await Promise.all(seeds.slice(0, maxSeeds).map(async (source) => {
-    const result = queryIndexParams.outputSchema.safeParse(await runNativeQueryIndex({
-      ...context,
-      input: { query: '', mode: 'references', from: source, limit },
-    }))
-    const value = result.success ? result.data[0]?.value : undefined
-    if (!value?.status?.ready || value.status.stale || value.status.refreshing || !value.snapshot)
-      return undefined
-    return {
-      source,
-      generation: value.snapshot.retrievalGenerationId ?? value.snapshot.snapshotId,
-      partial: value.status.state !== 'ready',
-      capped: value.results.length === limit,
-      paths: value.results.filter(row =>
-        row.matchedOn.includes('graph') &&
-        row.relatedFiles?.some(related => related.path === source),
-      ).map(row => row.path),
-    }
-  }))
-  const observed = references.filter(row => row !== undefined)
-  const mixedGenerations = new Set(observed.map(row => row.generation)).size > 1
-  const bySource = new Map(mixedGenerations ? [] : observed.map(row => [row.source, row.paths] as const))
+  const references = await Promise.all(
+    seeds.slice(0, maxSeeds).map(async (source) => {
+      const result = queryIndexParams.outputSchema.safeParse(
+        await runNativeQueryIndex({
+          ...context,
+          input: { query: '', mode: 'references', from: source, limit },
+        }),
+      )
+      const value = result.success ? result.data[0]?.value : undefined
+      if (
+        !value?.status?.ready ||
+        value.status.stale ||
+        value.status.refreshing ||
+        !value.snapshot
+      )
+        return undefined
+      return {
+        source,
+        generation:
+          value.snapshot.retrievalGenerationId ?? value.snapshot.snapshotId,
+        partial: value.status.state !== 'ready',
+        capped: value.results.length === limit,
+        paths: value.results
+          .filter(
+            (row) =>
+              row.matchedOn.includes('graph') &&
+              row.relatedFiles?.some((related) => related.path === source),
+          )
+          .map((row) => row.path),
+      }
+    }),
+  )
+  const observed = references.filter((row) => row !== undefined)
+  const mixedGenerations =
+    new Set(observed.map((row) => row.generation)).size > 1
+  const bySource = new Map(
+    mixedGenerations
+      ? []
+      : observed.map((row) => [row.source, row.paths] as const),
+  )
   return {
-    reverseDeps: bySource.size ? (file: string) => bySource.get(file) ?? [] : undefined,
-    referencesTruncated: seeds.length > maxSeeds || observed.some(row => row.capped),
-    referencesUnavailable: mixedGenerations || observed.some(row => row.partial) ||
+    reverseDeps: bySource.size
+      ? (file: string) => bySource.get(file) ?? []
+      : undefined,
+    referencesTruncated:
+      seeds.length > maxSeeds || observed.some((row) => row.capped),
+    referencesUnavailable:
+      mixedGenerations ||
+      observed.some((row) => row.partial) ||
       observed.length < references.length,
   }
 }
@@ -269,7 +403,16 @@ export async function runNativeQueryIndex({
     if (!rootIdentity || (await realpath(cwd)) !== root) {
       return failed(callId, 'The workspace changed since host admission.')
     }
-    if (!(await hasLocalGitMetadata(root))) {
+    if (
+      binding.sourceIndex &&
+      (await realpath(binding.sourceIndex.root)) !== root
+    ) {
+      return failed(
+        callId,
+        'The source index belongs to a different workspace.',
+      )
+    }
+    if (!(await hasLocalGitMetadata(root, binding.sourceIndex !== undefined))) {
       return failed(
         callId,
         'Redirected Git metadata is not supported by the native index. Provide a workspace-bound host override for this checkout.',
@@ -289,19 +432,35 @@ export async function runNativeQueryIndex({
       embedder: semanticOptedIn ? binding.embedder : undefined,
     })
     const source = binding.sourceIndex ?? ownedSource!
-    if (await realpath(source.root) !== root) {
-      return failed(callId, 'The source index belongs to a different workspace.')
+    if ((await realpath(source.root)) !== root) {
+      return failed(
+        callId,
+        'The source index belongs to a different workspace.',
+      )
     }
     const result = await source.query(input.query ?? '', {
       limit: input.limit, mode: input.mode, pathPrefixes: input.pathPrefixes,
       fileTypes: input.fileTypes, from: input.from, to: input.to,
       timeoutMs: WAIT_MS, signal,
     })
-    const { totalIndexed, indexAge, indexMutationEpoch, snapshot, ready: resultReady } = result
-    const { state: resultState, refreshing: resultRefreshing, semantic: resultSemantic,
-      diagnostics: resultDiagnostics } = result.status
-    const stale = result.status.stale || result.status.freshness === 'unverified'
-    const withheldColdCache = result.status.backend === 'embedded' && result.status.freshness === 'unverified'
+    const {
+      totalIndexed,
+      indexAge,
+      indexMutationEpoch,
+      snapshot,
+      ready: resultReady,
+    } = result
+    const {
+      state: resultState,
+      refreshing: resultRefreshing,
+      semantic: resultSemantic,
+      diagnostics: resultDiagnostics,
+    } = result.status
+    const stale =
+      result.status.stale || result.status.freshness === 'unverified'
+    const withheldColdCache =
+      result.status.backend === 'embedded' &&
+      result.status.freshness === 'unverified'
     const rows = withheldColdCache ? [] : result.results
     const resultCoverageTruncated = Boolean(result.status.coverage?.truncated)
     const nativeLivePathOmitted = result.livePathOmitted === true
@@ -341,7 +500,9 @@ export async function runNativeQueryIndex({
     )
     if (
       (await realpath(cwd)) !== root ||
-      (await directoryIdentity(root)) !== rootIdentity
+      (await realpath(source.root)) !== root ||
+      (await directoryIdentity(root)) !== rootIdentity ||
+      !(await hasLocalGitMetadata(root, binding.sourceIndex !== undefined))
     ) {
       return failed(callId, 'The workspace changed during the index query.')
     }
@@ -392,6 +553,9 @@ export async function runNativeQueryIndex({
     const semantic = resultSemantic
     const message = [
       `Local index ${state}; ${results.length} ranked discovery hint(s).`,
+      result.unknownClosure
+        ? 'Graph coverage is incomplete; unresolved dependencies can hide callers or routes.'
+        : '',
       withheldColdCache
         ? 'Cached hits were withheld pending source reconciliation.'
         : '',
@@ -419,6 +583,9 @@ export async function runNativeQueryIndex({
           totalIndexed: withheldColdCache ? 0 : totalIndexed,
           indexAge,
           indexMutationEpoch,
+          ...(result.unknownClosure === undefined
+            ? {}
+            : { unknownClosure: result.unknownClosure }),
           ...(!withheldColdCache && snapshot
             ? { snapshot: { ...snapshot } }
             : {}),
@@ -433,7 +600,9 @@ export async function runNativeQueryIndex({
             semantic,
             totalIndexed: withheldColdCache ? 0 : totalIndexed,
             indexAge,
-            ...publicIndexCoverage(withheldColdCache ? undefined : result.status.coverage),
+            ...publicIndexCoverage(
+              withheldColdCache ? undefined : result.status.coverage,
+            ),
             diagnostics: resultDiagnostics
               .filter((item) => allowed.has(item.filePath))
               .slice(0, 5)
@@ -461,18 +630,29 @@ export async function runNativeQueryIndex({
 }
 
 /** Counts are safe to share. Omitted paths may be outside the caller's view. */
-export function publicIndexCoverage(coverage: IndexStatus['coverage']): import('@codebuff/common/types/json').JSONObject {
+export function publicIndexCoverage(
+  coverage: IndexStatus['coverage'],
+): import('@codebuff/common/types/json').JSONObject {
   if (!coverage) return {}
   const { truncated, maxFiles, skippedFiles, watch } = coverage
-  return { coverage: {
-    truncated, maxFiles, skippedFiles, skippedPrefixes: [],
-    ...(watch ? { watch: {
-      active: watch.active,
-      complete: watch.complete,
-      watchedDirectories: watch.watchedDirectories,
-      uncoveredRootCount: watch.uncoveredRoots.length,
-    }} : {}),
-  }}
+  return {
+    coverage: {
+      truncated,
+      maxFiles,
+      skippedFiles,
+      skippedPrefixes: [],
+      ...(watch
+        ? {
+            watch: {
+              active: watch.active,
+              complete: watch.complete,
+              watchedDirectories: watch.watchedDirectories,
+              uncoveredRootCount: watch.uncoveredRoots.length,
+            },
+          }
+        : {}),
+    },
+  }
 }
 
 export function projectQueryIndexRow(

@@ -132,7 +132,11 @@ test.skipIf(!nativeBinary)(
       expect(await source.nativeClient?.()).toBe(client)
       expect(client.supportedCapabilities).toContain('submit_precise')
       const head = await client.getStatus()
-      const result = await client.submitPrecise({
+      const pin = await client.openGeneration()
+    expect(await client.cancel({ pinHandle: String(pin.pinHandle) })).toMatchObject({ releasedPin: true })
+    const secondPin = await client.openGeneration()
+    expect(await client.cancel({ pinHandle: String(secondPin.pinHandle) })).toMatchObject({ releasedPin: true })
+    const result = await client.submitPrecise({
         generation: Number(head.generation),
         sourceDigest: String(head.sourceDigest),
         producer: 'scip-typescript',

@@ -1,6 +1,8 @@
 const markers = {
   '--smoke-tree-sitter': 'tree-sitter smoke ok',
   '--smoke-code-map': 'code-map smoke ok',
+  '--smoke-intelligence':
+    '{"smoke":"repository intelligence ok","backend":"rust-sqlite"}',
   '--smoke-opentui': 'opentui smoke ok',
   '--smoke-bootscreen': 'openbuff bootscreen ok',
 } as const

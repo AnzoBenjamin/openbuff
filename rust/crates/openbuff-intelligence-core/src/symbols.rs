@@ -5,6 +5,7 @@ mod config;
 mod grammar;
 mod incremental;
 mod queries;
+pub mod workers;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -226,6 +227,72 @@ pub fn parse_cache_key(
         h.update(part.as_bytes());
     }
     format!("{:x}", h.finalize())
+}
+
+/// A path-independent cache object, computed without a publication transaction.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ParseCacheEntry {
+    key: String,
+    digest: String,
+    pub facts: ParsedFileFacts,
+}
+impl ParseCacheEntry {
+    pub fn for_path(&self, path: &str) -> ParsedFileFacts {
+        self.facts.clone().for_path(path)
+    }
+    pub fn install(&self, conn: &Connection, now_ms: i64) -> Result<(), String> {
+        conn.execute(
+            "INSERT OR REPLACE INTO parse_cache (cache_key,content_sha256,language,grammar_sha256,producer_version,parsed_json,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![self.key,self.digest,self.facts.language,self.facts.grammar_sha256,PRODUCER_STRUCTURAL_VERSION,
+                serde_json::to_string(&self.facts).map_err(|e|e.to_string())?,now_ms],
+        ).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+}
+pub fn lookup_file_cached(
+    conn: &Connection,
+    path: &str,
+    content: &str,
+    settings: &str,
+) -> Result<Option<ParseCacheEntry>, String> {
+    crate::control::checkpoint()?;
+    let language = detect_language(path);
+    let grammar = grammar_asset_sha256(dialect(path, language));
+    let digest = content_sha256(content.as_bytes());
+    let key = parse_cache_key(&digest, language, &grammar, settings);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT parsed_json FROM parse_cache WHERE cache_key=?1",
+            [&key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(raw
+        .and_then(|raw| serde_json::from_str::<ParsedFileFacts>(&raw).ok())
+        .filter(|f| {
+            f.language == language
+                && f.grammar_sha256 == grammar
+                && f.producer_version == PRODUCER_STRUCTURAL_VERSION
+        })
+        .map(|facts| ParseCacheEntry { key, digest, facts }))
+}
+pub fn compute_file(
+    conn: &Connection,
+    path: &str,
+    content: &str,
+    settings: &str,
+) -> Result<ParseCacheEntry, String> {
+    crate::control::checkpoint()?;
+    let language = detect_language(path);
+    let id = dialect(path, language);
+    let grammar = grammar_asset_sha256(id);
+    let digest = content_sha256(content.as_bytes());
+    let key = parse_cache_key(&digest, language, &grammar, settings);
+    let slot = incremental::for_file(conn, path, settings, &grammar);
+    let facts = parse(language, id, content, slot);
+    crate::control::checkpoint()?;
+    Ok(ParseCacheEntry { key, digest, facts })
 }
 
 /// Only store path-independent data. Apply ownership on both hits and misses.

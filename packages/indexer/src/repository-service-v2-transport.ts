@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import {
+  controlledRequest,
+  nativeRequestFields,
+  type NativeRequestControl,
+} from './request-control'
+import {
   hasRepositoryAuthorityBinding,
   isRepositoryAuthorityEndpoint,
   REPOSITORY_AUTHORITY_PROTOCOL,
@@ -26,6 +31,7 @@ interface FramedSocket {
     method: string,
     params: Fields,
     mutation?: boolean,
+    control?: NativeRequestControl,
   ): Promise<T>
   destroy(): void
 }
@@ -34,7 +40,12 @@ interface Connection {
   handle: string
   supportedCapabilities: string[]
   connected(): boolean
-  call(method: string, params: Fields, mutation: boolean): Promise<Fields>
+  call(
+    method: string,
+    params: Fields,
+    mutation: boolean,
+    control?: NativeRequestControl,
+  ): Promise<Fields>
   destroy(): void
 }
 
@@ -53,6 +64,7 @@ export interface NativeTransportOptions {
 const required = [
   'open_generation',
   'query',
+  'query_current',
   'read_evidence',
   'apply_mutations',
   'reconcile',
@@ -93,8 +105,8 @@ async function openStandalone(
       handle,
       supportedCapabilities,
       connected: socket.connected,
-      call: (method, params, mutation) =>
-        socket.call(2, method, { ...params, handle }, mutation),
+      call: (method, params, mutation, control) =>
+        socket.call(2, method, { ...params, handle }, mutation, control),
       destroy: socket.destroy,
     }
   } catch (error) {
@@ -196,7 +208,7 @@ function authorityConnector(
         handle: host,
         supportedCapabilities: capabilities,
         connected: () => client.connected,
-        async call(method, params, mutation) {
+        async call(method, params, mutation, control) {
           if (
             params.expectedEpoch !== undefined &&
             params.expectedEpoch !== record.epoch
@@ -206,12 +218,42 @@ function authorityConnector(
               'protocol',
             )
           }
-          const reply = await client.intelligenceV2({
+          const pending = client.intelligenceV2({
             method,
             params,
             epoch: record.epoch,
             scope,
             ticket: registration.ticket,
+          })
+          const reply = await controlledRequest(pending, control, () => {
+            // Authority request/reply streams are serialized. Cancellation
+            // uses an independently authenticated connection to the same
+            // authority; it cannot queue behind the request it cancels.
+            if (typeof params.requestId !== 'string') return
+            void RepositoryAuthorityClient.connect({
+              socketPath,
+              timeoutMs: 1_000,
+            })
+              .then(async ({ client: cancellation, record: current }) => {
+                try {
+                  if (
+                    current.epoch !== record.epoch ||
+                    current.repositoryId !== record.repositoryId ||
+                    current.namespace !== record.namespace
+                  )
+                    return
+                  await cancellation.intelligenceV2({
+                    method: 'cancel',
+                    params: { targetRequestId: params.requestId },
+                    epoch: record.epoch,
+                    scope,
+                    ticket: registration.ticket,
+                  })
+                } finally {
+                  cancellation.close()
+                }
+              })
+              .catch(() => {})
           })
           if (
             reply.epoch !== record.epoch ||
@@ -295,17 +337,33 @@ export async function openNativeTransport(options: NativeTransportOptions) {
     method: string,
     request: Fields = {},
     mutation = false,
+    control?: NativeRequestControl,
   ): Promise<T> {
+    control?.signal?.throwIfAborted()
     const operationId = mutation
       ? ((request.operationId as string | undefined) ?? randomUUID())
       : undefined
-    const params = mutation ? { ...request, operationId } : request
+    const execution = nativeRequestFields(control)
+    const params = {
+      ...request,
+      ...execution,
+      ...(mutation ? { operationId } : {}),
+    }
     for (let attempt = 0; ; attempt++) {
-      const connection = await connect()
+      const connection = await controlledRequest(connect(), control)
       try {
         rpcCalls++
-        return (await connection.call(method, params, mutation)) as T
+        return (await connection.call(method, params, mutation, control)) as T
       } catch (error) {
+        if (
+          control?.signal?.aborted ||
+          (error instanceof Error &&
+            ['AbortError', 'TimeoutError'].includes(error.name))
+        ) {
+          // A timed out waiter must neither replay a publication nor discard
+          // the socket shared with unrelated requests.
+          throw error
+        }
         const expired =
           !bound &&
           error instanceof RepositoryServiceError &&
@@ -343,7 +401,9 @@ export async function openNativeTransport(options: NativeTransportOptions) {
     // Bound handles are shared by all clients of the authority. Releasing
     // one here would discard other callers' overlays.
     if (!bound && release && connection.connected()) {
-      await connection.call('release', {}, false).catch(() => {})
+      await connection
+        .call('release', {}, false, { deadlineMs: Date.now() + 1_000 })
+        .catch(() => {})
     }
     drop(connection)
   }

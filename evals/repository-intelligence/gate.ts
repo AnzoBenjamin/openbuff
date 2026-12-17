@@ -7,7 +7,11 @@ import { incidentSuiteId, verifyIncidentInventory } from './incident-inventory'
 import { readBrokerPublicKey, verifyLivePairedBundle } from './gate-live'
 import { validateBenchmark } from './paired-benchmark'
 import { evaluatePairedExperiment } from './paired-statistics'
-import { replayTraining, verifyBenchmarkTraining, type MeasuredTraining } from './training-replay'
+import {
+  replayTraining,
+  verifyBenchmarkTraining,
+  type MeasuredTraining,
+} from './training-replay'
 import {
   PairedAttemptResultSchema,
   computeBundleChecksum,
@@ -30,6 +34,7 @@ export interface GateValidationOptions {
   requiredKinds?: ReadonlyArray<IntelligenceRunBundle['kind']>
   allowDryRun?: boolean
   expectedCommit?: string
+  expectedDirtyTreeDigest?: string
   /** Operator-supplied Ed25519 SPKI. Never read from the trial payload. */
   brokerPublicKeyPem?: string
 }
@@ -66,7 +71,12 @@ function commitsMatch(a: string, b: string): boolean {
 function validateKindPayloadThresholds(
   bundle: IntelligenceRunBundle,
   errors: string[],
-  policy: { release: boolean; strictBenchmark: boolean; allowDryRun: boolean; brokerPublicKeyPem?: string },
+  policy: {
+    release: boolean
+    strictBenchmark: boolean
+    allowDryRun: boolean
+    brokerPublicKeyPem?: string
+  },
   training?: MeasuredTraining,
 ): void {
   if (bundle.kind === 'contracts') {
@@ -115,9 +125,16 @@ function validateKindPayloadThresholds(
     if (policy.release || bundle.payload.profile === 'qualification' || 'review' in bundle.payload || 'holdoutSha256' in pins) {
       try {
         if (!training || !policy.brokerPublicKeyPem) throw new Error()
-        verifyHoldout(bundle.payload, policy.brokerPublicKeyPem, bundle, training)
+        verifyHoldout(
+          bundle.payload,
+          policy.brokerPublicKeyPem,
+          bundle,
+          training,
+        )
       } catch {
-        errors.push('Missing or invalid signed benchmark holdout or mismatched labels')
+        errors.push(
+          'Missing or invalid signed benchmark holdout or mismatched labels',
+        )
       }
     }
     if (training || 'trainingChecksum' in pins || 'rankerChecksum' in pins) {
@@ -125,7 +142,9 @@ function validateKindPayloadThresholds(
         if (!training) throw new Error()
         verifyBenchmarkTraining(training, bundle.payload)
       } catch {
-        errors.push('Missing or mismatched benchmark training evidence or overlapping data')
+        errors.push(
+          'Missing or mismatched benchmark training evidence or overlapping data',
+        )
       }
     }
     validateBenchmark(bundle, policy.strictBenchmark, errors)
@@ -133,20 +152,26 @@ function validateKindPayloadThresholds(
     const { mode, summary, attempts } = bundle.payload
     if (mode === 'live-paired-broker-v1') {
       if (!policy.brokerPublicKeyPem) {
-        errors.push('Live paired evidence requires an independent --broker-public-key')
+        errors.push(
+          'Live paired evidence requires an independent --broker-public-key',
+        )
         return
       }
       try {
         verifyLivePairedBundle(bundle, policy.brokerPublicKeyPem, training)
       } catch {
         // Validation errors can include untrusted receipt fields or key material.
-        errors.push('Live paired broker evidence failed verification or statistical replay')
+        errors.push(
+          'Live paired broker evidence failed verification or statistical replay',
+        )
       }
       return
     }
     const offline = mode === 'recorded-attempts' || mode === 'offline-fixture-simulation'
     if (!policy.allowDryRun || bundle.dryRun !== true || !offline) {
-      errors.push(`paired bundle has no verified live evidence (${offline ? mode : 'unsupported mode'})`)
+      errors.push(
+        `paired bundle has no verified live evidence (${offline ? mode : 'unsupported mode'})`,
+      )
       return
     }
     const rows = PairedAttemptResultSchema.array().min(1).parse(attempts)
@@ -181,7 +206,14 @@ export function validateBundles(
     brokerPublicKeyPem: options?.brokerPublicKeyPem,
   }
   const errors: string[] = []
-  if (!requiredKinds.length || new Set(requiredKinds).size !== requiredKinds.length) {
+  if (release && !options?.brokerPublicKeyPem)
+    errors.push(
+      'Release qualification requires an independent --broker-public-key',
+    )
+  if (
+    !requiredKinds.length ||
+    new Set(requiredKinds).size !== requiredKinds.length
+  ) {
     errors.push('Expected a non-empty set of distinct bundle kinds')
   }
   const bundles: IntelligenceRunBundle[] = []
@@ -206,7 +238,9 @@ export function validateBundles(
       }
       const parsed = IntelligenceRunBundleSchema.parse(raw)
       if (!isDeepStrictEqual(raw, parsed)) {
-        errors.push(`Unexpected ${parsed.kind} bundle fields or missing clock source`)
+        errors.push(
+          `Unexpected ${parsed.kind} bundle fields or missing clock source`,
+        )
         continue
       }
       const expectedChecksum = computeBundleChecksum(
@@ -257,9 +291,13 @@ export function validateBundles(
     try {
       training = replayTraining(trainers[0], policy.brokerPublicKeyPem)
       if (release && !training)
-        errors.push('train bundle missing measured development pairs or using simulated evidence')
+        errors.push(
+          'train bundle missing measured development pairs or using simulated evidence',
+        )
     } catch {
-      errors.push('train bundle failed signed development verification or replay')
+      errors.push(
+        'train bundle failed signed development verification or replay',
+      )
     }
   }
   for (const bundle of bundles) {
@@ -281,7 +319,14 @@ export function validateBundles(
   const seenContractPlatforms = new Set<string>()
   for (const b of bundles) {
     if (b.kind !== 'contracts') continue
-    const key = `${b.platform}/${b.arch}`
+    const candidateTarget = (
+      b.payload.releaseCandidate as { target?: unknown } | undefined
+    )?.target
+    const legacy =
+      b.platform === 'darwin' &&
+      ['x64', 'arm64'].includes(b.arch) &&
+      candidateTarget === `darwin-${b.arch}-legacy`
+    const key = `${b.platform}/${b.arch}${legacy ? '/legacy' : ''}`
     if (seenContractPlatforms.has(key)) {
       errors.push(`Duplicate contracts bundle for platform: ${key}`)
     } else {
@@ -335,12 +380,25 @@ export function validateBundles(
     }
   }
 
+  if (options?.expectedDirtyTreeDigest) {
+    for (const b of bundles) {
+      if (b.dirtyTreeDigest !== options.expectedDirtyTreeDigest)
+        errors.push(
+          `Expected source dirty tree digest ${options.expectedDirtyTreeDigest}, got ${b.dirtyTreeDigest} in ${b.kind}`,
+        )
+    }
+  }
+
   let dirtyTreeMismatch = false
   if (bundles.length > 1) {
-    const dirtyDigests = new Set(bundles.map((b) => b.dirtyTreeDigest ?? 'missing'))
+    const dirtyDigests = new Set(
+      bundles.map((b) => b.dirtyTreeDigest ?? 'missing'),
+    )
     if (dirtyDigests.size > 1) {
       dirtyTreeMismatch = true
-      errors.push(`Dirty tree digest mismatch across bundles: ${[...dirtyDigests].join(', ')}`)
+      errors.push(
+        `Dirty tree digest mismatch across bundles: ${[...dirtyDigests].join(', ')}`,
+      )
     }
   }
 
@@ -500,7 +558,10 @@ export function parseGateCliArgs(args: string[]): {
     allowDryRun,
     expectedCommit,
     ...(brokerKeyPath && {
-      brokerPublicKeyPem: readBrokerPublicKey(brokerKeyPath, [outDir, ...bundlePaths.map((p) => path.dirname(p))]),
+      brokerPublicKeyPem: readBrokerPublicKey(brokerKeyPath, [
+        outDir,
+        ...bundlePaths.map((p) => path.dirname(p)),
+      ]),
     }),
   }
 }
@@ -525,7 +586,9 @@ if (import.meta.main) {
       process.exit(1)
     }
   } catch (err) {
-    console.error(`[intelligence:gate] ${err instanceof Error ? err.message : String(err)}`)
+    console.error(
+      `[intelligence:gate] ${err instanceof Error ? err.message : String(err)}`,
+    )
     process.exit(1)
   }
 }

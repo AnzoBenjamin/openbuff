@@ -3,10 +3,13 @@
 //! and `openbuff-native`.
 
 mod graph;
+mod imports;
 mod pending;
 mod precise;
+pub(crate) mod readers;
 #[cfg(test)]
 mod recovery_tests;
+mod staging;
 mod vectors;
 mod view;
 
@@ -22,14 +25,15 @@ use crate::lexical::{
 use crate::overlay::{EditorBufferDraft, EditorOverlayAdmission, WatchEventKind, WorkspaceOverlay};
 use crate::publication::{
     collect_unreachable_objects, ensure_publication_schema, publish_in_transaction,
-    read_head_manifest, recover_worktree, write_synced_artifact, FileCoverage, GenerationManifest,
-    ReaderPinRegistry, VectorCoverageSummary,
+    query_state_needs_rebuild, read_head_manifest, read_publication_head_manifest,
+    recover_worktree, write_synced_artifact, FileCoverage, GenerationManifest, ReaderPinRegistry,
+    VectorCoverageSummary,
 };
 use crate::rank::{rank_candidates, ChannelCandidate, LinearRankerModel};
 use crate::ranking::FusionWeights;
 use crate::symbols::{
-    content_sha256, ensure_symbols_schema, package_of_path, parse_file_cached, ParsedFileFacts,
-    StableSymbolKey, PRODUCER_STRUCTURAL_VERSION,
+    content_sha256, ensure_symbols_schema, package_of_path, ParsedFileFacts, StableSymbolKey,
+    PRODUCER_STRUCTURAL_VERSION,
 };
 use crate::watch::{IgnoreMatcher, NativeWorkspaceWatcher};
 use graph::ImportIndex;
@@ -126,8 +130,8 @@ struct WorktreeRuntime {
     overlay: WorkspaceOverlay,
     overlay_synced: bool,
     pending_watch: pending::PendingWatch,
-    graph: DependencyGraph,
-    imports: ImportIndex,
+    graph: std::sync::Arc<DependencyGraph>,
+    imports: std::sync::Arc<ImportIndex>,
     watcher: Option<NativeWorkspaceWatcher>,
     cached_matcher: Option<(MatcherStamp, IgnoreMatcher)>,
     file_excludes: Vec<String>,
@@ -159,6 +163,10 @@ pub struct IntelligenceEngine {
     next_handle_seq: u64,
     restart_count: u64,
     dropped_work: u64,
+    parser_pool: std::sync::Arc<crate::symbols::workers::ParserPool>,
+    reader_activity: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    reader_snapshot: bool,
+    captured_watch_coverage: Option<Value>,
     shutdown_flag: bool,
 }
 
@@ -239,6 +247,10 @@ impl IntelligenceEngine {
             next_handle_seq: 0,
             restart_count: restart_count as u64,
             dropped_work: 0,
+            parser_pool: std::sync::Arc::new(crate::symbols::workers::ParserPool::default()),
+            reader_activity: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reader_snapshot: false,
+            captured_watch_coverage: None,
             shutdown_flag: false,
         })
     }
@@ -310,7 +322,7 @@ impl IntelligenceEngine {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if root.is_none() {
+        if root.is_none() && !self.reader_snapshot {
             self.conn
                 .execute(
                     "INSERT OR IGNORE INTO worktree_roots VALUES (?1,?2,?3)",
@@ -319,7 +331,7 @@ impl IntelligenceEngine {
                 .map_err(|e| e.to_string())?;
         }
         if root.as_ref().is_some_and(|r| *r != h.canonical_root)
-            || (root.is_none() && self.conn.changes() == 0)
+            || (root.is_none() && !self.reader_snapshot && self.conn.changes() == 0)
         {
             return Err("Root mismatch for bound worktree".into());
         }
@@ -329,11 +341,36 @@ impl IntelligenceEngine {
 
     /// Executes a scoped v2 IPC method.
     pub fn dispatch_v2(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let context = crate::control::current()
+            .map_or_else(|| crate::control::RequestContext::from_params(&params), Ok)?;
+        context.check()?;
+        let _guard = context.enter();
+        crate::control::sqlite_progress(&mut self.conn, &context)?;
+        let result = self.dispatch_v2_inner(method, params);
+        let cleared = crate::control::clear_sqlite_progress(&mut self.conn);
+        if result.is_err() {
+            context.check()?;
+        }
+        cleared?;
+        result
+    }
+
+    fn dispatch_v2_inner(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "open_generation" => self.op_open_generation(&params),
             "submit_precise" => self.op_precise(&params),
             "embedding_inputs" | "submit_vectors" => self.op_vectors(method, &params),
             "query" => self.op_query(&params),
+            "query_current" => {
+                // Selection and retrieval are one engine operation. A competing
+                // source view must not replace its policy between these steps.
+                let barrier = self.op_reconcile(&params)?;
+                if barrier["state"] != "completed" || barrier["committed"] == false {
+                    return Err("Source query could not reach its reconciliation barrier".into());
+                }
+                let query = self.op_query(&params)?;
+                Ok(json!({"barrier": barrier, "query": query}))
+            }
             "lookup_files" => {
                 let mut lookup = params;
                 if let Some(fields) = lookup.as_object_mut() {
@@ -570,7 +607,7 @@ impl IntelligenceEngine {
         let generation =
             read_head_manifest(&tx, &h.repository_id, &h.worktree_id)?.map_or(0, |m| m.generation);
         request.persist(&tx, &result, generation, last_seq)?;
-        tx.commit().map_err(|e| e.to_string())?;
+        crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))?;
         wt.overlay = overlay;
         self.dropped_work += collapsed as u64;
 
@@ -664,22 +701,26 @@ impl IntelligenceEngine {
             )?;
         }
         let health = wt.watcher.as_ref().unwrap().health();
+        // This transaction is a read snapshot only. Filesystem walks, hashing
+        // and parser batches cannot hold a SQLite publication lock.
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         if let Some(result) = request.replay(&tx)? {
             return Ok(result);
         }
-        let head = read_head_manifest(&tx, &h.repository_id, &h.worktree_id)?;
+        let rebuilding = query_state_needs_rebuild(&tx, &h.repository_id, &h.worktree_id)?;
+        let head = read_publication_head_manifest(&tx, &h.repository_id, &h.worktree_id)?;
         let curr_gen = head.as_ref().map(|m| m.generation).unwrap_or(0);
+        let query_head = if rebuilding { None } else { head.as_ref() };
         ensure_worktree_hydrated(
             &tx,
             &h.repository_id,
             &h.worktree_id,
             wt,
             &self.objects_dir,
-            head.as_ref(),
+            query_head,
         )?;
         let (committed_cursor, unconsumed) =
             read_unconsumed_events(&tx, &h.repository_id, &h.worktree_id, 50_000)?;
@@ -701,7 +742,8 @@ impl IntelligenceEngine {
         let rebuild_lexical = head.as_ref().is_some_and(|m| {
             m.producer_hashes.get("lexical").map(String::as_str) != Some(LEXICAL_PRODUCER)
         });
-        let full_scan = rebuild_chunks
+        let full_scan = rebuilding
+            || rebuild_chunks
             || rebuild_facts
             || rebuild_lexical
             || curr_gen == 0
@@ -729,12 +771,11 @@ impl IntelligenceEngine {
                 "retrievalDigest": head.as_ref().map(|m| &m.retrieval_digest),
                 "overlayRevision": wt.overlay.current_revision(),
             });
-            // An SDK query barrier has no durable outcome when it didn't publish.
-            // Explicit reconciliation IDs and all publications retain their receipts.
-            if params["queryBarrier"] != true {
-                request.persist(&tx, &result, curr_gen, committed_cursor)?;
-            }
             tx.commit().map_err(|e| e.to_string())?;
+            crate::control::checkpoint()?;
+            if params["queryBarrier"] != true {
+                request.persist_connection(&self.conn, &result, curr_gen, committed_cursor)?;
+            }
             return Ok(result);
         }
 
@@ -825,184 +866,46 @@ impl IntelligenceEngine {
                 .unwrap_or(max_seq);
         }
 
-        let mut files_hashed = 0usize;
-        let mut files_parsed = 0usize;
-        let mut changed_for_closure = Vec::new();
-        let mut imports = BTreeMap::new();
-        #[cfg(all(unix, any(test, target_os = "macos")))]
-        let mut published_stamps: Vec<(String, crate::watch::StartupStamp)> = Vec::new();
-        // 2. Process modified / discovered files incrementally
-        for rel_path in &candidate_paths {
-            if matcher.is_excluded(rel_path) {
-                deleted_paths.insert(rel_path.clone());
-                continue;
-            }
-            let abs_path = checked_path(&root_path, rel_path)?;
-            let meta = match std::fs::symlink_metadata(&abs_path) {
-                Ok(m) if m.is_file() && eligible_size(rel_path, m.len()) => m,
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-                _ => {
-                    deleted_paths.insert(rel_path.clone());
-                    continue;
-                }
-            };
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            let byte_len = meta.len() as i64;
-
-            let prev_meta: Option<(i64, i64, String)> = tx
-                .query_row(
-                    "SELECT byte_len, mtime_ns, content_sha256 FROM worktree_files
-                     WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
-                    params![h.repository_id, h.worktree_id, rel_path],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            let bytes = std::fs::read(&abs_path).map_err(|e| e.to_string())?;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                deleted_paths.insert(rel_path.clone());
-                continue;
-            };
-            files_hashed += 1;
-            wt.hashed_files_count += 1;
-            #[cfg(all(unix, any(test, target_os = "macos")))]
-            published_stamps.push((
-                rel_path.clone(),
-                crate::watch::StartupStamp::from_metadata(&meta),
-            ));
-            let digest = content_sha256(&bytes);
-
-            if let Some((_, prev_mtime, ref prev_sha)) = prev_meta {
-                if prev_sha == &digest && !rebuild_facts {
-                    // The import index was hydrated at this transaction's head.
-                    // Only producer upgrades need the unchanged file's full facts.
-                    if rebuild_lexical || rebuild_chunks {
-                        let json: String = tx.query_row("SELECT parsed_json FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2 AND path=?3", params![h.repository_id, h.worktree_id, rel_path], |r| r.get(0)).map_err(|e| e.to_string())?;
-                        let facts = serde_json::from_str::<ParsedFileFacts>(&json)
-                            .map_err(|e| e.to_string())?;
-                        if rebuild_lexical {
-                            index_parsed_file(
-                                &tx,
-                                &h.repository_id,
-                                &h.worktree_id,
-                                rel_path,
-                                text,
-                                &facts,
-                            )?;
-                        }
-                        if rebuild_chunks {
-                            vectors::inventory(&tx, &h, rel_path, &digest, text, &facts)
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    if prev_mtime != mtime_ns {
-                        tx.execute(
-                            "UPDATE worktree_files SET mtime_ns=?1 WHERE repository_id=?2 AND worktree_id=?3 AND path=?4",
-                            params![mtime_ns, h.repository_id, h.worktree_id, rel_path],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    continue;
-                }
-            }
-
-            let (facts, cache_hit) = parse_file_cached(&tx, rel_path, text, &policy_hash, now)?;
-            if !cache_hit {
-                files_parsed += 1;
-                wt.parse_attempts += 1;
-            }
-            changed_for_closure.push(rel_path.clone());
-
-            let parsed_json = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
-            tx
-                .execute(
-                    "INSERT INTO worktree_files (
-                       repository_id, worktree_id, path, language, content_sha256, byte_len, mtime_ns, parsed_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(repository_id, worktree_id, path) DO UPDATE SET
-                       language=excluded.language,
-                       content_sha256=excluded.content_sha256,
-                       byte_len=excluded.byte_len,
-                       mtime_ns=excluded.mtime_ns,
-                       parsed_json=excluded.parsed_json",
-                    params![
-                        h.repository_id,
-                        h.worktree_id,
-                        rel_path,
-                        facts.language,
-                        digest,
-                        byte_len,
-                        mtime_ns,
-                        parsed_json
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-
-            // Refresh symbol occurrences for this file
-            tx
-                .execute(
-                    "DELETE FROM symbol_occurrences WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
-                    params![h.repository_id, h.worktree_id, rel_path],
-                )
-                .map_err(|e| e.to_string())?;
-            let pkg = package_of_path(rel_path);
-            // Disambiguate only repeated declarations with identical signatures.
-            // Inserting a different declaration must not renumber later symbols.
-            let mut symbol_disambiguators = BTreeMap::new();
-            for sym in &facts.symbols {
-                let identity = (&sym.qualified_owner, &sym.kind, &sym.name, &sym.signature);
-                let next = symbol_disambiguators.entry(identity).or_insert(0u32);
-                let disambiguator = *next;
-                *next = next.saturating_add(1);
-                let sk = StableSymbolKey {
-                    repository_id: h.repository_id.clone(),
-                    language: facts.language.clone(),
-                    package: pkg.clone(),
-                    qualified_owner: sym.qualified_owner.clone(),
-                    normalized_signature: format!("{}:{}:{}", sym.kind, sym.name, sym.signature),
-                    disambiguator,
-                };
-                tx.execute(
-                    "INSERT OR REPLACE INTO symbol_occurrences (
-                           repository_id, worktree_id, stable_key, symbol_name, kind, path,
-                           content_digest, start_line, end_line, producer, confidence
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        h.repository_id,
-                        h.worktree_id,
-                        sk.canonical_id(),
-                        sym.name,
-                        sym.kind,
-                        rel_path,
-                        digest,
-                        sym.start_line as i64,
-                        sym.end_line as i64,
-                        PRODUCER_STRUCTURAL_VERSION,
-                        0.95_f64
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-
-            index_parsed_file(
-                &tx,
-                &h.repository_id,
-                &h.worktree_id,
-                rel_path,
-                text,
-                &facts,
-            )?;
-
-            vectors::inventory(&tx, &h, rel_path, &digest, text, &facts)
-                .map_err(|e| e.to_string())?;
-            imports.insert(rel_path.clone(), facts.imports);
+        let staging = staging::Staging::prepare(
+            &tx,
+            &self.parser_pool,
+            &self.state_dir,
+            &root_path,
+            &h,
+            &matcher,
+            &candidate_paths,
+            &mut deleted_paths,
+            &policy_hash,
+            rebuild_facts,
+            rebuild_lexical,
+            rebuild_chunks,
+        )?;
+        let files_hashed = staging.hashed;
+        let files_parsed = staging.parsed;
+        wt.hashed_files_count += files_hashed as u64;
+        wt.parse_attempts += files_parsed as u64;
+        let mut changed_for_closure = staging.changed.clone();
+        tx.commit().map_err(|e| e.to_string())?;
+        crate::control::checkpoint()?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        // Acquire the write fence only after staging. A different publisher
+        // invalidates this batch rather than allowing a stale graph install.
+        tx.execute(
+            "UPDATE engine_counters SET value=value WHERE key='restarts'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(result) = request.replay(&tx)? {
+            return Ok(result);
         }
+        let fenced_head = read_publication_head_manifest(&tx, &h.repository_id, &h.worktree_id)?;
+        if fenced_head.as_ref().map_or(0, |m| m.generation) != curr_gen {
+            return Err("Reconciliation publication CAS conflict".into());
+        }
+        let imports = staging.install(&tx, &h, now, rebuild_lexical, rebuild_chunks)?;
         // 1. Apply deletions
         for del in &deleted_paths {
             tx.execute(
@@ -1026,7 +929,7 @@ impl IntelligenceEngine {
         let (precise_sha, precise_edges) = precise::reconcile(
             &tx,
             &self.objects_dir,
-            head.as_ref(),
+            query_head,
             &invalidated_dependents,
             now,
         )?;
@@ -1126,19 +1029,23 @@ impl IntelligenceEngine {
                 pub_outcome.generation,
                 pub_outcome.journal_cursor,
             )?;
-            tx.commit().map_err(|e| e.to_string())?;
+            crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))?;
             #[cfg(all(unix, any(test, target_os = "macos")))]
             if let Some(watcher) = wt.watcher.as_mut() {
-                watcher.acknowledge_published_files(&published_stamps);
+                watcher.acknowledge_published_files(&staging.stamps);
             }
             if invalidated_dependents.len() > 16 || files_parsed > 16 {
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = optimize_lexical(&self.conn);
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
-            wt.imports.update(&mut wt.graph, imports, &deleted_paths);
+            std::sync::Arc::make_mut(&mut wt.imports).update(
+                std::sync::Arc::make_mut(&mut wt.graph),
+                imports,
+                &deleted_paths,
+            );
             if let Some(edges) = precise_edges {
-                precise::install(&mut wt.graph, edges);
+                precise::install(std::sync::Arc::make_mut(&mut wt.graph), edges);
             }
             wt.hydrated = true;
             wt.parsed_files_count += files_parsed as u64;
@@ -1150,7 +1057,14 @@ impl IntelligenceEngine {
             for (path, _) in remaining {
                 wt.overlay.add_gap(&path);
             }
-            let _ = collect_unreachable_objects(&mut self.conn, &self.objects_dir, &self.pins, now);
+            if self
+                .reader_activity
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                let _ =
+                    collect_unreachable_objects(&mut self.conn, &self.objects_dir, &self.pins, now);
+            }
         } else if pub_outcome.committed && pub_outcome.idempotent_replay {
             tx.commit().map_err(|e| e.to_string())?;
         } else {
@@ -1212,10 +1126,15 @@ impl IntelligenceEngine {
         }
         let hybrid = matches!(mode, "search" | "explain") && !params["queryVector"].is_null();
         // Bind each channel, file lookup and response identity to one SQLite snapshot.
-        let _snapshot = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
+        let _snapshot = if self.conn.is_autocommit() {
+            Some(
+                self.conn
+                    .unchecked_transaction()
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
         let head = read_head_manifest(&self.conn, &h.repository_id, &h.worktree_id)?;
         let generation = head.as_ref().map(|m| m.generation).unwrap_or(0);
 
@@ -1224,8 +1143,18 @@ impl IntelligenceEngine {
             .entry((h.repository_id.clone(), h.worktree_id.clone()))
             .or_default();
         wt.vector_requests += u64::from(hybrid);
-        let matcher = wt.observe_watch(&h);
-        wt.sync_overlay(&self.conn, &h, &matcher)?;
+        let matcher = if self.reader_snapshot {
+            wt.cached_matcher
+                .as_ref()
+                .ok_or("Missing captured reader policy")?
+                .1
+                .clone()
+        } else {
+            wt.observe_watch(&h)
+        };
+        if !self.reader_snapshot {
+            wt.sync_overlay(&self.conn, &h, &matcher)?;
+        }
         if mode != "lookup_files" && mode != "commands" {
             ensure_worktree_hydrated(
                 &self.conn,
@@ -1240,7 +1169,8 @@ impl IntelligenceEngine {
         let unresolved_gaps = wt.unresolved_gaps(head.as_ref(), &matcher);
         let cursor = head.as_ref().map_or(0, |m| m.journal_cursor);
         let overlay_revision = view.overlay_revision;
-        let has_uncertainty = generation == 0
+        let has_uncertainty = params["_stagingRead"] == true
+            || generation == 0
             || !unresolved_gaps.is_empty()
             || head
                 .as_ref()
@@ -1266,6 +1196,7 @@ impl IntelligenceEngine {
         };
 
         let response = |mut body: Value| {
+            crate::control::checkpoint()?;
             let metadata = json!({
                 "state": "completed", "mode": mode, "generation": generation,
                 "sourceDigest": source_digest, "publishedAtMs": published_at_ms,
@@ -1274,9 +1205,20 @@ impl IntelligenceEngine {
                 "overlayRevision": overlay_revision, "cursor": cursor,
                 "uncertainty": has_uncertainty, "unresolvedGaps": unresolved_gaps,
                 "coverage": head.as_ref().and_then(|m| m.coverage.as_ref()),
-                "watchCoverage": wt.watcher.as_ref().map(NativeWorkspaceWatcher::coverage),
+                "watchCoverage": self.captured_watch_coverage.clone().or_else(|| wt.watcher.as_ref().map(|w| json!(w.coverage()))),
                 "producerVersions": head.as_ref().map(|m| &m.producer_hashes),
             });
+            if let Some(paths) = params.get("focusPaths") {
+                let paths = paths.as_array().ok_or("focusPaths must be an array")?;
+                if paths.len() > 4096 {
+                    return Err("Source focus path budget exceeded".into());
+                }
+                let mut focus = Vec::new();
+                for page in paths.chunks(64) {
+                    focus.extend(view.lookup_files(&Value::Array(page.to_vec()))?);
+                }
+                body["focusFiles"] = Value::Array(focus);
+            }
             if let Some(total) = total_indexed {
                 body["totalIndexed"] = json!(total);
             }
@@ -1300,6 +1242,11 @@ impl IntelligenceEngine {
                 .collect(),
         );
 
+        let graph_incomplete = matches!(mode, "path" | "references" | "neighbors")
+            && wt
+                .imports
+                .paths()
+                .any(|path| view.eligible(path) && graph.has_unknown_closure(path));
         // Exact `path` mode
         if mode == "path" {
             let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -1309,7 +1256,7 @@ impl IntelligenceEngine {
             } else {
                 None
             };
-            return response(json!({ "path": sp }));
+            return response(json!({ "path": sp, "unknownClosure": graph_incomplete }));
         }
 
         // Exact `neighbors` mode
@@ -1355,12 +1302,10 @@ impl IntelligenceEngine {
             .or_else(|| params.get("to").and_then(Value::as_str))
             .unwrap_or("");
         if mode == "references" && !ref_target.is_empty() {
-            return response(view.references(
-                &graph,
-                &[ref_target.to_owned()],
-                limit,
-                has_uncertainty,
-            )?);
+            let mut references =
+                view.references(&graph, &[ref_target.to_owned()], limit, has_uncertainty)?;
+            references["unknownClosure"] = json!(graph_incomplete);
+            return response(references);
         }
         let effective_query = if query_str.trim().is_empty() && !ref_target.is_empty() {
             ref_target
@@ -1666,7 +1611,9 @@ impl IntelligenceEngine {
                 &sym_cands
             };
             let targets: Vec<_> = seeds.iter().take(5).map(|c| c.path.clone()).collect();
-            return response(view.references(&graph, &targets, limit, has_uncertainty)?);
+            let mut references = view.references(&graph, &targets, limit, has_uncertainty)?;
+            references["unknownClosure"] = json!(graph_incomplete);
+            return response(references);
         }
 
         let mut grp_cands = Vec::new();
@@ -2027,6 +1974,8 @@ impl IntelligenceEngine {
                 || !unresolved_gaps.is_empty() || wt.overlay_revision() != wt.overlay.committed_cursor(),
             "unresolvedGaps": unresolved_gaps,
             "metrics": {
+                "parserWorkers": self.parser_pool.limit(),
+                "parserPeakConcurrency": self.parser_pool.peak(),
                 "droppedWork": self.dropped_work,
                 "fdCount": fd_count,
                 "restartCount": self.restart_count,
@@ -2182,6 +2131,8 @@ fn ensure_worktree_hydrated(
     #[derive(Deserialize)]
     struct ImportFacts {
         imports: Vec<String>,
+        #[serde(rename = "graphImports")]
+        graph_imports: Option<Vec<String>>,
     }
     let mut rows = stmt
         .query(params![repository_id, worktree_id])
@@ -2190,7 +2141,7 @@ fn ensure_worktree_hydrated(
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let path = row.get(0).map_err(|e| e.to_string())?;
         let facts: ImportFacts = view::read_facts(row)?;
-        file_imports.insert(path, facts.imports);
+        file_imports.insert(path, facts.graph_imports.unwrap_or(facts.imports));
     }
     // Install both layers together. A failed compiler restore must leave the
     // preceding graph and its generation in sync.
@@ -2198,8 +2149,8 @@ fn ensure_worktree_hydrated(
     let mut graph = DependencyGraph::new();
     imports.update(&mut graph, file_imports, &BTreeSet::new());
     precise::hydrate(objects_dir, head, &mut graph)?;
-    wt.imports = imports;
-    wt.graph = graph;
+    wt.imports = std::sync::Arc::new(imports);
+    wt.graph = std::sync::Arc::new(graph);
     wt.graph_generation = generation;
     wt.hydrated = true;
     if head.is_some() {
@@ -2284,7 +2235,15 @@ impl<'a> RequestReceipt<'a> {
             });
         };
         let mut payload = params.clone();
-        payload.as_object_mut().unwrap().remove("handle");
+        for field in [
+            "handle",
+            "requestId",
+            "_requestId",
+            "deadlineMs",
+            "ownerTicket",
+        ] {
+            payload.as_object_mut().unwrap().remove(field);
+        }
         let identity = serde_json::to_vec(&(
             method,
             &h.canonical_root,
@@ -2321,6 +2280,18 @@ impl<'a> RequestReceipt<'a> {
         serde_json::from_str(&result)
             .map(Some)
             .map_err(|e| e.to_string())
+    }
+
+    fn persist_connection(
+        &self,
+        conn: &Connection,
+        result: &Value,
+        generation: i64,
+        cursor: u64,
+    ) -> Result<(), String> {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.persist(&tx, result, generation, cursor)?;
+        crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))
     }
 
     fn persist(
@@ -2441,6 +2412,7 @@ pub(crate) fn walk_eligible_files(
     let canon = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut stack = vec![canon.clone()];
     while let Some(dir) = stack.pop() {
+        crate::control::checkpoint()?;
         let rd = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
         for entry in rd {
             let p = entry.map_err(|e| e.to_string())?.path();
@@ -2502,63 +2474,6 @@ pub(crate) fn walk_eligible_files(
         truncated: skipped_files > 0,
     };
     Ok((selected, coverage))
-}
-
-fn import_candidates(from_path: &str, specifiers: &[String]) -> Vec<Vec<String>> {
-    let parent = from_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-    let mut probes = Vec::new();
-    'specifier: for spec in specifiers {
-        if !spec.starts_with('.') {
-            continue;
-        }
-        let mut parts: Vec<&str> = if parent.is_empty() {
-            Vec::new()
-        } else {
-            parent.split('/').collect()
-        };
-        for seg in spec.split('/') {
-            match seg {
-                "." | "" => {}
-                ".." => {
-                    if parts.pop().is_none() {
-                        continue 'specifier;
-                    }
-                }
-                other => parts.push(other),
-            }
-        }
-        let base = parts.join("/");
-        let mut candidates = vec![base.clone()];
-        // TypeScript ESM imports commonly reference `./foo.js` / `./foo.mjs` / `./foo.jsx` for `.ts` / `.mts` / `.tsx` sources
-        if let Some(stem) = base.strip_suffix(".js") {
-            candidates.push(format!("{stem}.ts"));
-            candidates.push(format!("{stem}.tsx"));
-            candidates.push(format!("{stem}.d.ts"));
-        } else if let Some(stem) = base.strip_suffix(".jsx") {
-            candidates.push(format!("{stem}.tsx"));
-            candidates.push(format!("{stem}.ts"));
-        } else if let Some(stem) = base.strip_suffix(".mjs") {
-            candidates.push(format!("{stem}.mts"));
-            candidates.push(format!("{stem}.ts"));
-        } else if let Some(stem) = base.strip_suffix(".cjs") {
-            candidates.push(format!("{stem}.cts"));
-            candidates.push(format!("{stem}.ts"));
-        }
-        candidates.extend([
-            format!("{base}.ts"),
-            format!("{base}.tsx"),
-            format!("{base}.js"),
-            format!("{base}.jsx"),
-            format!("{base}.rs"),
-            format!("{base}.py"),
-            format!("{base}/index.ts"),
-            format!("{base}/index.tsx"),
-            format!("{base}/index.js"),
-            format!("{base}/mod.rs"),
-        ]);
-        probes.push(candidates);
-    }
-    probes
 }
 
 fn compute_worktree_source_digest(

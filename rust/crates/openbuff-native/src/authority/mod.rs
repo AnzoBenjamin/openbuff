@@ -3,15 +3,15 @@
 //! transaction recovery, and staged cutover state. Fences cover participating
 //! writers; independent filesystem changes are checked against captured bases.
 
-pub mod server;
 mod children;
 mod index_storage;
 mod landing;
 mod lanes;
 mod migration;
-mod run_journal;
-mod transactions;
 mod platform;
+mod run_journal;
+pub mod server;
+mod transactions;
 #[cfg(windows)]
 mod windows_fs;
 #[cfg(windows)]
@@ -47,7 +47,11 @@ pub struct Refusal {
 
 impl Refusal {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Refusal { code, message: message.into(), extra: None }
+        Refusal {
+            code,
+            message: message.into(),
+            extra: None,
+        }
     }
     fn with(mut self, extra: Value) -> Self {
         self.extra = Some(extra);
@@ -151,7 +155,8 @@ pub struct Authority {
     root: PathBuf,
     state_dir: PathBuf,
     clock: Clock,
-    intelligence: Option<openbuff_intelligence_core::query::IntelligenceEngine>,
+    intelligence: Option<openbuff_intelligence_core::runtime::IntelligenceRuntime>,
+    intelligence_fence: std::sync::Arc<std::sync::Mutex<()>>,
     intelligence_handles: std::collections::BTreeMap<(String, String), String>,
     // Held for the daemon's life and dropped AFTER SQLite connections close.
     _gate: GateFile,
@@ -213,7 +218,10 @@ CREATE TABLE IF NOT EXISTS journal(
 fn text_field<'a>(request: &'a Value, name: &str) -> R<&'a str> {
     match request.get(name).and_then(Value::as_str) {
         Some(value) if !value.is_empty() => Ok(value),
-        _ => Err(Refusal::new("bad-request", format!("`{name}` must be a non-empty string"))),
+        _ => Err(Refusal::new(
+            "bad-request",
+            format!("`{name}` must be a non-empty string"),
+        )),
     }
 }
 
@@ -245,15 +253,26 @@ fn expected_mutation_identity(row: &Value) -> R<Option<(u64, u128)>> {
 /// Validate the deliberately narrow checkpoint operation before any challenge.
 fn validate_publication_check(request: &Value) -> R<()> {
     if text_field(request, "op")? != "commit-transaction-with-publication-check" {
-        return Err(Refusal::new("unknown-op", "publication checks require the guarded transaction operation"));
+        return Err(Refusal::new(
+            "unknown-op",
+            "publication checks require the guarded transaction operation",
+        ));
     }
     let id = text_field(request, "transactionId")?;
     if id.len() > 128 {
-        return Err(Refusal::new("bad-transaction", "transaction identity exceeds its bound"));
+        return Err(Refusal::new(
+            "bad-transaction",
+            "transaction identity exceeds its bound",
+        ));
     }
     let rows = request.get("changes").and_then(Value::as_array)
         .filter(|rows| rows.len() == 1)
-        .ok_or_else(|| Refusal::new("bad-transaction", "publication checks require exactly one existing-file replacement"))?;
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-transaction",
+                "publication checks require exactly one existing-file replacement",
+            )
+        })?;
     let row = &rows[0];
     if !row.get("basis").is_some_and(Value::is_string)
         || !row.get("contentHex").is_some_and(Value::is_string)
@@ -290,13 +309,24 @@ impl Authority {
         let binding = read_store_binding(&root)?;
         if let Some(expected) = &binding {
             #[cfg(windows)]
-            let matches = store_identity(state_dir).map_err(|error| {
-                Refusal::new("store-binding-mismatch", format!("cannot validate the bound authority store: {}", error.message))
-            })?.eq(expected);
+            let matches = store_identity(state_dir)
+                .map_err(|error| {
+                    Refusal::new(
+                        "store-binding-mismatch",
+                        format!(
+                            "cannot validate the bound authority store: {}",
+                            error.message
+                        ),
+                    )
+                })?
+                .eq(expected);
             #[cfg(unix)]
             let matches = store_identity(state_dir).ok().as_ref() == Some(expected);
             if !matches {
-                return Err(Refusal::new("store-binding-mismatch", "this repository is already bound to a different authority store"));
+                return Err(Refusal::new(
+                    "store-binding-mismatch",
+                    "this repository is already bound to a different authority store",
+                ));
             }
         }
         let gate = GateFile(platform::open_store(state_dir)?);
@@ -319,7 +349,16 @@ impl Authority {
         conn.execute_batch(lanes::SCHEMA)?;
         conn.execute_batch(index_storage::SCHEMA)?;
         conn.execute_batch(run_journal::SCHEMA)?;
-        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, intelligence: None, intelligence_handles: std::collections::BTreeMap::new(), _gate: gate, _root_gate: root_gate,
+        let mut authority = Authority {
+            conn,
+            root,
+            state_dir: fs::canonicalize(state_dir)?,
+            clock,
+            intelligence: None,
+            intelligence_fence: std::sync::Arc::new(std::sync::Mutex::new(())),
+            intelligence_handles: std::collections::BTreeMap::new(),
+            _gate: gate,
+            _root_gate: root_gate,
             #[cfg(windows)]
             _physical_gate: physical_gate,
             #[cfg(windows)]
@@ -441,7 +480,14 @@ impl Authority {
     /// Resolve intents that never recorded an outcome (the process died between
     /// intent and effect, or between effect and outcome) from what is on disk.
     pub fn recover(&mut self) -> R<Vec<Value>> {
-        let pending: Vec<(i64, i64, Option<String>, String, Option<String>, Option<String>)> = {
+        let pending: Vec<(
+            i64,
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = {
             let mut statement = self.conn.prepare(
                 "SELECT i.seq, i.epoch, i.ticket, i.scope, i.basis, i.after_hash FROM journal i
                  WHERE i.kind = 'intent'
@@ -450,7 +496,14 @@ impl Authority {
             )?;
             let rows = statement
                 .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
@@ -489,12 +542,20 @@ impl Authority {
         platform::validate_root(&self.root, &self._root_gate)?;
         let relative = Path::new(scope);
         if scope == STORE_BINDING || relative.starts_with(".git") {
-            return Err(Refusal::new("bad-scope", "scope points to repository authority metadata"));
+            return Err(Refusal::new(
+                "bad-scope",
+                "scope points to repository authority metadata",
+            ));
         }
         if scope.contains(['\0', '\\'])
-            || scope.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with(".openbuff-txn-"))
+            || scope.split('/').any(|part| {
+                part.is_empty() || part == "." || part == ".." || part.starts_with(".openbuff-txn-")
+            })
         {
-            return Err(Refusal::new("bad-scope", format!("`{scope}` must be a normalised relative path")));
+            return Err(Refusal::new(
+                "bad-scope",
+                format!("`{scope}` must be a normalised relative path"),
+            ));
         }
         let mut candidate = self.root.clone();
         let mut components = relative.components().peekable();
@@ -505,11 +566,19 @@ impl Authority {
             candidate.push(name);
             match fs::symlink_metadata(&candidate) {
                 Ok(info) if info.file_type().is_symlink() => {
-                    return Err(Refusal::new("scope-escapes-root", format!("`{scope}` traverses a symbolic link")));
+                    return Err(Refusal::new(
+                        "scope-escapes-root",
+                        format!("`{scope}` traverses a symbolic link"),
+                    ));
                 }
-                Ok(info) if (components.peek().is_some() && !info.is_dir())
-                    || (components.peek().is_none() && !info.is_file()) => {
-                    return Err(Refusal::new("bad-scope", format!("`{scope}` does not name a regular file path")));
+                Ok(info)
+                    if (components.peek().is_some() && !info.is_dir())
+                        || (components.peek().is_none() && !info.is_file()) =>
+                {
+                    return Err(Refusal::new(
+                        "bad-scope",
+                        format!("`{scope}` does not name a regular file path"),
+                    ));
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -530,6 +599,8 @@ impl Authority {
     }
 
     pub fn handle(&mut self, session: &mut Session, request: &Value) -> Value {
+        let fence = self.intelligence_fence.clone();
+        let _publication = fence.lock().unwrap_or_else(|e| e.into_inner());
         match self.dispatch(session, request) {
             Ok(mut value) => {
                 if let Some(map) = value.as_object_mut() {
@@ -549,10 +620,15 @@ impl Authority {
         request: &Value,
         callback: &mut dyn FnMut() -> R<()>,
     ) -> Value {
+        let fence = self.intelligence_fence.clone();
+        let _publication = fence.lock().unwrap_or_else(|e| e.into_inner());
         let mut callback_called = false;
         let result = (|| {
             if !session.hello {
-                return Err(Refusal::new("hello-required", "negotiate the protocol with `hello` first"));
+                return Err(Refusal::new(
+                    "hello-required",
+                    "negotiate the protocol with `hello` first",
+                ));
             }
             validate_publication_check(request)?;
             self.commit_transaction_guarded(request, &mut || {
@@ -592,7 +668,10 @@ impl Authority {
             return self.record_json();
         }
         if !session.hello {
-            return Err(Refusal::new("hello-required", "negotiate the protocol with `hello` first"));
+            return Err(Refusal::new(
+                "hello-required",
+                "negotiate the protocol with `hello` first",
+            ));
         }
         match op {
             "status" => self.status(),
@@ -632,7 +711,10 @@ impl Authority {
             "publish-run-event" => self.publish_run_event(request),
             "read-run-events" => self.read_run_events(request),
             "journal" => self.journal_since(request),
-            other => Err(Refusal::new("unknown-op", format!("unknown operation `{other}`"))),
+            other => Err(Refusal::new(
+                "unknown-op",
+                format!("unknown operation `{other}`"),
+            )),
         }
     }
 
@@ -670,7 +752,11 @@ impl Authority {
         let record = self.record()?;
         let existing: Option<String> = self
             .conn
-            .query_row("SELECT ticket FROM tickets WHERE attempt_id = ?1", [attempt_id], |r| r.get(0))
+            .query_row(
+                "SELECT ticket FROM tickets WHERE attempt_id = ?1",
+                [attempt_id],
+                |r| r.get(0),
+            )
             .optional()?;
         match existing {
             Some(found) if found != ticket => Err(Refusal::new(
@@ -696,12 +782,18 @@ impl Authority {
     fn require_ticket(&self, ticket: &str) -> R<()> {
         let found: Option<i64> = self
             .conn
-            .query_row("SELECT registered_epoch FROM tickets WHERE ticket = ?1", [ticket], |r| r.get(0))
+            .query_row(
+                "SELECT registered_epoch FROM tickets WHERE ticket = ?1",
+                [ticket],
+                |r| r.get(0),
+            )
             .optional()?;
         match found {
             None => Err(Refusal::new("unknown-ticket", "ticket is not registered")),
-            Some(epoch) if epoch != self.record()?.epoch =>
-                Err(Refusal::new("stale-ticket", "the original identity must be adopted in the selected epoch")),
+            Some(epoch) if epoch != self.record()?.epoch => Err(Refusal::new(
+                "stale-ticket",
+                "the original identity must be adopted in the selected epoch",
+            )),
             Some(_) => Ok(()),
         }
     }
@@ -751,7 +843,10 @@ impl Authority {
     fn enroll(&mut self, request: &Value) -> R<Value> {
         let record = self.record()?;
         if record.phase == PHASE_TS_QUIESCING {
-            return Err(Refusal::new("quiescing", "new TS-backend writers are not admitted during quiescence"));
+            return Err(Refusal::new(
+                "quiescing",
+                "new TS-backend writers are not admitted during quiescence",
+            ));
         }
         if record.phase != PHASE_TS_ACTIVE {
             return Err(Refusal::new(
@@ -768,7 +863,10 @@ impl Authority {
             params![holder, label, self.now(), ttl],
         )?;
         if inserted != 1 {
-            return Err(Refusal::new("enrollment-exists", "renew the live holder or reconcile its previous enrollment"));
+            return Err(Refusal::new(
+                "enrollment-exists",
+                "renew the live holder or reconcile its previous enrollment",
+            ));
         }
         Ok(json!({"holder": holder, "epoch": record.epoch}))
     }
@@ -783,10 +881,16 @@ impl Authority {
         let record = self.record()?;
         let epoch = int_field(request, "epoch")?;
         if record.epoch != epoch {
-            return Err(Refusal::new("stale-epoch", "the enrollment belongs to a different repository epoch"));
+            return Err(Refusal::new(
+                "stale-epoch",
+                "the enrollment belongs to a different repository epoch",
+            ));
         }
         if record.backend != "ts" {
-            return Err(Refusal::new("not-ts-active", "the native backend is active"));
+            return Err(Refusal::new(
+                "not-ts-active",
+                "the native backend is active",
+            ));
         }
         let holder = text_field(request, "holder")?;
         let ttl = int_field(request, "ttlMs")?.clamp(1, 24 * 60 * 60 * 1000);
@@ -797,7 +901,10 @@ impl Authority {
             params![now, ttl, holder],
         )?;
         if renewed != 1 {
-            return Err(Refusal::new("enrollment-not-live", "unknown or expired holder needs explicit reconciliation"));
+            return Err(Refusal::new(
+                "enrollment-not-live",
+                "unknown or expired holder needs explicit reconciliation",
+            ));
         }
         Ok(json!({"holder": holder, "epoch": epoch, "expiresMs": now + ttl}))
     }
@@ -806,13 +913,33 @@ impl Authority {
         let record = self.record()?;
         match record.phase.as_str() {
             PHASE_TS_ACTIVE => {
-                self.conn.execute("UPDATE authority SET phase = ?1 WHERE id = 1", [PHASE_TS_QUIESCING])?;
-                self.journal(record.epoch, None, "quiesce", None, None, None, None, None, None)?;
+                self.conn.execute(
+                    "UPDATE authority SET phase = ?1 WHERE id = 1",
+                    [PHASE_TS_QUIESCING],
+                )?;
+                self.journal(
+                    record.epoch,
+                    None,
+                    "quiesce",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
             }
             PHASE_TS_QUIESCING => {}
-            _ => return Err(Refusal::new("not-ts-active", "only the TS backend can be quiesced")),
+            _ => {
+                return Err(Refusal::new(
+                    "not-ts-active",
+                    "only the TS backend can be quiesced",
+                ))
+            }
         }
-        Ok(json!({"phase": PHASE_TS_QUIESCING, "migrationId": self.migration_id()?, "enrollments": self.enrollment_list()?}))
+        Ok(
+            json!({"phase": PHASE_TS_QUIESCING, "migrationId": self.migration_id()?, "enrollments": self.enrollment_list()?}),
+        )
     }
 
     fn abandon_quiesce(&mut self) -> R<Value> {
@@ -840,18 +967,33 @@ impl Authority {
     fn activate(&mut self, request: &Value) -> R<Value> {
         let record = self.record()?;
         if record.phase == PHASE_NATIVE_ACTIVE {
-            return Err(Refusal::new("already-active", "the native backend is already active"));
+            return Err(Refusal::new(
+                "already-active",
+                "the native backend is already active",
+            ));
         }
         if record.phase != PHASE_TS_QUIESCING {
-            return Err(Refusal::new("not-quiescing", "quiesce the TS backend before activation"));
+            return Err(Refusal::new(
+                "not-quiescing",
+                "quiesce the TS backend before activation",
+            ));
         }
         let expected = int_field(request, "expectedEpoch")?;
         if expected != record.epoch {
-            return Err(Refusal::new("stale-epoch", format!("expected epoch {expected}, current {}", record.epoch)));
+            return Err(Refusal::new(
+                "stale-epoch",
+                format!("expected epoch {expected}, current {}", record.epoch),
+            ));
         }
-        let legacy = request.get("legacy").and_then(Value::as_object).ok_or_else(|| {
-            Refusal::new("legacy-manifest-required", "activation needs the legacy state manifest")
-        })?;
+        let legacy = request
+            .get("legacy")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                Refusal::new(
+                    "legacy-manifest-required",
+                    "activation needs the legacy state manifest",
+                )
+            })?;
         let unresolved = legacy.get("unresolvedTransactions").and_then(Value::as_i64);
         let children = legacy.get("childState").and_then(Value::as_i64);
         let (Some(unresolved), Some(children)) = (unresolved, children) else {
@@ -871,7 +1013,10 @@ impl Authority {
         }
         let journal_rows: i64 = self.conn.query_row("SELECT COUNT(*) FROM journal WHERE kind IN ('intent','committed','conflict','uncertain')", [], |r| r.get(0))?;
         if journal_rows != 0 {
-            return Err(Refusal::new("populated-namespace", "the store already holds commit history"));
+            return Err(Refusal::new(
+                "populated-namespace",
+                "the store already holds commit history",
+            ));
         }
         let holders = self.enrollment_list()?;
         if !holders.is_empty() {
@@ -936,8 +1081,20 @@ impl Authority {
              ON CONFLICT(scope) DO UPDATE SET holder = ?2, generation = ?3, expires_ms = ?4, released = 0",
             params![scope, ticket, generation, now + ttl],
         )?;
-        self.journal(record.epoch, Some(ticket), "lease-acquire", Some(scope), None, None, None, Some(&generation.to_string()), None)?;
-        Ok(json!({"scope": scope, "generation": generation, "expiresMs": now + ttl, "epoch": record.epoch}))
+        self.journal(
+            record.epoch,
+            Some(ticket),
+            "lease-acquire",
+            Some(scope),
+            None,
+            None,
+            None,
+            Some(&generation.to_string()),
+            None,
+        )?;
+        Ok(
+            json!({"scope": scope, "generation": generation, "expiresMs": now + ttl, "epoch": record.epoch}),
+        )
     }
 
     fn check_lease(&self, ticket: &str, scope: &str, generation: i64) -> R<i64> {
@@ -956,15 +1113,22 @@ impl Authority {
             None => Err(Refusal::new("no-lease", "no lease exists for this scope")),
             Some((holder, current_generation, expires, released)) => {
                 if current_generation != generation {
-                    Err(Refusal::new("stale-generation", "the lease generation has moved on")
-                        .with(json!({"currentGeneration": current_generation})))
+                    Err(
+                        Refusal::new("stale-generation", "the lease generation has moved on")
+                            .with(json!({"currentGeneration": current_generation})),
+                    )
                 } else if holder != ticket {
-                    Err(Refusal::new("not-lease-holder", "this ticket does not hold the lease"))
+                    Err(Refusal::new(
+                        "not-lease-holder",
+                        "this ticket does not hold the lease",
+                    ))
                 } else if released != 0 {
                     Err(Refusal::new("lease-released", "the lease was released"))
                 } else if expires <= now {
-                    Err(Refusal::new("lease-expired", "the lease expired; acquire it again")
-                        .with(json!({"expiresMs": expires, "nowMs": now})))
+                    Err(
+                        Refusal::new("lease-expired", "the lease expired; acquire it again")
+                            .with(json!({"expiresMs": expires, "nowMs": now})),
+                    )
                 } else {
                     Ok(expires)
                 }
@@ -980,7 +1144,10 @@ impl Authority {
         self.check_lease(ticket, scope, generation)?;
         let ttl = int_field(request, "ttlMs")?.clamp(1, 60 * 60 * 1000);
         let expires = self.now() + ttl;
-        self.conn.execute("UPDATE leases SET expires_ms = ?1 WHERE scope = ?2", params![expires, scope])?;
+        self.conn.execute(
+            "UPDATE leases SET expires_ms = ?1 WHERE scope = ?2",
+            params![expires, scope],
+        )?;
         Ok(json!({"scope": scope, "generation": generation, "expiresMs": expires}))
     }
 
@@ -999,7 +1166,10 @@ impl Authority {
     /// Phase one of a commit: validate the fence and make the intent durable.
     /// Returns the intent sequence. Split out so recovery can be exercised.
     #[cfg(unix)]
-    fn begin_commit(&mut self, request: &Value) -> R<(i64, Record, String, String, Vec<u8>, Option<String>, String)> {
+    fn begin_commit(
+        &mut self,
+        request: &Value,
+    ) -> R<(i64, Record, String, String, Vec<u8>, Option<String>, String)> {
         let record = self.require_native(request)?;
         let ticket = text_field(request, "ticket")?.to_string();
         self.require_ticket(&ticket)?;
@@ -1010,15 +1180,24 @@ impl Authority {
             .get("contentHex")
             .and_then(Value::as_str)
             .ok_or_else(|| Refusal::new("bad-request", "`contentHex` must be a hex string"))?;
-        let content = hex_decode(hex)
-            .ok_or_else(|| Refusal::new("bad-request", "`contentHex` is not valid lowercase hex"))?;
+        let content = hex_decode(hex).ok_or_else(|| {
+            Refusal::new("bad-request", "`contentHex` is not valid lowercase hex")
+        })?;
         if content.len() > MAX_CONTENT_BYTES {
-            return Err(Refusal::new("content-too-large", format!("content exceeds {MAX_CONTENT_BYTES} bytes")));
+            return Err(Refusal::new(
+                "content-too-large",
+                format!("content exceeds {MAX_CONTENT_BYTES} bytes"),
+            ));
         }
         let basis = match request.get("basis") {
             Some(Value::String(label)) => Some(label.clone()),
             Some(Value::Null) | None => None,
-            Some(_) => return Err(Refusal::new("bad-request", "`basis` must be a sha256 label or null")),
+            Some(_) => {
+                return Err(Refusal::new(
+                    "bad-request",
+                    "`basis` must be a sha256 label or null",
+                ))
+            }
         };
         self.resolve(&scope)?;
         self.require_available_transaction_path(&scope)?;
@@ -1054,8 +1233,11 @@ impl Authority {
                 Some("the file differs from the captured basis; nothing was written"),
                 Some(seq),
             )?;
-            return Err(Refusal::new("basis-conflict", "the file changed since the basis was captured")
-                .with(json!({"basis": basis, "observed": observed, "intentSeq": seq})));
+            return Err(Refusal::new(
+                "basis-conflict",
+                "the file changed since the basis was captured",
+            )
+            .with(json!({"basis": basis, "observed": observed, "intentSeq": seq})));
         }
         if let Err(error) = self.write_atomic(&scope, &content, seq, basis.is_none()) {
             if error.code == "write-unconfirmed" {
@@ -1085,7 +1267,9 @@ impl Authority {
             None,
             Some(seq),
         )?;
-        Ok(json!({"seq": outcome, "intentSeq": seq, "scope": scope, "afterHash": after, "epoch": record.epoch}))
+        Ok(
+            json!({"seq": outcome, "intentSeq": seq, "scope": scope, "afterHash": after, "epoch": record.epoch}),
+        )
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1095,7 +1279,10 @@ impl Authority {
         fs::create_dir_all(&parent)?;
         // Re-check containment after the directories exist.
         if !fs::canonicalize(&parent)?.starts_with(&self.root) {
-            return Err(Refusal::new("scope-escapes-root", "parent resolves outside the repository root"));
+            return Err(Refusal::new(
+                "scope-escapes-root",
+                "parent resolves outside the repository root",
+            ));
         }
         let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1115,13 +1302,21 @@ impl Authority {
         if let Err(error) = publication {
             let _ = fs::remove_file(&temporary);
             if create_only && error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(Refusal::new("basis-conflict", "the path was created during the write")
-                    .with(json!({"basis": null, "observed": self.observe(scope)?, "intentSeq": seq})));
+                return Err(Refusal::new(
+                    "basis-conflict",
+                    "the path was created during the write",
+                )
+                .with(json!({"basis": null, "observed": self.observe(scope)?, "intentSeq": seq})));
             }
             return Err(error.into());
         }
-        File::open(&parent).and_then(|directory| directory.sync_all()).map_err(|error| {
-            Refusal::new("write-unconfirmed", format!("published bytes but could not confirm directory durability: {error}"))
+        File::open(&parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                Refusal::new(
+                    "write-unconfirmed",
+                    format!("published bytes but could not confirm directory durability: {error}"),
+                )
                 .with(json!({"intentSeq": seq}))
         })?;
         Ok(())

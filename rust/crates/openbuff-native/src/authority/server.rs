@@ -161,12 +161,12 @@ fn read_line_bounded<R: BufRead>(
 
 fn serve<
     R: Read,
-    W: Write,
+    W: Write + Send,
     A: FnOnce() -> std::io::Result<()>,
     T: FnMut(bool) -> std::io::Result<()>,
 >(
     read_half: R,
-    mut writer: W,
+    writer: W,
     authority: Arc<Mutex<Authority>>,
     authenticate: A,
     deadline: ChallengeDeadline,
@@ -175,114 +175,172 @@ fn serve<
     let mut reader = BufReader::new(read_half);
     let mut session = Session::default();
     let mut authenticate = Some(authenticate);
-    loop {
-        let bytes = match read_line(&mut reader) {
-            Ok(None) | Err(_) => return,
-            Ok(Some(Err(()))) => {
-                let refusal =
-                    Refusal::new("request-too-large", "request line exceeds the size cap");
-                let _ = writeln!(writer, "{}", refusal.to_json());
-                return;
+    let shared_writer = Mutex::new(writer);
+    std::thread::scope(|workers| {
+        let mut pending: Option<(
+            std::thread::ScopedJoinHandle<'_, ()>,
+            openbuff_intelligence_core::control::RequestContext,
+        )> = None;
+        loop {
+            let bytes = match read_line(&mut reader) {
+                Ok(None) | Err(_) => {
+                    if let Some((thread, context)) = pending.take() {
+                        context.cancel();
+                        let _ = thread.join();
+                    }
+                    return;
+                }
+                Ok(Some(Err(()))) => {
+                    if let Some((thread, context)) = pending.take() {
+                        context.cancel();
+                        let _ = thread.join();
+                    }
+                    let mut writer = shared_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let refusal =
+                        Refusal::new("request-too-large", "request line exceeds the size cap");
+                    let _ = writeln!(writer, "{}", refusal.to_json());
+                    return;
+                }
+                Ok(Some(Ok(bytes))) => bytes,
+            };
+            // Impersonation authenticates the security context of data actually
+            // read from a Windows pipe. No request reaches Authority before this.
+            if let Some(check) = authenticate.take() {
+                if check().is_err() {
+                    return;
+                }
             }
-            Ok(Some(Ok(bytes))) => bytes,
-        };
-        // Impersonation authenticates the security context of data actually
-        // read from a Windows pipe. No request reaches Authority before this.
-        if let Some(check) = authenticate.take() {
-            if check().is_err() {
-                return;
+            // This authority protocol preserves reply order. The only outstanding
+            // intelligence worker is joined before admitting another ordinary frame.
+            if let Some((thread, _)) = pending.take() {
+                let _ = thread.join();
             }
-        }
-        let mut close_connection = false;
-        let response = match serde_json::from_slice::<Value>(&bytes) {
-            Err(error) => Refusal::new("bad-json", error.to_string()).to_json(),
-            Ok(request) => {
-                let mut guard = authority
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if request.get("op").and_then(Value::as_str)
-                    == Some("commit-transaction-with-publication-check")
-                {
-                    match validate_publication_check(&request) {
-                        Err(refusal) => refusal.to_json(),
-                        Ok(()) => {
-                            // Bind the challenge to the validated request, never peer
-                            // callback data. The mutex stays held across this exchange.
-                            let id = request["transactionId"].as_str().unwrap().to_owned();
-                            let mut callback = || {
-                                deadline.arm();
-                                let result = (|| -> super::R<()> {
-                                    challenge_mode(true)?;
-                                    writeln!(
-                                        writer,
-                                        "{}",
-                                        json!({"ok": true, "publicationCheck": {"transactionId": id}})
-                                    )?;
-                                    writer.flush()?;
-                                    let bytes =
-                                        read_line_bounded(&mut reader, MAX_AUTHORIZATION_BYTES)?
-                                            .and_then(Result::ok)
-                                            .ok_or_else(|| {
-                                                Refusal::new(
-                                            "publication-check-refused",
-                                            "missing or oversized publication authorization",
-                                        )
-                                            })?;
-                                    let reply: Value =
-                                        serde_json::from_slice(&bytes).map_err(|_| {
+            let mut writer_guard = shared_writer.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = &mut *writer_guard;
+            let mut close_connection = false;
+            let response = match serde_json::from_slice::<Value>(&bytes) {
+                Err(error) => Refusal::new("bad-json", error.to_string()).to_json(),
+                Ok(request) => {
+                    let mut guard = authority
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if request.get("op").and_then(Value::as_str) == Some("intelligence-v2")
+                        && session.hello
+                    {
+                        let prepared = guard.prepare_intelligence(&request);
+                        drop(guard);
+                        match prepared.and_then(|work| Ok((work.context()?, work))) {
+                            Ok((context, work)) => {
+                                drop(writer_guard);
+                                let running = context.clone();
+                                let writer = &shared_writer;
+                                let thread = workers.spawn(move || {
+                                    let response = match work.execute_in(running) {
+                                        Ok(mut value) => {
+                                            value["ok"] = json!(true);
+                                            value
+                                        }
+                                        Err(refusal) => refusal.to_json(),
+                                    };
+                                    let mut writer =
+                                        writer.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ =
+                                        writeln!(writer, "{response}").and_then(|_| writer.flush());
+                                });
+                                pending = Some((thread, context));
+                                continue;
+                            }
+                            Err(refusal) => refusal.to_json(),
+                        }
+                    } else if request.get("op").and_then(Value::as_str)
+                        == Some("commit-transaction-with-publication-check")
+                    {
+                        match validate_publication_check(&request) {
+                            Err(refusal) => refusal.to_json(),
+                            Ok(()) => {
+                                // Bind the challenge to the validated request, never peer
+                                // callback data. The mutex stays held across this exchange.
+                                let id = request["transactionId"].as_str().unwrap().to_owned();
+                                let mut callback = || {
+                                    deadline.arm();
+                                    let result = (|| -> super::R<()> {
+                                        challenge_mode(true)?;
+                                        writeln!(
+                                            writer,
+                                            "{}",
+                                            json!({"ok": true, "publicationCheck": {"transactionId": id}})
+                                        )?;
+                                        writer.flush()?;
+                                        let bytes = read_line_bounded(
+                                            &mut reader,
+                                            MAX_AUTHORIZATION_BYTES,
+                                        )?
+                                        .and_then(Result::ok)
+                                        .ok_or_else(|| {
                                             Refusal::new(
                                                 "publication-check-refused",
-                                                "malformed publication authorization",
+                                                "missing or oversized publication authorization",
                                             )
                                         })?;
-                                    if reply
-                                        != json!({"op": "authorize-publication", "transactionId": id, "authorized": true})
-                                    {
-                                        return Err(Refusal::new(
+                                        let reply: Value =
+                                            serde_json::from_slice(&bytes).map_err(|_| {
+                                                Refusal::new(
+                                                    "publication-check-refused",
+                                                    "malformed publication authorization",
+                                                )
+                                            })?;
+                                        if reply
+                                            != json!({"op": "authorize-publication", "transactionId": id, "authorized": true})
+                                        {
+                                            return Err(Refusal::new(
                                             "publication-check-refused",
                                             "publication was not authorized for this transaction",
                                         ));
+                                        }
+                                        // Check the absolute deadline even if BufReader
+                                        // already held the response or parsing took time.
+                                        deadline.remaining()?;
+                                        Ok(())
+                                    })();
+                                    let reset = challenge_mode(false);
+                                    deadline.clear();
+                                    if result.is_err() || reset.is_err() {
+                                        close_connection = true;
                                     }
-                                    // Check the absolute deadline even if BufReader
-                                    // already held the response or parsing took time.
-                                    deadline.remaining()?;
-                                    Ok(())
-                                })();
-                                let reset = challenge_mode(false);
-                                deadline.clear();
-                                if result.is_err() || reset.is_err() {
-                                    close_connection = true;
-                                }
-                                result.and_then(|()| reset.map_err(Refusal::from)).map_err(
-                                    |error| {
-                                        Refusal::new("publication-check-refused", error.message)
-                                    },
+                                    result.and_then(|()| reset.map_err(Refusal::from)).map_err(
+                                        |error| {
+                                            Refusal::new("publication-check-refused", error.message)
+                                        },
+                                    )
+                                };
+                                guard.handle_with_publication_check(
+                                    &mut session,
+                                    &request,
+                                    &mut callback,
                                 )
-                            };
-                            guard.handle_with_publication_check(
-                                &mut session,
-                                &request,
-                                &mut callback,
-                            )
+                            }
                         }
+                    } else {
+                        guard.handle(&mut session, &request)
                     }
-                } else {
-                    guard.handle(&mut session, &request)
+                }
+            };
+            // A refused challenge closes this connection after its terminal reply.
+            // Bound that final write too, now that the authority mutex is released.
+            if close_connection {
+                deadline.arm();
+                if challenge_mode(true).is_err() {
+                    return;
                 }
             }
-        };
-        // A refused challenge closes this connection after its terminal reply.
-        // Bound that final write too, now that the authority mutex is released.
-        if close_connection {
-            deadline.arm();
-            if challenge_mode(true).is_err() {
+            if writeln!(writer, "{response}").is_err()
+                || writer.flush().is_err()
+                || close_connection
+            {
                 return;
             }
         }
-        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() || close_connection {
-            return;
-        }
-    }
+    });
 }
 
 pub fn run(args: &[String]) -> i32 {

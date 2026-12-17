@@ -20,7 +20,7 @@ export type NativeScipClient = Pick<
 type Basis = { generation: number; sourceDigest: string }
 
 /** A symbol pair may occur many times. Native stores only the file relation. */
-async function collectFileEdges(
+export async function collectNativePreciseEdges(
   root: string,
   client: NativeScipClient,
   basis: Basis,
@@ -31,9 +31,8 @@ async function collectFileEdges(
   const paths = new Set<string>()
   for (const edge of input) {
     if (edge.confidence !== 'precise' || edge.type !== 'references') continue
-    if (!edge.from.startsWith('file:') || !edge.to.startsWith('file:')) continue
-    const from = edge.from.slice(5)
-    const to = edge.to.slice(5)
+    const from = edge.from.startsWith('file:') ? edge.from.slice(5) : edge.from
+    const to = edge.to.startsWith('file:') ? edge.to.slice(5) : edge.to
     if (from === to || from.includes('\0') || to.includes('\0')) continue
     pairs.set(`${from}\0${to}`, { from, to })
     paths.add(from)
@@ -140,7 +139,7 @@ export async function deliverNativeScip(
     }
     budget -= input.length
     try {
-      const { edges, missing } = await collectFileEdges(
+      const { edges, missing } = await collectNativePreciseEdges(
         source.root,
         client,
         basis,

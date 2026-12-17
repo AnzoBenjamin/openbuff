@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS generations (
   PRIMARY KEY (repository_id, worktree_id, generation)
 );
 
+CREATE TABLE IF NOT EXISTS worktree_query_rebuilds (
+  repository_id TEXT NOT NULL,
+  worktree_id TEXT NOT NULL,
+  restored_generation INTEGER NOT NULL,
+  invalidated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (repository_id, worktree_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS committed_operations (
   operation_id TEXT PRIMARY KEY,
   repository_id TEXT NOT NULL,
@@ -42,6 +50,9 @@ CREATE TABLE IF NOT EXISTS committed_operations (
   result_json TEXT NOT NULL,
   committed_at_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS committed_operations_generation
+  ON committed_operations(repository_id, worktree_id, generation);
 
 CREATE TABLE IF NOT EXISTS staged_objects (
   object_sha256 TEXT PRIMARY KEY,
@@ -75,6 +86,8 @@ CREATE TABLE IF NOT EXISTS corrupt_quarantine (
   manifest_json TEXT NOT NULL,
   quarantined_at_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS corrupt_quarantine_generation
+  ON corrupt_quarantine(repository_id, worktree_id, generation);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,7 +385,26 @@ pub(crate) fn publish_in_transaction(
         }
     }
 
-    let next_gen = curr_gen + 1;
+    // Recovery can rewind the head while retaining quarantined generations and
+    // their receipts. CAS still compares with that head, but an identity must
+    // never be reused anywhere in the retained publication history.
+    let historical_max: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(generation), 0) FROM (
+               SELECT MAX(generation) AS generation FROM generations WHERE repository_id=?1 AND worktree_id=?2
+               UNION ALL
+               SELECT MAX(generation) FROM corrupt_quarantine WHERE repository_id=?1 AND worktree_id=?2
+               UNION ALL
+               SELECT MAX(generation) FROM committed_operations WHERE repository_id=?1 AND worktree_id=?2
+             )",
+            params![manifest.repository_id, manifest.worktree_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let next_gen = historical_max
+        .max(curr_gen)
+        .checked_add(1)
+        .ok_or("Generation identity exhausted")?;
     manifest.parent_generation = curr_gen;
     manifest.generation = next_gen;
     manifest.epoch = expected_epoch;
@@ -461,6 +493,16 @@ pub(crate) fn publish_in_transaction(
         .map_err(|e| e.to_string())?;
     }
 
+    // Only a source reconciliation covering the root may make invalidated
+    // projections visible again. Vector/precise-only publications cannot do so.
+    if cleared_gaps.iter().any(|scope| scope == ".") && min_retry_seq.is_none() {
+        tx.execute(
+            "DELETE FROM worktree_query_rebuilds WHERE repository_id=?1 AND worktree_id=?2",
+            params![manifest.repository_id, manifest.worktree_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
     let outcome = PublicationOutcome {
         committed: true,
         idempotent_replay: false,
@@ -490,7 +532,35 @@ pub(crate) fn publish_in_transaction(
     Ok(outcome)
 }
 
+/// A recovered manifest remains the CAS publication head, but the mutable query
+/// projections cannot be attributed to it until a full reconciliation commits.
+pub fn query_state_needs_rebuild(
+    conn: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worktree_query_rebuilds WHERE repository_id=?1 AND worktree_id=?2)",
+        params![repository_id, worktree_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 pub fn read_head_manifest(
+    conn: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+) -> Result<Option<GenerationManifest>, String> {
+    if query_state_needs_rebuild(conn, repository_id, worktree_id)? {
+        return Ok(None);
+    }
+    read_publication_head_manifest(conn, repository_id, worktree_id)
+}
+
+/// Source reconciliation alone uses this head to preserve CAS and ancestry
+/// while rebuilding query projections hidden by `read_head_manifest`.
+pub fn read_publication_head_manifest(
     conn: &Connection,
     repository_id: &str,
     worktree_id: &str,
@@ -638,6 +708,7 @@ pub fn recover_worktree(
     }
 
     if !quarantined.is_empty() {
+        invalidate_query_projections(&tx, repository_id, worktree_id, restored_gen, now_ms)?;
         if restored_gen > 0 {
             tx.execute(
                 "INSERT INTO worktree_heads (repository_id, worktree_id, generation, epoch, manifest_sha256, updated_at_ms)
@@ -667,7 +738,9 @@ pub fn recover_worktree(
             "INSERT INTO journal_gaps (repository_id, worktree_id, scope_path, reason, recorded_seq, recorded_at_ms)
              VALUES (?1, ?2, '.', 'recovered-from-quarantined-generation', ?3, ?4)
              ON CONFLICT(repository_id, worktree_id, scope_path)
-             DO UPDATE SET reason=excluded.reason, recorded_at_ms=excluded.recorded_at_ms",
+             DO UPDATE SET reason=excluded.reason,
+               recorded_seq=MAX(journal_gaps.recorded_seq, excluded.recorded_seq),
+               recorded_at_ms=excluded.recorded_at_ms",
             params![repository_id, worktree_id, restored_cursor as i64, now_ms],
         )
         .map_err(|e| e.to_string())?;
@@ -700,13 +773,87 @@ pub fn recover_worktree(
         rows.filter_map(Result::ok).collect()
     };
 
-    tx.commit().map_err(|e| e.to_string())?;
+    crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))?;
     Ok(RecoveryReport {
         restored_generation: restored_gen,
         quarantined_generations: quarantined,
         unconsumed_events: unconsumed_events as usize,
         unresolved_gaps,
     })
+}
+
+/// The current mutable rows belong to the abandoned head, not its ancestor.
+/// Remove the complete scoped projection closure in the recovery transaction;
+/// immutable objects, publication receipts, and model identities are retained.
+fn invalidate_query_projections(
+    tx: &rusqlite::Transaction<'_>,
+    repository_id: &str,
+    worktree_id: &str,
+    restored_generation: i64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let has_table = |name: &str| -> Result<bool, String> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    };
+    if has_table("lexical_docids")? {
+        for table in ["lexical_meta_fts", "lexical_body_fts"] {
+            if has_table(table)? {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE rowid IN (
+                        SELECT docid FROM lexical_docids WHERE repository_id=?1 AND worktree_id=?2
+                    )"
+                    ),
+                    params![repository_id, worktree_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM lexical_docids WHERE repository_id=?1 AND worktree_id=?2",
+            params![repository_id, worktree_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if has_table("source_chunks")? {
+        if has_table("source_vectors")? {
+            tx.execute(
+                "DELETE FROM source_vectors WHERE chunk IN (
+                   SELECT id FROM source_chunks WHERE repo=?1 AND tree=?2
+                 )",
+                params![repository_id, worktree_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM source_chunks WHERE repo=?1 AND tree=?2",
+            params![repository_id, worktree_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for table in ["symbol_occurrences", "worktree_files"] {
+        if has_table(table)? {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE repository_id=?1 AND worktree_id=?2"),
+                params![repository_id, worktree_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO worktree_query_rebuilds (repository_id, worktree_id, restored_generation, invalidated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(repository_id, worktree_id) DO UPDATE SET
+           restored_generation=excluded.restored_generation, invalidated_at_ms=excluded.invalidated_at_ms",
+        params![repository_id, worktree_id, restored_generation, now_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Garbage-collects unreachable staged objects ONLY after checking all
@@ -962,8 +1109,55 @@ mod tests {
         assert_eq!(rec.quarantined_generations, vec![2]);
         assert_eq!(rec.restored_generation, 1);
         assert!(rec.unresolved_gaps.contains(&".".to_string()));
+        assert!(query_state_needs_rebuild(&conn, "repo-1", "wt-main").unwrap());
+        assert!(read_head_manifest(&conn, "repo-1", "wt-main")
+            .unwrap()
+            .is_none());
+        let ancestor = read_publication_head_manifest(&conn, "repo-1", "wt-main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ancestor.generation, 1);
+        let conflict = publish_generation(
+            &mut conn,
+            "op-stale-after-recovery",
+            2,
+            1,
+            ancestor.clone(),
+            std::slice::from_ref(&obj1),
+            &[".".into()],
+            3100,
+        )
+        .unwrap();
+        assert!(!conflict.committed);
+        assert_eq!(conflict.generation, 1);
+        assert!(query_state_needs_rebuild(&conn, "repo-1", "wt-main").unwrap());
+        let rebuilt = publish_generation(
+            &mut conn,
+            "op-rebuilt-after-recovery",
+            1,
+            1,
+            ancestor,
+            std::slice::from_ref(&obj1),
+            &[".".into()],
+            3200,
+        )
+        .unwrap();
+        assert!(rebuilt.committed);
+        assert_eq!(
+            rebuilt.generation, 3,
+            "quarantined identity must not be reused"
+        );
+        assert!(!query_state_needs_rebuild(&conn, "repo-1", "wt-main").unwrap());
+        let head = read_head_manifest(&conn, "repo-1", "wt-main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.generation, 3);
+        assert_eq!(
+            head.parent_generation, 1,
+            "CAS ancestry follows the restored head"
+        );
 
-        // Releasing pin_a now keeps obj1 (because gen 1 is head again) and GCs corrupt obj2!
+        // The rebuilt head still protects obj1 after releasing the old reader pin.
         pins.release(&pin_a.handle_id);
         let gc_after = collect_unreachable_objects(&mut conn, &objects_dir, &pins, 3500).unwrap();
         assert_eq!(gc_after, 1);

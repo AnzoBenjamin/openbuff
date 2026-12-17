@@ -44,7 +44,11 @@ printf '%s\n' "${queries[@]}"
 backend="$(bun "$SCRIPT_DIR/repository-intelligence-package.ts" "$PWD" "$TARGET" "$EXPECTED_BACKEND")" || fail "repository intelligence package validation failed"
 echo repository-intelligence-manifest.json
 if [[ "$backend" == "rust-sqlite" ]]; then
-  echo openbuff-intelligence
+  if [[ "$TARGET" == win32-* ]]; then
+    echo openbuff-intelligence.exe
+  else
+    echo openbuff-intelligence
+  fi
 fi
 
 if [[ "$LEGACY_MACOS" == "--legacy-macos" ]]; then

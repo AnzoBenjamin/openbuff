@@ -167,12 +167,18 @@ import {
   revertStrategyPolicyInDb,
   revokePreferenceInDb,
   setSixLayerBackfillCursor,
+  synchronizeGlobalPreferenceVisibility,
   transitionSixLayerLifecycleInDb,
   upsertPreferenceInDb,
   upsertSixLayerRecordInDb,
   validateSixLayerV8Columns,
   verifySQLiteBackupStore,
 } from './six-layer-projection-store'
+import {
+  isRetractedMemoryState,
+  MemoryLifecycleStateSchema,
+  SixLayerMemoryRecordSchema,
+} from '@codebuff/common/types/memory-six-layer'
 import type {
   CanonicalMemoryLayer,
   ExtractedExperienceCandidate,
@@ -334,8 +340,7 @@ export interface MemoryV2Failure {
 }
 
 export type MemoryV2Result<T> =
-  | ({ status: 'ok' } & T)
-  | { status: 'error'; error: MemoryV2Failure }
+  ({ status: 'ok' } & T) | { status: 'error'; error: MemoryV2Failure }
 
 /**
  * The honest posture of a bun:sqlite store open. bun:sqlite accepts only a
@@ -509,8 +514,7 @@ interface ProjectionDefinition {
   table: string
   payloadId: string
   explicitId:
-    | keyof Pick<PreparedEvent, 'taskId' | 'sessionId' | 'artifactId'>
-    | null
+    keyof Pick<PreparedEvent, 'taskId' | 'sessionId' | 'artifactId'> | null
 }
 
 interface FileIdentity {
@@ -738,6 +742,27 @@ export class BunSQLiteMemoryRepository
           ? new UserGlobalPreferenceStore(options.userGlobalPreferencesPath)
           : undefined,
       )
+      // Repair the former projection-only lifecycle API before actor selection.
+      const legacyRetractions = database
+        .query(
+          `
+        SELECT s.record_id, s.project_id, s.lifecycle FROM memory_six_layer_projections s
+        JOIN memory_knowledge k ON k.observation_id = s.record_id AND k.project_id = s.project_id
+        WHERE k.lifecycle = 'active' AND s.lifecycle IN ('forgotten', 'corrected', 'superseded', 'retired', 'expired')
+      `,
+        )
+        .all() as Array<{
+        record_id: string
+        project_id: string
+        lifecycle: MemoryLifecycleState
+      }>
+      for (const row of legacyRetractions)
+        await repository.transitionSixLayerLifecycle({
+          projectId: row.project_id,
+          recordId: row.record_id,
+          toLifecycle: row.lifecycle,
+          reason: 'Repair projection-only lifecycle retraction',
+        })
       // Resume a bounded batch even if a crash prevented the coordinator's
       // first worker call. A worker fault must leave the event store usable.
       const projectId = repository.readBoundProjectId()
@@ -844,9 +869,7 @@ export class BunSQLiteMemoryRepository
 
   private appendKernel(
     inputs: readonly (
-      | MemoryV2EventInput
-      | MemoryEventDraft
-      | MemoryEventEnvelope
+      MemoryV2EventInput | MemoryEventDraft | MemoryEventEnvelope
     )[],
     guard?: AppendGuard,
   ): MemoryV2Result<AppendTransactionResult> {
@@ -1081,8 +1104,11 @@ export class BunSQLiteMemoryRepository
         // Also ensure the intent on duplicate replay after a lost reply.
         // Use the task transition itself, never the append tail (often usage).
         if (guard?.extractionTerminalEventId) {
-          const terminal = prepared.find((event) => event.eventId === guard.extractionTerminalEventId)
-          if (!terminal?.taskId) throw new Error('Missing extraction task transition')
+          const terminal = prepared.find(
+            (event) => event.eventId === guard.extractionTerminalEventId,
+          )
+          if (!terminal?.taskId)
+            throw new Error('Missing extraction task transition')
           enqueueTerminalExtractionInDb(this.database, {
             projectId: guard.projectId,
             taskId: terminal.taskId,
@@ -1185,9 +1211,7 @@ export class BunSQLiteMemoryRepository
     }
   }
 
-  async rebuildProjections(
-    maxEvents: number = MAX_REPLAY_EVENTS,
-  ): Promise<
+  async rebuildProjections(maxEvents: number = MAX_REPLAY_EVENTS): Promise<
     MemoryV2Result<{
       cursor: number
       projectedEvents: number
@@ -1726,25 +1750,32 @@ export class BunSQLiteMemoryRepository
         )
         .immediate()
       const order = 'ORDER BY archived_at DESC,run_id,snapshot_id'
-      const rows = (request.perKind === true
-        ? (() => {
-            // Select each kind independently before applying the common time
-            // order, so newer transcript batches cannot starve either other kind.
-            const kinds = Object.values(ARCHIVE_SNAPSHOT_KINDS)
-            const selects = kinds.map(({ actions }) =>
-              `SELECT * FROM (SELECT * FROM context_archive_snapshots WHERE action IN (${actions.map(() => '?').join(',')})${runId ? ' AND run_id=?' : ''} ${order} LIMIT ?)`,
-            )
-            return this.database
-              .query(`${selects.join(' UNION ALL ')} ${order}`)
-              .all(...kinds.flatMap(({ actions, limit }) => [
-                ...actions, ...(runId ? [runId] : []), limit,
-              ]))
-          })()
-        : this.database
-            .query(
-              `SELECT * FROM context_archive_snapshots${runId ? ' WHERE run_id=?' : ''} ${order} LIMIT ?`,
-            )
-            .all(...(runId ? [runId] : []), limit)) as ArchiveManifestRow[]
+      const rows = (
+        request.perKind === true
+          ? (() => {
+              // Select each kind independently before applying the common time
+              // order, so newer transcript batches cannot starve either other kind.
+              const kinds = Object.values(ARCHIVE_SNAPSHOT_KINDS)
+              const selects = kinds.map(
+                ({ actions }) =>
+                  `SELECT * FROM (SELECT * FROM context_archive_snapshots WHERE action IN (${actions.map(() => '?').join(',')})${runId ? ' AND run_id=?' : ''} ${order} LIMIT ?)`,
+              )
+              return this.database
+                .query(`${selects.join(' UNION ALL ')} ${order}`)
+                .all(
+                  ...kinds.flatMap(({ actions, limit }) => [
+                    ...actions,
+                    ...(runId ? [runId] : []),
+                    limit,
+                  ]),
+                )
+            })()
+          : this.database
+              .query(
+                `SELECT * FROM context_archive_snapshots${runId ? ' WHERE run_id=?' : ''} ${order} LIMIT ?`,
+              )
+              .all(...(runId ? [runId] : []), limit)
+      ) as ArchiveManifestRow[]
       const snapshots: ContextArchiveSnapshot[] = []
       for (const row of rows) {
         const snapshot = readArchiveSnapshot(this.database, row)
@@ -2527,17 +2558,24 @@ export class BunSQLiteMemoryRepository
 
   async queryActive(
     request: Omit<MemoryRetrievalRequest, 'includeHistorical'>,
-    attest?: (candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>) => Promise<Record<string, string | null>>,
+    attest?: (
+      candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>,
+    ) => Promise<Record<string, string | null>>,
   ): Promise<MemoryQueryOutcome> {
-    return this.query({
-      ...request,
-      includeHistorical: false,
-    }, attest)
+    return this.query(
+      {
+        ...request,
+        includeHistorical: false,
+      },
+      attest,
+    )
   }
 
   async query(
     request: MemoryRetrievalRequest,
-    attest?: (candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>) => Promise<Record<string, string | null>>,
+    attest?: (
+      candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>,
+    ) => Promise<Record<string, string | null>>,
   ): Promise<MemoryQueryOutcome> {
     const parsed = MemoryRetrievalRequestSchema.safeParse(request)
     if (!parsed.success)
@@ -2591,11 +2629,24 @@ export class BunSQLiteMemoryRepository
       if (attest) {
         const dependencyDigests = await attest(result)
         if (Object.keys(dependencyDigests).length) {
-          result = await rank(MemoryRetrievalRequestSchema.parse({ ...parsed.data, dependencyDigests }))
+          result = await rank(
+            MemoryRetrievalRequestSchema.parse({
+              ...parsed.data,
+              dependencyDigests,
+            }),
+          )
         }
         const cursor = scan.metadata.find((row) => row.key === 'cursor')
-        if (this.closed || !cursor || knowledgeCursor(this.database) !== Number(cursor.value)) {
-          return failedOutcome('unavailable', 'Memory changed during source attestation.', true)
+        if (
+          this.closed ||
+          !cursor ||
+          knowledgeCursor(this.database) !== Number(cursor.value)
+        ) {
+          return failedOutcome(
+            'unavailable',
+            'Memory changed during source attestation.',
+            true,
+          )
         }
       }
       return { outcome: 'result', result }
@@ -3162,6 +3213,10 @@ export class BunSQLiteMemoryRepository
   }> {
     const unavailable = this.requireOpen()
     if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    synchronizeGlobalPreferenceVisibility(
+      this.database,
+      this.globalPreferenceStore,
+    )
     return querySixLayerRecordsInDb(this.database, request)
   }
 
@@ -3176,7 +3231,193 @@ export class BunSQLiteMemoryRepository
   }): Promise<SixLayerMemoryRecord | null> {
     const unavailable = this.requireOpen()
     if (unavailable) throw new MemoryV2StorageError(unavailable.error)
-    return transitionSixLayerLifecycleInDb(this.database, request)
+    MemoryLifecycleStateSchema.parse(request.toLifecycle)
+    if (!request.reason.trim())
+      throw new Error('A lifecycle transition requires a reason.')
+    await this.ensureKnowledgeProjection()
+    return this.database
+      .transaction(() => {
+        const row = this.database
+          .query(
+            'SELECT record_json FROM memory_six_layer_projections WHERE record_id = ?1 AND project_id = ?2',
+          )
+          .get(request.recordId, request.projectId) as {
+          record_json: string
+        } | null
+        if (!row) return null
+        const current = SixLayerMemoryRecordSchema.parse(
+          JSON.parse(row.record_json),
+        )
+        const knowledge = this.database
+          .query(
+            'SELECT state_json FROM memory_knowledge WHERE observation_id = ?1 AND project_id = ?2',
+          )
+          .get(request.recordId, request.projectId) as {
+          state_json: string
+        } | null
+        if (!knowledge)
+          return transitionSixLayerLifecycleInDb(this.database, request)
+        this.requireBoundProject(request.projectId)
+        const state = JSON.parse(
+          knowledge.state_json,
+        ) as KnowledgeObservationState
+        const canonicalRetracted =
+          state.forgotten || state.superseded || state.corrected
+        if (
+          (current.lifecycle === request.toLifecycle &&
+            request.toLifecycle !== 'supported' &&
+            (!isRetractedMemoryState(
+              current.verificationState,
+              current.lifecycle,
+            ) ||
+              canonicalRetracted)) ||
+          (isRetractedMemoryState(
+            current.verificationState,
+            current.lifecycle,
+          ) &&
+            current.lifecycle !== request.toLifecycle &&
+            request.toLifecycle !== 'forgotten') ||
+          (canonicalRetracted && request.toLifecycle !== 'forgotten')
+        )
+          return current
+        const observation = MemoryObservationSchema.parse(state.observation)
+        const occurredAt = request.occurredAt ?? new Date().toISOString()
+        const transition = {
+          toLifecycle: request.toLifecycle,
+          reason: request.reason,
+          ...(request.supersededById
+            ? { supersededById: request.supersededById }
+            : {}),
+        }
+        const retracted = isRetractedMemoryState(
+          request.toLifecycle,
+          request.toLifecycle,
+        )
+        const payloads: Array<{ eventType: string; payload: unknown }> = []
+        if (retracted) {
+          // Retraction is canonical even when the six-layer vocabulary is more
+          // specific (retired/expired/corrected). Both actor projections exclude it.
+          payloads.push({
+            eventType: 'claim.forgotten',
+            payload: {
+              payloadSchemaVersion: 1,
+              observationIds: [request.recordId],
+              reason: 'user-request',
+              requestedBy: 'six-layer-lifecycle',
+              evidenceDisposition: 'remove-references',
+            },
+          })
+        } else {
+          const selectors = [
+            ...new Map(
+              [
+                ...(observation.selectors ?? []),
+                ...observation.evidence.map((item) => item.selector),
+              ].map((selector) => [knowledgeFreshnessKey(selector), selector]),
+            ).values(),
+          ]
+          if (!selectors.length)
+            throw new Error(
+              'Evidence lifecycle transitions require supporting selectors.',
+            )
+          if (
+            request.toLifecycle === 'supported' &&
+            (selectors.some(
+              (selector) =>
+                !observation.evidence.some(
+                  (item) =>
+                    knowledgeFreshnessKey(item.selector) ===
+                      knowledgeFreshnessKey(selector) && item.contentDigest,
+                ),
+            ) ||
+              (request.observedDigest &&
+                observation.evidence.some(
+                  (item) => item.contentDigest !== request.observedDigest,
+                )))
+          ) {
+            throw new Error(
+              'Support requires matching evidence digests for every selector.',
+            )
+          }
+          for (const selector of selectors) {
+            const evidence = observation.evidence.find(
+              (item) =>
+                knowledgeFreshnessKey(item.selector) ===
+                knowledgeFreshnessKey(selector),
+            )
+            payloads.push(
+              request.toLifecycle === 'supported'
+                ? {
+                    eventType: 'evidence.verified',
+                    payload: {
+                      payloadSchemaVersion: 1,
+                      observationId: request.recordId,
+                      selector,
+                      verifier: 'six-layer-lifecycle',
+                      verifiedAt: occurredAt,
+                      observedDigest: evidence!.contentDigest,
+                    },
+                  }
+                : {
+                    eventType: 'evidence.invalidated',
+                    payload: {
+                      payloadSchemaVersion: 1,
+                      observationId: request.recordId,
+                      selector,
+                      reason:
+                        request.toLifecycle === 'disputed'
+                          ? 'contradicted'
+                          : 'changed',
+                      detail: request.reason,
+                      invalidatedAt: occurredAt,
+                    },
+                  },
+            )
+          }
+        }
+        if (
+          request.toLifecycle === 'supported' &&
+          observation.evidence.length > 0 &&
+          observation.evidence.every((item) => {
+            const freshness =
+              state.freshness[knowledgeFreshnessKey(item.selector)]
+            return (
+              freshness?.state === 'verified' &&
+              freshness.observedDigest === item.contentDigest &&
+              (!request.observedDigest ||
+                request.observedDigest === item.contentDigest)
+            )
+          })
+        )
+          return current
+        const appended = this.appendKernel(
+          payloads.map(({ eventType, payload }) =>
+            MemoryEventDraftSchema.parse({
+              schemaVersion: 2,
+              eventSchemaVersion: 1,
+              eventId: `lifecycle:${randomUUID()}`,
+              eventType,
+              occurredAt,
+              projectId: request.projectId,
+              payload: {
+                ...objectValue(payload),
+                sixLayerTransition: transition,
+              },
+              sessionId: 'session:six-layer-lifecycle',
+            }),
+          ),
+          { projectId: request.projectId },
+        )
+        if (appended.status !== 'ok')
+          throw new MemoryV2StorageError(appended.error)
+        const updated = this.database
+          .query(
+            'SELECT record_json FROM memory_six_layer_projections WHERE record_id = ?1',
+          )
+          .get(request.recordId) as { record_json: string }
+        return SixLayerMemoryRecordSchema.parse(JSON.parse(updated.record_json))
+      })
+      .immediate()
   }
 
   async enqueueExtractionOutbox(request: {
@@ -3329,7 +3570,11 @@ export class BunSQLiteMemoryRepository
   async verifyBackupStore(request: {
     backupPath: string
   }): Promise<MemoryBackupVerification> {
-    return verifySQLiteBackupStore(request.backupPath, SCHEMA_VERSION, validateSchemaShape)
+    return verifySQLiteBackupStore(
+      request.backupPath,
+      SCHEMA_VERSION,
+      validateSchemaShape,
+    )
   }
 
   /** Validate a private copy before taking the live writer lock. Never swap
@@ -3365,8 +3610,11 @@ export class BunSQLiteMemoryRepository
         migrate(staged)
         validateSnapshot(staged, request.projectId)
         if (
-          readPragmaString(staged, 'PRAGMA journal_mode = DELETE', 'journal_mode') !==
-          'delete'
+          readPragmaString(
+            staged,
+            'PRAGMA journal_mode = DELETE',
+            'journal_mode',
+          ) !== 'delete'
         ) {
           throw incompatibleSchemaError()
         }
@@ -3374,7 +3622,11 @@ export class BunSQLiteMemoryRepository
         staged.close()
       }
       if (request.safetyPath) {
-        this.replaceFromSnapshot(stagedPath, request.safetyPath, request.projectId)
+        this.replaceFromSnapshot(
+          stagedPath,
+          request.safetyPath,
+          request.projectId,
+        )
       }
       return verification
     } finally {
@@ -4393,13 +4645,17 @@ function boundedBusyTimeout(value: number | undefined): number {
 function validateSnapshot(db: Database, projectId: string): void {
   validateSchemaShape(db, SCHEMA_VERSION)
   const bound = db
-    .query("SELECT value FROM memory_projection_metadata WHERE key = 'project_id'")
+    .query(
+      "SELECT value FROM memory_projection_metadata WHERE key = 'project_id'",
+    )
     .get() as { value: string } | null
   if (bound === null) {
     const hasRows =
       Boolean(db.query('SELECT 1 FROM memory_events LIMIT 1').get()) ||
       Boolean(db.query('SELECT 1 FROM memory_playbooks LIMIT 1').get()) ||
-      Boolean(db.query('SELECT 1 FROM playbook_shadow_observations LIMIT 1').get()) ||
+      Boolean(
+        db.query('SELECT 1 FROM playbook_shadow_observations LIMIT 1').get(),
+      ) ||
       SIX_LAYER_V8_TABLES.some((t) =>
         Boolean(db.query(`SELECT 1 FROM ${t} LIMIT 1`).get()),
       )
@@ -4428,25 +4684,49 @@ function validateSnapshot(db: Database, projectId: string): void {
   }
   if (
     db.query('PRAGMA main.foreign_key_check').get() ||
-    readPragmaString(db, 'PRAGMA main.integrity_check(1)', 'integrity_check') !== 'ok'
+    readPragmaString(
+      db,
+      'PRAGMA main.integrity_check(1)',
+      'integrity_check',
+    ) !== 'ok'
   )
     throw corruptStoreError()
 }
 
-function verifiedSafetyCopy(db: Database, path: string, version: number): number {
+function verifiedSafetyCopy(
+  db: Database,
+  path: string,
+  version: number,
+): number {
   const revision = readPragmaNumber(db, 'PRAGMA data_version', 'data_version')
   const receipt = createConsistentSQLiteBackup(db, path, version)
-  const verified = verifySQLiteBackupStore(path, SCHEMA_VERSION, validateSchemaShape)
-  if (!verified.valid || verified.schemaVersion !== version ||
-      verified.canonicalEventCount !== receipt.canonicalEventCount ||
-      verified.lastSequence !== receipt.lastSequence) throw corruptStoreError()
+  const verified = verifySQLiteBackupStore(
+    path,
+    SCHEMA_VERSION,
+    validateSchemaShape,
+  )
+  if (
+    !verified.valid ||
+    verified.schemaVersion !== version ||
+    verified.canonicalEventCount !== receipt.canonicalEventCount ||
+    verified.lastSequence !== receipt.lastSequence
+  )
+    throw corruptStoreError()
   return revision
 }
 
-function assertUnchanged(db: Database, revision: number, version: number): void {
-  if (readPragmaNumber(db, 'PRAGMA data_version', 'data_version') !== revision ||
-      readPragmaNumber(db, 'PRAGMA user_version', 'user_version') !== version) {
-    throw new Error('Memory store changed during backup. Retry when other writers have closed.')
+function assertUnchanged(
+  db: Database,
+  revision: number,
+  version: number,
+): void {
+  if (
+    readPragmaNumber(db, 'PRAGMA data_version', 'data_version') !== revision ||
+    readPragmaNumber(db, 'PRAGMA user_version', 'user_version') !== version
+  ) {
+    throw new Error(
+      'Memory store changed during backup. Retry when other writers have closed.',
+    )
   }
 }
 
@@ -4457,7 +4737,15 @@ function migrate(database: Database, livePath?: string): void {
     'user_version',
   )
   if (version < 0 || version > SCHEMA_VERSION) throw incompatibleSchemaError()
-  if (version === 0 && database.query("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) throw incompatibleSchemaError()
+  if (
+    version === 0 &&
+    database
+      .query(
+        "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
+      )
+      .get()
+  )
+    throw incompatibleSchemaError()
   // VACUUM INTO includes committed WAL frames. Check data_version again
   // under the write lock so the recovery copy matches the migrated state.
   let revision: number | undefined
@@ -4466,7 +4754,10 @@ function migrate(database: Database, livePath?: string): void {
     const dir = join(dirname(livePath), 'backups')
     if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 })
     assertSafeDirectory(dir)
-    safetyBackupPath = join(dir, `pre-upgrade-v${version}-${randomUUID()}.sqlite`)
+    safetyBackupPath = join(
+      dir,
+      `pre-upgrade-v${version}-${randomUUID()}.sqlite`,
+    )
     revision = verifiedSafetyCopy(database, safetyBackupPath, version)
     // Prune oldest pre-upgrade snapshots beyond 5 so repeated fault retries stay bounded.
     try {
@@ -4577,6 +4868,12 @@ function migrate(database: Database, livePath?: string): void {
     database.exec(MEMORY_PLAYBOOKS_DDL)
     database.exec(PLAYBOOK_SHADOW_OBSERVATIONS_DDL)
     database.exec(SIX_LAYER_V8_DDL)
+    // Preserve standalone rows written before durable rebuild inputs existed.
+    // Preferences, jobs and strategies have their own durable sources.
+    database.exec(`INSERT OR IGNORE INTO memory_six_layer_durable_records(record_id, project_id, lifecycle_override, record_json)
+      SELECT record_id, project_id, 0, record_json FROM memory_six_layer_projections
+      WHERE source_sequence = 0 AND record_id NOT GLOB 'pref:*'
+        AND record_id NOT GLOB 'episode:outbox:*' AND record_id NOT GLOB 'strategy:*'`)
     inferAndBindProject(database)
     // A v1->v2 migration replay must stay correct-and-complete: truncating it
     // would leave the projections partially applied while the migration commits,
@@ -5142,7 +5439,12 @@ function buildArchiveSearchMatches(
     let step = row.step ?? 0
     let toolName = row.tool_name ?? ''
     let toolCallId = row.tool_call_id ?? ''
-    let conversation: { role: ContextArchiveConversationSelector['role']; message?: ContextArchiveConversationSelector } | undefined
+    let conversation:
+      | {
+          role: ContextArchiveConversationSelector['role']
+          message?: ContextArchiveConversationSelector
+        }
+      | undefined
     if ((sources || row.tool_name === null) && !manifests.has(row.snapshot_id))
       manifests.set(row.snapshot_id, readArchiveSnapshot(database, row))
     const snapshot = manifests.get(row.snapshot_id)
@@ -5160,13 +5462,21 @@ function buildArchiveSearchMatches(
       // FTS indexes JSON; matches in reasoning, tool inputs, or JSON keys are not visible excerpts.
       if (!terms.every((term) => content.toLowerCase().includes(term))) continue
       const locator = contextArchiveLocator(message, provenance)
-      runId = locator ? provenance?.sourceRunId ?? runId : runId
+      runId = locator ? (provenance?.sourceRunId ?? runId) : runId
       step = provenance?.step ?? row.msg_index + (snapshot?.stepBase ?? 0)
       toolName = locator?.name ?? conversationArchiveName(message.role)
       // Reserved, deliberately not a canonical exact message key.
-      toolCallId = locator?.id ?? `ob-transcript:legacy:${row.snapshot_id}:${row.msg_index}`
-      conversation = { role: message.role, ...(locator?.message ? { message: locator.message } : {}) }
-    } else if (isReservedConversationArchiveKey(toolCallId) || toolName.startsWith('@openbuff/transcript:')) {
+      toolCallId =
+        locator?.id ??
+        `ob-transcript:legacy:${row.snapshot_id}:${row.msg_index}`
+      conversation = {
+        role: message.role,
+        ...(locator?.message ? { message: locator.message } : {}),
+      }
+    } else if (
+      isReservedConversationArchiveKey(toolCallId) ||
+      toolName.startsWith('@openbuff/transcript:')
+    ) {
       continue
     }
     const lowered = content.toLowerCase()
@@ -6512,15 +6822,38 @@ async function buildLexicalResult(
     .sort(compare)
   const observationCandidates = [...observations.values()]
     .map((state) => {
-      const selectors =
-        state.observation.selectors ??
-        state.observation.evidence.map(({ selector }) => selector)
-      const verified = state.observation.evidence.some((evidence) => {
-        const freshness = state.freshness.get(
-          knowledgeFreshnessKey(evidence.selector),
-        )
-        return freshness !== undefined && contextMatches(evidence, freshness)
-      })
+      const selectors = [
+        ...new Map(
+          [
+            ...(state.observation.selectors ?? []),
+            ...state.observation.evidence.map(({ selector }) => selector),
+          ].map((selector) => [knowledgeFreshnessKey(selector), selector]),
+        ).values(),
+      ]
+      const verified =
+        selectors.length > 0 &&
+        selectors.every((selector) => {
+          const evidence = state.observation.evidence.filter(
+            (item) =>
+              knowledgeFreshnessKey(item.selector) ===
+              knowledgeFreshnessKey(selector),
+          )
+          return (
+            evidence.length > 0 &&
+            evidence.every((item) => {
+              const freshness = state.freshness.get(
+                knowledgeFreshnessKey(item.selector),
+              )
+              return freshness !== undefined && contextMatches(item, freshness)
+            })
+          )
+        }) &&
+        state.observation.evidence.every((evidence) => {
+          const freshness = state.freshness.get(
+            knowledgeFreshnessKey(evidence.selector),
+          )
+          return freshness !== undefined && contextMatches(evidence, freshness)
+        })
       // Digest-freshness: true only when verified evidence carries a matching
       // contentDigest (chunk.hash for chunk selectors, not the file hash) plus
       // exact revision/snapshot equality already enforced by contextMatches.
@@ -6582,6 +6915,7 @@ async function buildLexicalResult(
       return {
         id: state.observation.observationId,
         state,
+        fullyVerified: verified,
         selectors,
         tier,
         usefulness,
@@ -6616,16 +6950,11 @@ async function buildLexicalResult(
 
   const limit = request.maxResultsPerCategory
   const verifiedCandidates = observationCandidates.filter(
-    ({ state }) =>
+    ({ state, fullyVerified }) =>
       !state.forgotten &&
       !state.superseded &&
       !state.corrected &&
-      state.observation.evidence.some((evidence) => {
-        const freshness = state.freshness.get(
-          knowledgeFreshnessKey(evidence.selector),
-        )
-        return freshness !== undefined && contextMatches(evidence, freshness)
-      }),
+      fullyVerified,
   )
   const reusableCandidates = observationCandidates.filter(
     ({ state }) =>
@@ -6645,10 +6974,17 @@ async function buildLexicalResult(
       selectors
         .map((selector) => {
           const freshness = state.freshness.get(knowledgeFreshnessKey(selector))
-          const evidence = state.observation.evidence.find(
-            (item) => selectorKey(item.selector) === selectorKey(selector),
+          const supportingEvidence = state.observation.evidence.filter(
+            (item) =>
+              knowledgeFreshnessKey(item.selector) ===
+              knowledgeFreshnessKey(selector),
           )
-          if (freshness && evidence && contextMatches(evidence, freshness))
+          const evidence = supportingEvidence[0]
+          if (
+            freshness &&
+            supportingEvidence.length &&
+            supportingEvidence.every((item) => contextMatches(item, freshness))
+          )
             return null
           const rereadReason =
             request.dependencyDigests &&
@@ -6717,7 +7053,11 @@ async function buildLexicalResult(
       ]
       const paths: string[] = []
       const symbols: string[] = []
-      const ranges: Array<{ path: string; startLine: number; endLine: number }> = []
+      const ranges: Array<{
+        path: string
+        startLine: number
+        endLine: number
+      }> = []
       let subject: string | undefined
       let predicate: string | undefined
       for (const sel of selectors) {
@@ -6812,6 +7152,9 @@ async function buildLexicalResult(
       reasons: ranking.reasons,
     }))
   const verifiedKnowledge = verifiedCandidates
+    .filter(
+      ({ id }) => !rereadCandidates.some((item) => item.observationId === id),
+    )
     .slice(0, limit)
     .map(({ state, ranking }) => {
       const verifiedSelectors = [...state.freshness].filter(

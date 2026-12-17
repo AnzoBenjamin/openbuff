@@ -405,7 +405,7 @@ impl IntelligenceEngine {
         if let (Some(receipt), Some(head)) = (request, head) {
             receipt.persist(&tx, &result, head.generation, head.journal_cursor)?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        crate::control::commit(|| tx.commit().map_err(|e| e.to_string()))?;
         Ok(result)
     }
 }

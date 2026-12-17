@@ -1,3 +1,4 @@
+import { controlledRequest, type NativeRequestControl } from './request-control'
 import { createHash } from 'node:crypto'
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
@@ -16,6 +17,12 @@ import {
 } from './ranker-model'
 import { sanitizeIndexCacheDir } from './index-store'
 import { statProjectFiles } from './file-walker'
+import {
+  createLiveProducerController,
+  type LiveProducerController,
+  type LiveProducerHost,
+} from './live-producers'
+import type { ProjectProducerCapability } from './producer-registry'
 import type { NativeSessionLease } from './repository-service-client'
 import type { IndexManager } from './index-manager'
 import type { EmbedFn } from './semantic'
@@ -53,9 +60,11 @@ export type SourceAnswer = {
   focusFiles?: QueryIndexResult[]
   snapshot?: IndexSnapshotIdentity
   sourceDigest?: string
+  unknownClosure?: boolean
   activeChannels?: string[]
   vectorMethod?: 'hnsw' | 'exhaustive'
   omittedChannels?: string[]
+  producerCapabilities?: ProjectProducerCapability[]
   indexMutationEpoch: number
   livePathOmitted?: boolean
   ready: boolean
@@ -73,6 +82,9 @@ export interface SourceIndexController extends SourceIndexReader {
   embedded(): Promise<IndexManager | undefined>
   /** Maintenance uses the selected transport, including its captured host environment. */
   nativeClient?(): ReturnType<typeof getNativeIndexClient>
+  /** Attach one run's authenticated execution host; release only its producers. */
+  attachProducerHost?(host: LiveProducerHost): () => Promise<void>
+  producerCapabilities?(): ProjectProducerCapability[]
   changed(delta: IndexMutationDelta): Promise<void>
   reconcile(force?: boolean): Promise<boolean>
   warmVectors(): Promise<number>
@@ -152,6 +164,8 @@ function nativeStatus(data: {
 }
 
 export interface OwnedSourceIndex extends SourceIndexController {
+  attachProducerHost(host: LiveProducerHost): () => Promise<void>
+  producerCapabilities(): ProjectProducerCapability[]
   /** Drain this controller, leaving other consumers of the workspace running. */
   close(): Promise<void>
 }
@@ -199,6 +213,71 @@ export function createSourceIndex(
       : semantic
   }
   let generation: Promise<Awaited<ReturnType<typeof select>>> | undefined
+  const producerAttachments = new Set<{
+    host: LiveProducerHost
+    producer?: LiveProducerController
+  }>()
+  let producersClosed = false
+  function producerCapabilities(): ProjectProducerCapability[] {
+    const result = new Map<string, ProjectProducerCapability>()
+    for (const attachment of producerAttachments) {
+      for (const capability of attachment.producer?.capabilities() ?? []) {
+        if (result.get(capability.language)?.activeTier !== 'precise')
+          result.set(capability.language, capability)
+      }
+    }
+    return [...result.values()]
+  }
+  function attachProducerHost(host: LiveProducerHost): () => Promise<void> {
+    if (producersClosed) return async () => {}
+    const attachment: {
+      host: LiveProducerHost
+      producer?: LiveProducerController
+    } = { host }
+    producerAttachments.add(attachment)
+    return async () => {
+      if (!producerAttachments.delete(attachment)) return
+      await attachment.producer?.dispose()
+    }
+  }
+  function updateProducers(
+    client: Awaited<ReturnType<typeof getNativeIndexClient>>,
+    result: Record<string, unknown>,
+  ) {
+    if (
+      producersClosed ||
+      result.state === 'conflict' ||
+      result.committed === false ||
+      result.uncertainty ||
+      result.pending ||
+      result.stale
+    )
+      return
+    const generation = result.generation
+    const sourceDigest = result.sourceDigest
+    if (
+      typeof generation !== 'number' ||
+      !Number.isSafeInteger(generation) ||
+      generation <= 0 ||
+      typeof sourceDigest !== 'string' ||
+      !sourceDigest
+    )
+      return
+    const invalidatedPaths = Array.isArray(result.invalidatedClosure)
+      ? result.invalidatedClosure.filter(
+          (p): p is string => typeof p === 'string',
+        )
+      : undefined
+    for (const attachment of producerAttachments) {
+      attachment.producer ??= createLiveProducerController({
+        root,
+        client,
+        exclude,
+        host: attachment.host,
+      })
+      attachment.producer.update({ generation, sourceDigest, invalidatedPaths })
+    }
+  }
   async function select() {
     if (config.enabled === false) throw new Error('Indexing disabled')
     const authority = await selectRepositoryIndexAuthority(root, env)
@@ -265,7 +344,10 @@ export function createSourceIndex(
     }
     return selected
   }
-  async function prepareBatch() {
+  async function prepareBatch(
+    control: NativeRequestControl = { signal: lifetime.signal },
+  ) {
+    control.signal?.throwIfAborted()
     const { native, manager } = await engine()
     if (!embed) return 0
     if (manager) {
@@ -274,11 +356,14 @@ export function createSourceIndex(
     }
     const client = await getNativeIndexClient(native)
     const { inputs, remaining, inventoryGeneration } =
-      await client.embeddingInputs({
-        modelFingerprint,
-        limit: Math.max(1, Math.min(embed.maxBatchSize ?? 32, 64)),
-        exclude,
-      })
+      await client.embeddingInputs(
+        {
+          modelFingerprint,
+          limit: Math.max(1, Math.min(embed.maxBatchSize ?? 32, 64)),
+          exclude,
+        },
+        control,
+      )
     const completed =
       typeof inventoryGeneration === 'number' &&
       Number.isSafeInteger(inventoryGeneration) &&
@@ -302,16 +387,23 @@ export function createSourceIndex(
           allowed.has(row.path) && !isMandatorySensitiveReadPath(row.path),
       )
       if (!batch.length) throw Error('No eligible embedding inputs')
-      const vectors = await embed(batch.map((row) => row.text))
+      const vectors = await controlledRequest(
+        embed(batch.map((row) => row.text)),
+        control,
+      )
+      control.signal?.throwIfAborted()
       if (vectors.length !== batch.length)
         throw Error('Incomplete embedding reply')
-      const { accepted } = await client.submitVectors({
-        modelFingerprint,
-        inputs: batch.map(({ text: _, ...chunk }, i) => ({
-          ...chunk,
-          vector: vectors[i]!,
-        })),
-      })
+      const { accepted } = await client.submitVectors(
+        {
+          modelFingerprint,
+          inputs: batch.map(({ text: _, ...chunk }, i) => ({
+            ...chunk,
+            vector: vectors[i]!,
+          })),
+        },
+        control,
+      )
       if (!accepted) throw Error('Embedding batch no longer current')
       if (accepted === inputs.length) inventory = completed
       semantic = remaining || accepted < inputs.length ? 'building' : 'ready'
@@ -338,6 +430,12 @@ export function createSourceIndex(
       return getNativeIndexClient(native)
     },
     async changed(delta) {
+      const invalidated = [
+        ...(delta.changedPaths ?? []),
+        ...(delta.deletedPaths ?? []),
+      ]
+      for (const attachment of producerAttachments)
+        attachment.producer?.invalidate(invalidated)
       const { manager, native } = await engine()
       if (manager) {
         manager.markPathsChanged(delta)
@@ -365,7 +463,10 @@ export function createSourceIndex(
               },
             ]
       if (embed) semantic = 'building'
-      await client.applyMutations({ changes, exclude })
+      await client.applyMutations(
+        { changes, exclude },
+        { signal: lifetime.signal },
+      )
     },
     async reconcile(force = false) {
       const { native, manager } = await engine()
@@ -373,9 +474,12 @@ export function createSourceIndex(
         if (force) manager.retryBuild()
         return manager.waitUntilReconciled(30_000)
       }
-      const result = await (
-        await getNativeIndexClient(native)
-      ).reconcile({ maxWatchers, force, maxFiles: config.maxFiles, exclude })
+      const client = await getNativeIndexClient(native)
+      const result = await client.reconcile(
+        { maxWatchers, force, maxFiles: config.maxFiles, exclude },
+        { signal: lifetime.signal },
+      )
+      updateProducers(client, result)
       return result.state === 'completed' && result.committed !== false
     },
     async status() {
@@ -415,8 +519,10 @@ export function createSourceIndex(
         timeoutMs = 2000,
         ...input
       } = request
+      const deadlineMs = Date.now() + timeoutMs
       signal?.throwIfAborted()
       const { native, manager } = await engine()
+      signal?.throwIfAborted()
       if (manager) {
         if (discovery) {
           if (!manager.getStatus?.().ready) {
@@ -464,12 +570,15 @@ export function createSourceIndex(
       ) {
         try {
           const client = await getNativeIndexClient(native)
-          const barrier = await client.reconcile({
-            queryBarrier: true,
-            maxWatchers,
-            maxFiles: config.maxFiles,
-            exclude,
-          })
+          const barrier = await client.reconcile(
+            {
+              queryBarrier: true,
+              maxWatchers,
+              maxFiles: config.maxFiles,
+              exclude,
+            },
+            { signal, deadlineMs },
+          )
           if (
             !inventory ||
             inventory.handle !== client.handle ||
@@ -479,13 +588,19 @@ export function createSourceIndex(
             barrier.uncertainty !== false ||
             semantic !== 'ready'
           ) {
-            await warmVectors()
+            // Query warmup owns its cancellation independently of explicit
+            // background inventory preparation from another caller.
+            await prepareBatch({ signal, deadlineMs })
           }
           signal?.throwIfAborted()
-          ;[queryVector] = await embed([text])
+          ;[queryVector] = await controlledRequest(embed([text]), {
+            signal,
+            deadlineMs,
+          })
           if (!queryVector?.length || !queryVector.every(Number.isFinite))
             throw Error('Invalid query vector')
         } catch (error) {
+          signal?.throwIfAborted()
           if (error instanceof RepositoryServiceError) throw error
           semantic = 'unavailable'
           queryVector = undefined
@@ -501,9 +616,16 @@ export function createSourceIndex(
         maxWatches: maxWatchers,
         maxFiles: config.maxFiles,
         linearRanker,
+        signal,
+        deadlineMs,
         ...(queryVector ? { queryVector, modelFingerprint } : {}),
       })
       signal?.throwIfAborted()
+      if (producerAttachments.size)
+        updateProducers(await getNativeIndexClient(native), {
+          ...result,
+          generation: result.snapshot.workspaceRevision,
+        })
       const status = nativeStatus({
         ...result,
         ready: true,
@@ -511,30 +633,87 @@ export function createSourceIndex(
         semantic: semanticAt(result.snapshot.workspaceRevision),
         coverage: result.coverage,
       })
-      return { ...result, ready: true, status }
+      return {
+        ...result,
+        ready: true,
+        status,
+        producerCapabilities: producerCapabilities(),
+      }
     },
   }
   const active = new Set<Promise<unknown>>()
+  const lifetime = new AbortController()
   let closing: Promise<void> | undefined
   function run<T>(operation: () => Promise<T>): Promise<T> {
     if (closing) return Promise.reject(new Error('Source index closed'))
-    const pending = operation().finally(() => active.delete(pending))
+    const pending = controlledRequest(operation(), {
+      signal: lifetime.signal,
+    }).finally(() => active.delete(pending))
     active.add(pending)
     return pending
   }
   return {
     root,
+    attachProducerHost,
+    producerCapabilities,
     embedded: () => run(controller.embedded),
     nativeClient: () => run(controller.nativeClient!),
     changed: (delta) => run(() => controller.changed(delta)),
     reconcile: (force) => run(() => controller.reconcile(force)),
     status: () => run(controller.status),
     warmVectors: () => run(warmVectors),
-    query: (text, request) => run(() => controller.query(text, request)),
+    query: (text, request = {}) =>
+      run(() => {
+        const cancellation = new AbortController()
+        const signal = AbortSignal.any([
+          lifetime.signal,
+          cancellation.signal,
+          ...(request.signal ? [request.signal] : []),
+        ])
+        const deadlineMs = Date.now() + (request.timeoutMs ?? 2_000)
+        return controlledRequest(
+          controller.query(text, { ...request, signal }),
+          { signal, deadlineMs },
+          () => {
+            cancellation.abort(
+              Object.assign(new Error('Source query deadline exceeded'), {
+                name: 'TimeoutError',
+              }),
+            )
+          },
+        )
+      }),
     close() {
-      return (closing ??= Promise.allSettled(active).then(() =>
-        lease.release?.(),
-      ))
+      return (closing ??= (async () => {
+        producersClosed = true
+        const producers = [...producerAttachments]
+        producerAttachments.clear()
+        await Promise.allSettled(
+          producers.map((attachment) => attachment.producer?.dispose()),
+        )
+        // Healthy in-flight reads drain normally. A stalled caller has a
+        // bounded teardown grace period and cannot retain this lease forever.
+        const grace = active.size
+          ? setTimeout(
+              () =>
+                lifetime.abort(
+                  Object.assign(new Error('Source index closed'), {
+                    name: 'AbortError',
+                  }),
+                ),
+              2_000,
+            )
+          : undefined
+        try {
+          await Promise.allSettled(active)
+        } finally {
+          if (grace) clearTimeout(grace)
+        }
+        lease.released = true
+        await controlledRequest(Promise.resolve(lease.release?.()), {
+          deadlineMs: Date.now() + 1_000,
+        }).catch(() => {})
+      })())
     },
   }
 }

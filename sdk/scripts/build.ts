@@ -17,6 +17,10 @@ import {
   repairEsmExportRenames,
 } from './esm-export-fixup'
 import { verifyPublicDeclarations } from './verify-public-declarations'
+import {
+  packageSdkRepositoryIntelligence,
+  sdkNativeMode,
+} from './package-native'
 
 const workspaceNodeModules = join(import.meta.dir, '..', 'node_modules')
 const existingNodePath = process.env.NODE_PATH ?? ''
@@ -36,6 +40,11 @@ async function build() {
   await rm('dist', { recursive: true, force: true })
 
   await mkdir('./dist', { recursive: true })
+
+  // An explicit release mode must fail before building a host-only package.
+  const nativeMode = sdkNativeMode(process.env)
+  console.log(`Packaging native repository intelligence (${nativeMode})...`)
+  await packageSdkRepositoryIntelligence(resolve('dist'), { mode: nativeMode })
 
   // Read external dependencies from package.json
   const pkgText = await Bun.file('./package.json').text()
@@ -251,6 +260,7 @@ async function build() {
     'CodebuffClient',
     'run',
     'createMcpServer',
+    'createSourceIndex',
     'getCustomToolDefinition',
     'supportsStreamDirectory',
     'isMemoryArtifactPersistenceAllowed',
@@ -290,10 +300,19 @@ async function fixDuplicateImports() {
     // This SDK depends on Zod 4: its package root and /v4 export the same
     // namespace. dts-bundle-generator can emit both as `z` when declaration
     // types reach packages using different specifiers. Bind it exactly once.
-    const zodImports = /^import\s+(z|\{[^}\r\n]*\})\s+from\s+(['"])zod(?:\/v4)?\2;?[ \t]*\r?\n/gm
-    const zodNames = [...new Set([...content.matchAll(zodImports)].flatMap((match) =>
-      match[1]!.replace(/^\{|\}$/g, '').split(',').map((name) => name.trim()).filter(Boolean),
-    ))]
+    const zodImports =
+      /^import\s+(z|\{[^}\r\n]*\})\s+from\s+(['"])zod(?:\/v4)?\2;?[ \t]*\r?\n/gm
+    const zodNames = [
+      ...new Set(
+        [...content.matchAll(zodImports)].flatMap((match) =>
+          match[1]!
+            .replace(/^\{|\}$/g, '')
+            .split(',')
+            .map((name) => name.trim())
+            .filter(Boolean),
+        ),
+      ),
+    ]
     let firstZodImport = true
     content = content.replace(zodImports, () => {
       if (!firstZodImport) return ''

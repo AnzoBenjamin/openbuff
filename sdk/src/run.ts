@@ -1,4 +1,5 @@
 import { keepHostBackgroundLifecycle } from '@codebuff/common/types/agent-coordination'
+import { createLiveProducerHost, type OwnedLiveProducerHost } from './services/live-producer-host'
 import { createValidationReceiptRegistry } from './services/validation-receipts'
 import {
   buildContextArchiveBodyReader,
@@ -3882,6 +3883,8 @@ async function runOnce(
     warn: () => logger?.warn({}, 'Coordination inbox could not retain a notice'),
   })
   let ownedSource: ReturnType<typeof createSourceIndex> | undefined
+  let liveProducerHost: OwnedLiveProducerHost | undefined
+  let releaseProducerHost: (() => Promise<void>) | undefined
   try {
     if (liveCoordination && !runSignal.aborted) {
       releaseCoordination = await liveCoordination.bindLive((text, allowed) => {
@@ -3906,6 +3909,40 @@ async function runOnce(
       : undefined
     if (sourceIndex && cwd && path.resolve(sourceIndex.root) !== path.resolve(cwd)) {
       throw new Error('Source index and run must use the same project root')
+    }
+    if (
+      sourceIndex?.attachProducerHost &&
+      cwd &&
+      !mainPlanOnly &&
+      !resumeInterruptedTurn
+    ) {
+      liveProducerHost = createLiveProducerHost({
+        cwd,
+        fs,
+        spawn,
+        readPolicy: hostServices.readPolicy,
+        environment: hostEnvironment,
+        resourceFactory: (spec, request) => {
+          const scope = executionScopeRegistry.resolve(request.execution)
+          return scope.ok ? scope.value.lspResources(spec, request) : scope
+        },
+        executionContext(signal) {
+          const root = [...registeredActors.values()].find(
+            (entry) =>
+              !entry.parentActor && entry.actor.runId === entry.actor.rootRunId,
+          )
+          if (!root || isProjectOnlyReadPolicy(root.readPolicy))
+            throw new Error(
+              'Automatic language producers require a registered local actor',
+            )
+          const context = contextForInternalActor(root.actor)
+          return {
+            execution: context.execution,
+            signal: signal ? AbortSignal.any([runSignal, signal]) : runSignal,
+          }
+        },
+      })
+      releaseProducerHost = sourceIndex.attachProducerHost(liveProducerHost)
     }
     // Source hints may lag a confirmed edit. An unavailable index cannot undo an edit.
     const notifySource = async (event?: FilesystemMutationEvent) => {
@@ -5528,6 +5565,15 @@ async function runOnce(
         await agentJobs?.close()
         await retryBrowserCleanup(() => browserResearch.close())
       } finally {
+        try {
+          await releaseProducerHost?.().catch(() =>
+            logger?.warn('Language producer release failed'),
+          )
+        } finally {
+          await liveProducerHost
+            ?.dispose()
+            .catch(() => logger?.warn('Language producer cleanup failed'))
+        }
         await ownedSource?.close().catch(() => logger?.warn('Source index release failed'))
         ;(validationReceipts as { close?: () => void } | undefined)?.close?.()
       }

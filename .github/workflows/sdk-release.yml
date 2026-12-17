@@ -1,77 +1,144 @@
 name: Release Production (SDK)
 
+# Run sdk/scripts/verify.ts and verify-installed.ts on the already-versioned
+# commit, qualify that exact candidate, then promote it here without rebuilding.
 on:
   workflow_dispatch:
     inputs:
-      version_type:
-        description: 'Version bump type'
+      mode:
+        description: 'Build a candidate or promote an independently qualified candidate'
         required: true
-        default: 'patch'
+        default: promote
         type: choice
-        options:
-          - patch
-          - minor
-          - major
+        options: [candidate, promote]
+      release_commit:
+        description: 'Full already-versioned commit used by the qualification run'
+        required: true
+        type: string
+      release_version:
+        description: 'Already-committed production SDK version'
+        required: true
+        type: string
+      qualification_run_id:
+        description: 'Required for promote: successful protected qualification workflow run'
+        required: false
+        type: string
+
+concurrency:
+  group: sdk-prod-release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
   id-token: write
 
 jobs:
-  # First job: Prepare production release
-  release-sdk:
-    runs-on: ubuntu-26.04
-    outputs:
-      new_version: ${{ steps.bump_version.outputs.new_version }}
+  build-sdk-native-assets:
+    if: inputs.mode == 'candidate'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {
+              os: ubuntu-24.04,
+              target: linux-x64,
+              rust-target: x86_64-unknown-linux-gnu,
+            }
+          - {
+              os: ubuntu-24.04-arm,
+              target: linux-arm64,
+              rust-target: aarch64-unknown-linux-gnu,
+            }
+          - {
+              os: macos-15-intel,
+              target: darwin-x64,
+              rust-target: x86_64-apple-darwin,
+            }
+          - {
+              os: macos-15,
+              target: darwin-arm64,
+              rust-target: aarch64-apple-darwin,
+            }
+          - {
+              os: windows-latest,
+              target: win32-x64,
+              rust-target: x86_64-pc-windows-msvc,
+            }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
+          ref: ${{ inputs.release_commit }}
       - uses: ./.github/actions/setup-project
-
-      - name: Calculate and update production version
-        id: bump_version
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.rust-target }}
+      - name: Build and stage revision-matched SDK intelligence sidecar
+        working-directory: rust
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          NATIVE_TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust-target }}
+          NATIVE_ASSET_ROOT: ${{ runner.temp }}/sdk-native-assets
         run: |
-          cd sdk
+          set -euo pipefail
+          test "$RELEASE_COMMIT" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cargo build --locked --release --target "$RUST_TARGET" -p openbuff-intelligence
+          bun --no-env-file --no-install -e '
+            import path from "node:path";
+            import { packageSdkNativeTarget } from "../sdk/scripts/package-native.ts";
+            const target = process.env.NATIVE_TARGET;
+            const executable = path.resolve("target", process.env.RUST_TARGET, "release", target === "win32-x64" ? "openbuff-intelligence.exe" : "openbuff-intelligence");
+            await packageSdkNativeTarget({ directory: path.join(process.env.NATIVE_ASSET_ROOT, target), target, executable });
+            const probe = Bun.spawnSync([executable, "--version"]);
+            if (probe.exitCode !== 0 || !probe.stdout.toString().includes("protocol=1,2")) throw new Error("Native SDK candidate did not start");
+          '
+          archive="$RUNNER_TEMP/sdk-native-${NATIVE_TARGET}.tar.gz"
+          native_root="$NATIVE_ASSET_ROOT"
+          if command -v cygpath >/dev/null 2>&1; then
+            archive="$(cygpath -u "$archive")"
+            native_root="$(cygpath -u "$native_root")"
+          fi
+          tar -czf "$archive" -C "$native_root" "$NATIVE_TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdk-native-${{ matrix.target }}
+          path: ${{ runner.temp }}/sdk-native-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
-          # Get current version and bump it
-          CURRENT_VERSION=$(bun -e "console.log(require('./package.json').version)")
-          echo "Current version: $CURRENT_VERSION"
-
-          # Bump version using Node.js semver since npm doesn't work with workspace: protocol
-          NEW_VERSION=$(node -e "
-            const fs = require('fs');
-            const semver = require('semver');
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            const newVersion = semver.inc(pkg.version, '${{ inputs.version_type }}');
-            pkg.version = newVersion;
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\\n');
-            console.log(newVersion);
-          ")
-
-          echo "New production version: $NEW_VERSION"
-          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
-
-      - name: Configure git
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Commit and push version bump
-        run: |
-          git stash
-          git pull --rebase origin main
-          git stash pop
-          git add sdk/package.json
-          git commit -m "Bump SDK version to ${{ steps.bump_version.outputs.new_version }}"
-
-      - name: Set up pinned Node.js for verification and publishing
-        uses: actions/setup-node@v6
+  build-sdk-candidate:
+    if: inputs.mode == 'candidate'
+    needs: build-sdk-native-assets
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_commit }}
+      - uses: ./.github/actions/setup-project
+      - uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
-          registry-url: https://registry.npmjs.org/
-
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Download all five revision-matched native SDK asset sets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: sdk-native-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/sdk-native-archives
+      - name: Extract all target packages with executable permissions preserved
+        shell: bash
+        env:
+          NATIVE_ARCHIVES: ${{ runner.temp }}/sdk-native-archives
+          NATIVE_ASSET_ROOT: ${{ runner.temp }}/sdk-native-assets
+        run: |
+          set -euo pipefail
+          mkdir "$NATIVE_ASSET_ROOT"
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            tar -xzf "$NATIVE_ARCHIVES/sdk-native-${target}.tar.gz" -C "$NATIVE_ASSET_ROOT"
+          done
       - name: Prepare offline lifecycle namespaces
         run: |
           command -v ip
@@ -79,30 +146,23 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
-
-      - name: Pin Rust toolchain for repository intelligence contracts
-        uses: dtolnay/rust-toolchain@1.99.1
-
-      - name: Verify revision-matched repository intelligence contracts receipt
-        working-directory: evals
-        run: |
-          bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/intel-contracts"
-          bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/intel-contracts" --contracts-only --commit "$(git rev-parse HEAD)"
-
       - name: Build and verify the exact SDK candidate
         id: candidate
         working-directory: sdk
-        shell: bash
         env:
-          SDK_VERSION: ${{ steps.bump_version.outputs.new_version }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          SDK_VERSION: ${{ inputs.release_version }}
+          OPENBUFF_SDK_NATIVE_MODE: production
+          OPENBUFF_SDK_NATIVE_ASSETS_DIR: ${{ runner.temp }}/sdk-native-assets
+          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE: '1'
         run: |
           set -euo pipefail
-          candidate_parent="$(mktemp -d "$RUNNER_TEMP/openbuff-sdk-release.XXXXXX")"
-          candidate_dir="$(cd "$candidate_parent" && pwd -P)/candidate"
+          test "$RELEASE_COMMIT" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(bun -e 'console.log(require("./package.json").version)')" = "$SDK_VERSION"
+          candidate_dir="$RUNNER_TEMP/sdk-candidate"
           bun --no-env-file --no-install run scripts/verify.ts --require-packed-lifecycle --candidate-dir "$candidate_dir"
-          # Use the digest recorded by the successful verifier, not a newly
-          # calculated checksum of whatever happens to be on disk at publish time.
-          digest="$(jq -er --arg version "$SDK_VERSION" 'select(.version == $version) | .sha256 | select(test("^[a-f0-9]{64}$"))' "$candidate_dir/verification.json")"
+          digest="$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' "$candidate_dir/verification.json")"
           printf 'directory=%s\nsha256=%s\n' "$candidate_dir" "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Verify a clean locked SDK installation on pinned Node
@@ -115,17 +175,84 @@ jobs:
             bun --no-env-file --no-install run scripts/verify-installed.ts \
             --candidate-dir "$SDK_CANDIDATE_DIR" --sha256 "$SDK_CANDIDATE_SHA256" \
             --require-pinned-node --fetch-locked-cache
+      - name: Retain unqualified SDK candidate for independent qualification
+        uses: actions/upload-artifact@v7
+        with:
+          name: repository-intelligence-candidate-sdk
+          path: ${{ steps.candidate.outputs.directory }}/
+          if-no-files-found: error
 
-      - name: Publish the verified SDK archive to npm
-        working-directory: sdk
+  release-sdk:
+    if: inputs.mode == 'promote'
+    environment: production
+    runs-on: ubuntu-26.04
+    env:
+      RELEASE_COMMIT: ${{ inputs.release_commit }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+    steps:
+      - name: Set temporary paths for promotion
+        run: |
+          {
+            echo "QUALIFICATION_DIR=$RUNNER_TEMP/intelligence-qualification"
+            echo "ARTIFACT_ROOT=$RUNNER_TEMP/intelligence-candidate"
+            echo "BROKER_KEY_PATH=$RUNNER_TEMP/independent-broker.pem"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_commit }}
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Set up pinned Node.js for publishing
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org/
+
+      - name: Admit trusted qualification run and independent key
         env:
-          SDK_CANDIDATE_DIR: ${{ steps.candidate.outputs.directory }}
-          SDK_CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
-          SDK_VERSION: ${{ steps.bump_version.outputs.new_version }}
+          GH_TOKEN: ${{ github.token }}
+          BROKER_PUBLIC_KEY: ${{ secrets.INTELLIGENCE_BROKER_PUBLIC_KEY }}
         run: |
-          bun --no-env-file --no-install run scripts/publish.ts --publish \
-            --candidate-dir "$SDK_CANDIDATE_DIR" --sha256 "$SDK_CANDIDATE_SHA256" --version "$SDK_VERSION"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test -n "$BROKER_PUBLIC_KEY"
+          bun --no-env-file --no-install evals/repository-intelligence/release-workflow.ts \
+            --run-id "$QUALIFICATION_RUN_ID" --commit "$RELEASE_COMMIT" \
+            --workflow-path .github/workflows/repository-intelligence-qualification.yml --repository "$GITHUB_REPOSITORY"
+          bun -e 'await Bun.write(process.env.BROKER_KEY_PATH, process.env.BROKER_PUBLIC_KEY);'
+          chmod 600 "$BROKER_KEY_PATH"
+          test "$(bun -e 'console.log(require("./sdk/package.json").version)')" = "$RELEASE_VERSION"
 
-      - name: Push to git
+      - name: Download trusted full qualification evidence
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-intelligence-qualification-sdk
+          run-id: ${{ inputs.qualification_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.QUALIFICATION_DIR }}
+
+      - name: Download exact qualified SDK candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-intelligence-candidate-sdk
+          run-id: ${{ inputs.qualification_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ env.ARTIFACT_ROOT }}
+
+      - name: Publish fully qualified SDK archive to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          git push
+          set -euo pipefail
+          chmod 700 "$ARTIFACT_ROOT"
+          # The publisher replays the complete signed qualification immediately
+          # before npm and compares its private archive snapshot with that manifest.
+          digest="$(bun -e 'console.log((await Bun.file(process.env.ARTIFACT_ROOT + "/verification.json").json()).sha256)')"
+          bun --no-env-file --no-install sdk/scripts/publish.ts --publish \
+            --candidate-dir "$ARTIFACT_ROOT" --sha256 "$digest" --version "$RELEASE_VERSION" \
+            --qualification-dir "$QUALIFICATION_DIR" --broker-public-key "$BROKER_KEY_PATH" \
+            --release-commit "$RELEASE_COMMIT" --qualification-run-id "$QUALIFICATION_RUN_ID" \
+            --repository "$GITHUB_REPOSITORY"

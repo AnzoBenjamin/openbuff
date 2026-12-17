@@ -1,16 +1,27 @@
 import { describe, expect, test } from 'bun:test'
 
-import { triggerWorkflow, validateVersionType } from '../../scripts/release'
+import { triggerWorkflow, validateReleaseInputs } from '../../scripts/release'
+
+const inputs = {
+  release_commit: 'a'.repeat(40),
+  release_version: '1.2.3',
+  qualification_run_id: '42',
+}
 
 describe('release workflow dispatch', () => {
-  test('accepts only workflow-supported version types', () => {
-    expect(validateVersionType('patch')).toBe('patch')
-    expect(validateVersionType('minor')).toBe('minor')
-    expect(validateVersionType('major')).toBe('major')
-    expect(() => validateVersionType('1.2.3')).toThrow('Invalid release')
-    expect(() => validateVersionType('patch; echo injected')).toThrow(
-      'Invalid release',
-    )
+  test('requires a full final revision, already-committed production version and qualification run', () => {
+    expect(validateReleaseInputs(inputs)).toEqual(inputs)
+    for (const patch of [
+      { release_commit: 'main' },
+      { release_version: 'patch' },
+      { qualification_run_id: '' },
+      { release_commit: 'patch; echo injected' },
+      { release_version: '1.2.3-beta.1' },
+    ]) {
+      expect(() => validateReleaseInputs({ ...inputs, ...patch })).toThrow(
+        'already-versioned',
+      )
+    }
   })
 
   test('requires a successful dispatch and verifies the created run', async () => {
@@ -37,7 +48,7 @@ describe('release workflow dispatch', () => {
       })
     }) as unknown as typeof fetch
 
-    const result = await triggerWorkflow('patch', {
+    const result = await triggerWorkflow(inputs, {
       token: 'secret-token',
       fetchImpl,
       verificationAttempts: 1,
@@ -48,9 +59,7 @@ describe('release workflow dispatch', () => {
       htmlUrl: 'https://github.test/run/123',
     })
     expect(requests).toHaveLength(2)
-    expect(requests[0].init?.body).toBe(
-      JSON.stringify({ ref: 'main', inputs: { version_type: 'patch' } }),
-    )
+    expect(requests[0].init?.body).toBe(JSON.stringify({ ref: 'main', inputs }))
     expect(
       (requests[0].init?.headers as Record<string, string>).Authorization,
     ).toBe('Bearer secret-token')
@@ -66,7 +75,7 @@ describe('release workflow dispatch', () => {
       )) as unknown as typeof fetch
 
     await expect(
-      triggerWorkflow('patch', {
+      triggerWorkflow(inputs, {
         token: 'bad-token',
         fetchImpl,
         verificationAttempts: 1,
@@ -83,7 +92,7 @@ describe('release workflow dispatch', () => {
     }) as unknown as typeof fetch
 
     await expect(
-      triggerWorkflow('patch', {
+      triggerWorkflow(inputs, {
         token: 'token',
         fetchImpl,
         sleep: async () => {},

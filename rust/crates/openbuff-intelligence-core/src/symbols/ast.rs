@@ -345,8 +345,23 @@ pub(super) fn extract(
     let mut references = BTreeSet::new();
     let mut owners = Vec::new();
     let mut declarations = HashSet::new();
-    let mut captures = cursor.captures(query, root, source.as_bytes());
+    let mut progress = |_: &tree_sitter::QueryCursorState| {
+        if crate::control::checkpoint().is_err() {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let mut captures = cursor.captures_with_options(
+        query,
+        root,
+        source.as_bytes(),
+        tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress),
+    );
     while let Some((matched, index)) = captures.next() {
+        if crate::control::checkpoint().is_err() {
+            return ParseStatus::ParseFailed;
+        }
         let capture = matched.captures[*index];
         let node = capture.node;
         let tag = query.capture_names()[capture.index as usize];

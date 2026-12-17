@@ -170,11 +170,20 @@ export type {
   ProjectProducerCapability,
   SupportedCodeMapLanguage,
 } from './scip-runner'
+export { createLiveProducerController } from './live-producers'
+export type {
+  LiveProducerBasis,
+  LiveProducerController,
+  LiveProducerHost,
+  LiveProducerReport,
+} from './live-producers'
 export {
   DEFAULT_LSP_SERVER_ARGS,
+  collectLspRelationships,
   runLspWorker,
 } from './lsp-worker'
 export type {
+  LspRelationshipPort,
   LspWorkerRequest,
   LspWorkerResult,
 } from './lsp-worker'

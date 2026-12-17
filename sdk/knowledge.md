@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Native repository intelligence completion
+
+- `sdk/src/tools/query-index.ts`, `services/repository-intelligence.ts`, and the MCP query adapter share the bounded native v2 index path. Installed SDK ESM and CommonJS consumers resolve and verify their packaged native assets rather than relying on repository-local Rust binaries.
+- `services/live-producer-host.ts` owns bounded language-producer execution and authenticated updates. SDK memory retrieval keeps lifecycle retractions and active-only visibility consistent across actor dispatch and index refresh.
+
 ## Repository intelligence v2 (2026-12-16)
 
 - `sdk/src/tools/query-index.ts`, `sdk/src/services/repository-intelligence.ts`, and `sdk/src/mcp/query-source-index.ts` route source retrieval through `SourceIndex` (`openbuff-intelligence` v2 when native is active) with bounded focus lookups, per-delivery ignore/containment revalidation, and MCP surface parity (`sdk/src/mcp/server.ts`).

@@ -359,9 +359,22 @@ export type ObservationReusedPayload = z.infer<
   typeof ObservationReusedPayloadSchema
 >
 
+// Optional lifecycle intent remains in canonical exports and projection replay.
+const sixLayerTransitionShape = {
+  reason: z.string().min(1).max(4096),
+  supersededById: ObservationIdSchema.optional(),
+}
+
 export const EvidenceVerifiedPayloadSchema = z
   .object({
     ...payloadVersionShape,
+    sixLayerTransition: z
+      .object({
+        ...sixLayerTransitionShape,
+        toLifecycle: z.literal('supported'),
+      })
+      .strict()
+      .optional(),
     observationId: ObservationIdSchema,
     selector: MemorySelectorSchema,
     verifier: z.string().min(1).max(256),
@@ -383,6 +396,13 @@ export type EvidenceVerifiedPayload = z.infer<
 export const EvidenceInvalidatedPayloadSchema = z
   .object({
     ...payloadVersionShape,
+    sixLayerTransition: z
+      .object({
+        ...sixLayerTransitionShape,
+        toLifecycle: z.enum(['candidate', 'stale', 'disputed']),
+      })
+      .strict()
+      .optional(),
     observationId: ObservationIdSchema,
     selector: MemorySelectorSchema,
     reason: z.enum([
@@ -465,6 +485,19 @@ export type ClaimCorrectedPayload = z.infer<typeof ClaimCorrectedPayloadSchema>
 export const ClaimForgottenPayloadSchema = z
   .object({
     ...payloadVersionShape,
+    sixLayerTransition: z
+      .object({
+        ...sixLayerTransitionShape,
+        toLifecycle: z.enum([
+          'corrected',
+          'superseded',
+          'expired',
+          'retired',
+          'forgotten',
+        ]),
+      })
+      .strict()
+      .optional(),
     observationIds: z.array(ObservationIdSchema).min(1).max(100),
     reason: z.enum([
       'user-request',

@@ -109,7 +109,17 @@ pub fn append_journal_event(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
 
-    let outcome = append_in_transaction(&tx, repository_id, worktree_id, path, kind, digest, idempotency_key, now_ms, max_pending_events)?;
+    let outcome = append_in_transaction(
+        &tx,
+        repository_id,
+        worktree_id,
+        path,
+        kind,
+        digest,
+        idempotency_key,
+        now_ms,
+        max_pending_events,
+    )?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(outcome)
 }
@@ -203,8 +213,11 @@ pub(crate) fn append_in_transaction(
 
     next_seq += 1;
     if let Some((idem, hash)) = identity {
-        tx.execute("INSERT INTO journal_receipts VALUES (?1,?2,?3,?4,?5)",
-            params![repository_id, worktree_id, idem, hash, next_seq]).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO journal_receipts VALUES (?1,?2,?3,?4,?5)",
+            params![repository_id, worktree_id, idem, hash, next_seq],
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     // Collapse queue bursts exceeding budget into an explicit durable gap!
@@ -320,8 +333,7 @@ pub fn read_unconsumed_events(
                 let kind: WatchEventKind = serde_json::from_str(&kind_str).unwrap_or(
                     WatchEventKind::Gap {
                         reason: "corrupt-journal-kind".into(),
-                    },
-                );
+                    });
                 Ok(DurableJournalEntry {
                     seq: r.get::<_, i64>(0)? as u64,
                     path: r.get(1)?,

@@ -129,7 +129,11 @@ pub fn kv_get(db: &Connection, key: &KvKey) -> Result<Value, String> {
     }
 }
 
-pub fn kv_batch(db: &mut Connection, input: KvBatch, version_prefix: &str) -> Result<Value, String> {
+pub fn kv_batch(
+    db: &mut Connection,
+    input: KvBatch,
+    version_prefix: &str,
+) -> Result<Value, String> {
     if input.checks.len() + input.puts.len() + input.deletes.len() > MAX_KV_BATCH {
         return Err("Batch budget exceeded".into());
     }
@@ -159,7 +163,9 @@ pub fn kv_batch(db: &mut Connection, input: KvBatch, version_prefix: &str) -> Re
         }
     }
     let mut sequence: i64 = tx
-        .query_row("SELECT value FROM metadata WHERE key='sequence'", [], |r| r.get(0))
+        .query_row("SELECT value FROM metadata WHERE key='sequence'", [], |r| {
+            r.get(0)
+        })
         .map_err(|e| e.to_string())?;
     let mut versions = Vec::new();
     let mut writes = 0usize;
@@ -196,10 +202,16 @@ pub fn kv_batch(db: &mut Connection, input: KvBatch, version_prefix: &str) -> Re
             )
             .map_err(|e| e.to_string())?;
     }
-    tx.execute("UPDATE metadata SET value=?1 WHERE key='sequence'", [sequence])
-        .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE metadata SET value=value+1 WHERE key='transactions'", [])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE metadata SET value=?1 WHERE key='sequence'",
+        [sequence],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE metadata SET value=value+1 WHERE key='transactions'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE metadata SET value=value+?1 WHERE key='writes'",
         [writes as i64],
@@ -306,7 +318,11 @@ pub fn kv_query(db: &Connection, request: KvQuery) -> Result<Value, String> {
     })
 }
 
-pub fn kv_stats(db: &Connection, scope: Option<KvScope>, backend_name: &str) -> Result<Value, String> {
+pub fn kv_stats(
+    db: &Connection,
+    scope: Option<KvScope>,
+    backend_name: &str,
+) -> Result<Value, String> {
     let (records, bytes): (i64, i64) = if let Some(scope) = scope {
         valid_scope(&scope)?;
         db.query_row(
@@ -325,10 +341,16 @@ pub fn kv_stats(db: &Connection, scope: Option<KvScope>, backend_name: &str) -> 
         .map_err(|e| e.to_string())?
     };
     let transactions: i64 = db
-        .query_row("SELECT value FROM metadata WHERE key='transactions'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM metadata WHERE key='transactions'",
+            [],
+            |r| r.get(0),
+        )
         .map_err(|e| e.to_string())?;
     let writes: i64 = db
-        .query_row("SELECT value FROM metadata WHERE key='writes'", [], |r| r.get(0))
+        .query_row("SELECT value FROM metadata WHERE key='writes'", [], |r| {
+            r.get(0)
+        })
         .map_err(|e| e.to_string())?;
     Ok(json!({
         "backend": backend_name,

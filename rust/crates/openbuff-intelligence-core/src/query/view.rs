@@ -78,6 +78,8 @@ pub(super) struct QueryView<'a> {
     exclusions: Vec<(bool, IgnoreMatcher)>,
     fs_cache: RefCell<BTreeMap<String, bool>>,
     dirs: RefCell<BTreeMap<PathBuf, bool>>,
+    staging: bool,
+    draft_paths: BTreeSet<String>,
 }
 
 fn normalize_prefix(path: &str) -> String {
@@ -142,6 +144,7 @@ impl<'a> QueryView<'a> {
             let bits = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
             overlay_revision = (1 << 52) | (bits & ((1 << 52) - 1));
         }
+        let draft_paths = drafts.iter().map(|draft| draft.path.clone()).collect();
         for draft in drafts {
             let facts = extract_structural_facts(
                 &draft.path,
@@ -182,6 +185,8 @@ impl<'a> QueryView<'a> {
             exclusions: strings("exclude").filter_map(exclusion_rule).collect(),
             fs_cache: RefCell::default(),
             dirs: RefCell::default(),
+            staging: params["_stagingRead"] == true,
+            draft_paths,
         }
     }
 
@@ -217,6 +222,14 @@ impl<'a> QueryView<'a> {
                     m.is_file() && !m.file_type().is_symlink() && m.len() <= 2 * 1024 * 1024
                 })
         };
+        let ok = ok && (!self.staging || self.draft_paths.contains(path) || (|| {
+            let digest=if let Some(Some(live))=self.live.get(path) { Some(live.digest.to_owned()) }
+                else { self.conn.query_row("SELECT content_sha256 FROM worktree_files WHERE repository_id=?1 AND worktree_id=?2 AND path=?3",
+                    params![self.handle.repository_id,self.handle.worktree_id,path],|row|row.get::<_,String>(0)).ok() };
+            let abs = checked_path(root,path).ok()?;
+            let bytes = crate::control::read_file(&abs,2*1024*1024).ok()?;
+            Some(digest.is_some_and(|expected|expected==crate::symbols::content_sha256(&bytes)))
+        })().unwrap_or(false));
         if !ok {
             self.omitted.set(true);
         }

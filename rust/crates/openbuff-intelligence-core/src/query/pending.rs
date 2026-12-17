@@ -10,7 +10,7 @@ use std::path::Path;
 
 const MAX_EVENTS: usize = 8192;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct PendingWatch {
     events: Vec<ObservedWatchEvent>,
     gaps: BTreeSet<String>,
@@ -233,7 +233,7 @@ impl WorktreeRuntime {
                 MAX_EVENTS,
             )?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        crate::control::journal_commit(|| tx.commit().map_err(|e| e.to_string()))?;
         *pending = PendingWatch::default();
         Ok(())
     }
