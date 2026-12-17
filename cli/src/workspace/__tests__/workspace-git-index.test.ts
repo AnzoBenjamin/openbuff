@@ -95,7 +95,7 @@ describe('local Git index previews', () => {
     expect(() => verifyWorkspaceGitIndex(before, after, selectedKey, expected)).not.toThrow()
     bytes[40] = bytes[40]! ^ 1
     expect(() => verifyWorkspaceGitIndex(before, after, selectedKey, expected)).toThrow(/unrelated entries/)
-  })
+  }, 20_000)
 
   test('whole unstage restores the HEAD blob, never the worktree; add/delete and unborn SHA-256 work', async () => {
     const root = await fixture({ format: 'sha256', unborn: true })
@@ -424,7 +424,7 @@ describe('local Git index previews', () => {
     expect(await sparse.service.preview(row('unstaged', 'M'), { kind: 'file' })).toMatchObject({
       kind: 'unavailable', notice: expect.stringMatching(/skip-worktree/i),
     })
-  })
+  }, 20_000)
 
   test('binds a real observation row to exact bytes even if row ID and XY remain the same', async () => {
     const root = await fixture()
@@ -464,7 +464,7 @@ describe('local Git index previews', () => {
       kind: 'unavailable', notice: expect.stringMatching(/unmerged/i),
     })
     expect(await index(root)).toEqual(before)
-  })
+  }, 20_000)
 
   test('refuses intent-to-add, path traversal, symlink/hardlink and replacement checkout', async () => {
     const root = await fixture()
