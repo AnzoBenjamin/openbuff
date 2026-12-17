@@ -22,6 +22,31 @@ const buildWorkflow = readFileSync(
   'utf8',
 )
 
+describe('manual release workflows', () => {
+  for (const file of [
+    'cli-release-prod.yml',
+    'sdk-release.yml',
+    'repository-intelligence-qualification.yml',
+  ]) {
+    test(`${file} requires dispatch and resolves runner paths only in steps`, () => {
+      const source = readFileSync(
+        resolve(import.meta.dir, '../../.github/workflows', file),
+        'utf8',
+      )
+      const parsed = Bun.YAML.parse(source) as {
+        on: Record<string, unknown>
+        jobs: Record<string, { env?: Record<string, string> }>
+      }
+      expect(Object.keys(parsed.on)).toEqual(['workflow_dispatch'])
+      for (const job of Object.values(parsed.jobs)) {
+        for (const value of Object.values(job.env ?? {})) {
+          expect(value).not.toMatch(/\$\{\{[^}]*\brunner\./)
+        }
+      }
+    })
+  }
+})
+
 describe('candidate source provenance', () => {
   test('CLI candidate source must equal both the checkout input and dispatch SHA', () => {
     const parsed = Bun.YAML.parse(buildWorkflow) as {

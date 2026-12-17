@@ -127,13 +127,17 @@ jobs:
     needs: [admit, platform-contracts]
     runs-on: ubuntu-26.04
     environment: repository-intelligence-qualification
-    env:
-      ARTIFACT_ROOT: ${{ runner.temp }}/candidate
-      QUALIFICATION_DIR: ${{ runner.temp }}/qualification
-      CONTRACTS_DIR: ${{ runner.temp }}/contracts
-      SIGNED_DIR: ${{ runner.temp }}/signed-evidence
-      KEY_DIR: ${{ runner.temp }}/independent-qualification-keys
     steps:
+      - name: Set temporary paths for qualification
+        run: |
+          {
+            echo "ARTIFACT_ROOT=$RUNNER_TEMP/candidate"
+            echo "QUALIFICATION_DIR=$RUNNER_TEMP/qualification"
+            echo "CONTRACTS_DIR=$RUNNER_TEMP/contracts"
+            echo "SIGNED_DIR=$RUNNER_TEMP/signed-evidence"
+            echo "KEY_DIR=$RUNNER_TEMP/independent-qualification-keys"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.release_commit }}

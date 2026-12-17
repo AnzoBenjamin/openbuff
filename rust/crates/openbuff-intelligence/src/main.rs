@@ -356,6 +356,16 @@ fn serve_connection<R: BufRead, W: Write + Send>(
 }
 
 #[cfg(unix)]
+fn configure_peer(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    // macOS can inherit O_NONBLOCK from the listener. The frame reader needs
+    // blocking I/O so a gap between writes does not end the connection.
+    stream.set_nonblocking(false)?;
+    let timeout = Some(Duration::from_secs(60));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
+}
+
+#[cfg(unix)]
 fn daemon(directory: PathBuf) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -444,8 +454,9 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                 let shutdown_requested = shutdown_requested.clone();
                 std::thread::spawn(move || {
                     let _guard = guard;
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                    if configure_peer(&stream).is_err() {
+                        return;
+                    }
                     if let Ok(copy) = stream.try_clone() {
                         serve_connection_with_root(
                             &mut BufReader::new(copy),
@@ -534,6 +545,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_peer_does_not_keep_listener_nonblocking_mode() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (peer, _client) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        configure_peer(&peer).unwrap();
+
+        // SAFETY: peer owns this live descriptor and F_GETFL takes no argument.
+        let flags = unsafe { libc::fcntl(peer.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert!(peer.read_timeout().unwrap().is_some());
+        assert!(peer.write_timeout().unwrap().is_some());
+    }
+
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         ensure_kv_schema(&db).unwrap();

@@ -190,10 +190,15 @@ jobs:
       RELEASE_COMMIT: ${{ inputs.release_commit }}
       RELEASE_VERSION: ${{ inputs.release_version }}
       QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
-      QUALIFICATION_DIR: ${{ runner.temp }}/intelligence-qualification
-      ARTIFACT_ROOT: ${{ runner.temp }}/intelligence-candidate
-      BROKER_KEY_PATH: ${{ runner.temp }}/independent-broker.pem
     steps:
+      - name: Set temporary paths for promotion
+        run: |
+          {
+            echo "QUALIFICATION_DIR=$RUNNER_TEMP/intelligence-qualification"
+            echo "ARTIFACT_ROOT=$RUNNER_TEMP/intelligence-candidate"
+            echo "BROKER_KEY_PATH=$RUNNER_TEMP/independent-broker.pem"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.release_commit }}
