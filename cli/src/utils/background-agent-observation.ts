@@ -270,8 +270,10 @@ export function updateBackgroundAgentTranscript(
 export function reconcileDetachedWorkerMessages(
   messages: ChatMessage[], turnId: string, workers: readonly DetachedWorkerActivity[],
 ): ChatMessage[] {
-  const index = messages.findIndex(({ id, variant }) => id === turnId && variant === 'ai')
-  if (index < 0 || messages.findLastIndex(({ id }) => id === turnId) !== index) return messages
+  const matches = messages.flatMap((message, index) =>
+    message.id === turnId && message.variant === 'ai' ? [index] : [])
+  if (matches.length !== 1) return messages
+  const index = matches[0]!
   const original = messages[index]!
   let turn = [original]
   for (const worker of workers) {

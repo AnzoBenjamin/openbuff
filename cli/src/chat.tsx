@@ -86,6 +86,7 @@ import {
   workspaceNavigation,
   workspaceRouteKey,
   workspaceSelectionScope,
+  type ComposerDestination,
   type WorkspaceDraftTarget,
   type WorkspaceRoute,
 } from './utils/workspace-navigation'
@@ -391,6 +392,7 @@ export const Chat = ({
   const mountedWorkspaceFrames = [...repositoryMounts.current.routes.filter(route => !activityRoutes.some(item => item.kind === route.kind)), ...activityRoutes]
   const agentActivityOpenRef = useRef(false)
   const [workspaceLeadNotice, setWorkspaceLeadNotice] = useState<string>()
+  const [composerNotice, setComposerNotice] = useState<string>()
   const [editorDispositionOpen, setEditorDispositionOpen] = useState(false)
   const dirtyEditorPathsRef = useRef(new Set<string>())
   const [dirtyEditorPaths, setDirtyEditorPaths] = useState<Set<string>>(() => new Set())
@@ -1108,6 +1110,20 @@ export const Chat = ({
   }, [workspaceRoot, activityChatId, workspaceRestore])
   const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
   const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
+  const [composerState, setComposerState] = useState(() => ({
+    scope: activityScope,
+    destination: workspaceNavigation.composerDestination(activityScope),
+  }))
+  const composerDestination = composerState.scope === activityScope
+    ? composerState.destination
+    : ({ kind: 'session' } as const)
+  useEffect(() => {
+    setComposerState({ scope: activityScope, destination: workspaceNavigation.composerDestination(activityScope) })
+  }, [activityScope])
+  const setComposerDestination = useCallback((destination: ComposerDestination) => {
+    workspaceNavigation.setComposerDestination(activityScope, destination)
+    setComposerState({ scope: activityScope, destination })
+  }, [activityScope])
   const viewedAssignmentResults = useMemo(() => new Set<string>(), [activityScope])
   const [activityTarget, setActivityTarget] = useState<AgentActivityTarget>()
   const [activityTurnLimit, setActivityTurnLimit] = useState<number>()
@@ -1228,6 +1244,10 @@ export const Chat = ({
   })
   const managedLead = !attachedBackend && coordination.canObserve && !coordination.error && coordination.snapshot?.role === 'lead'
     ? coordination.snapshot.id : undefined
+  const isAuthenticatedManagedReader = useEvent((cwd: string, lead: string) =>
+    !attachedBackend && cwd === workspaceRoot && lead === managedLead && coordination.canObserve && !coordination.error &&
+    coordination.snapshot?.id === lead && coordination.snapshot.role === 'lead' &&
+    getCurrentChatId() === activityChatId && getProjectRoot() === cwd && !getAttachTarget())
   const isManagedOperator = useEvent((cwd: string, lead: string) => {
     const state = useChatStore.getState()
     return cwd === workspaceRoot && lead === managedLead && coordination.canLink &&
@@ -1235,12 +1255,43 @@ export const Chat = ({
       getCurrentChatId() === activityChatId && getProjectRoot() === cwd && !getAttachTarget() &&
       !state.askUserState && !state.sessionRestore && !usePermissionsStore.getState().isOpen
   })
-  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, activityRoutes.length > 0, isManagedOperator)
+  const managed = useManagedWorkspaceWorkers(
+    workspaceRoot, managedLead, activityRoutes.length > 0, isManagedOperator, isAuthenticatedManagedReader,
+  )
   const managedWorkerControls = !!managed && managed.freshness !== 'unsupported' && coordination.canLink && !coordination.error
+  const selectedActivityKey = activitySelection?.scope === activityScope && activitySelection.key !== null
+    ? activitySelection.key
+    : workspaceNavigation.selection(activityScope)
+  const selectedGuidanceRow = selectedActivityKey
+    ? activityRows.find((row) =>
+        activityTargetKey(row.turnId, row.agentId) === selectedActivityKey && row.turnId !== null)
+    : undefined
+  const selectedGuidanceAvailable = !!selectedGuidanceRow && (attachedBackend
+    ? servedActivity.canSteer(selectedGuidanceRow.turnId!, selectedGuidanceRow.agentId)
+    : canSteerRun(selectedGuidanceRow.turnId!, selectedGuidanceRow.agentId))
+  const cycleComposerDestination = useEvent(() => {
+    const candidates: ComposerDestination[] = [{ kind: 'session' }]
+    if (managedLead) candidates.push({ kind: 'lead', chatId: managedLead })
+    if (selectedGuidanceAvailable && selectedGuidanceRow?.turnId) {
+      candidates.push({
+        kind: 'guidance', turnId: selectedGuidanceRow.turnId, agentId: selectedGuidanceRow.agentId,
+      })
+    }
+    const currentKey = JSON.stringify(composerDestination)
+    const current = candidates.findIndex((candidate) => JSON.stringify(candidate) === currentKey)
+    setComposerNotice(undefined)
+    setComposerDestination(candidates[(current + 1) % candidates.length]!)
+  })
+  const composerDestinationLabel = composerDestination.kind === 'session' ? 'Session'
+    : composerDestination.kind === 'lead' ? managedLead === composerDestination.chatId ? 'Lead conversation' : 'Lead unavailable · draft kept'
+    : `Guidance → ${activityRows.find((row) => row.turnId === composerDestination.turnId && row.agentId === composerDestination.agentId)?.label ?? 'selected agent'}${selectedGuidanceAvailable ? '' : ' · target unavailable'}`
   const managedNotice = attachedBackend ? 'Managed controls are not available in an attachment.'
     : process.platform !== 'linux' || managed?.freshness === 'unsupported' ? 'Managed workers need a supported local Linux host.'
-    : !managedLead ? 'Set up Lead in Workspace to start an authorized assignment.'
+    : coordination.error ? 'Lead coordination is disconnected. Reopen the private inbox or retry the connection.'
+    : !managedLead && coordination.snapshot?.role !== 'lead' ? 'This conversation is not a Lead. Set up Lead here to enable worker grants.'
+    : !managedLead ? 'No authenticated Lead is available in this conversation.'
     : !managed ? 'Loading authorized worker observations…'
+    : managed.freshness === 'unavailable' ? 'The local worker grant host is unavailable. Retry the read from this Lead.'
     : !coordination.canLink ? 'Last seen observations only. The controlling Lead is in another instance.'
     : undefined
   type ManagedControlScope = NonNullable<ReturnType<NonNullable<typeof managed>['controlScope']>>
@@ -1749,11 +1800,15 @@ export const Chat = ({
     const owner = readActivityNavigation()
     const kind = owner?.routes.at(-1)?.kind
     if (!owner || (kind !== 'workspace' && kind !== 'coordination') || owner.attachment || blockedOverlay()) return
-    if (asLead && !hasStandaloneCoordination()) {
-      setWorkspaceLeadNotice('Lead setup needs local coordination on a supported host.')
+    if (asLead && process.platform !== 'linux') {
+      setWorkspaceLeadNotice('Lead setup is available on supported local Linux hosts only.')
       return
     }
-    setWorkspaceLeadNotice(asLead ? 'Setting up Lead for the current conversation…' : 'Opening the current conversation’s private inbox…')
+    if (asLead && !hasStandaloneCoordination()) {
+      setWorkspaceLeadNotice('Local coordination is unavailable. Start the private local relay before setting up Lead.')
+      return
+    }
+    setWorkspaceLeadNotice(asLead ? 'Checking the current Lead role…' : 'Opening the current conversation’s private inbox…')
     try {
       const port = await getLocalCoordination(owner.chatId)
       if (readActivityNavigation() !== owner || blockedOverlay()) return
@@ -1761,9 +1816,10 @@ export const Chat = ({
       if (readActivityNavigation() !== owner) return
       setWorkspaceLeadNotice(result.status === 'ok'
         ? asLead ? 'This conversation is now the Lead. Press M for workers and grants.' : 'Private inbox opened.'
-        : 'The private inbox is unavailable; retry from this conversation.')
+        : asLead ? 'Lead setup was not applied. The private coordination host may be disconnected or unavailable.'
+          : 'The private inbox is disconnected. Reopen it or retry from this conversation.')
     } catch {
-      if (readActivityNavigation() === owner) setWorkspaceLeadNotice('Could not open the private inbox. Retry setup.')
+      if (readActivityNavigation() === owner) setWorkspaceLeadNotice('The private coordination host is unavailable. Retry setup from this conversation.')
     }
   })
   const setUpWorkspaceLead = useEvent(() => openWorkspaceMailbox(true))
@@ -2500,6 +2556,48 @@ export const Chat = ({
       )
         return
       const submittedText = latest?.text ?? useChatStore.getState().inputValue
+      if (composerDestination.kind === 'lead' && (
+        composerDestination.chatId !== getCurrentChatId() ||
+        managedLead !== composerDestination.chatId || attachedBackend
+      )) {
+        setComposerNotice('The selected Lead is no longer the authenticated conversation. Your draft is kept; choose a destination again.')
+        return
+      }
+      if (composerDestination.kind === 'guidance') {
+        const target = activityRows.find((row) =>
+          row.turnId === composerDestination.turnId && row.agentId === composerDestination.agentId)
+        const canSend = !!target && target.turnId !== null && (attachedBackend
+          ? servedActivity.canSteer(target.turnId, target.agentId)
+          : canSteerRun(target.turnId, target.agentId))
+        if (!canSend || !target || target.turnId === null) {
+          setComposerNotice('The exact guidance target is no longer live. Your draft is kept; select a live agent again.')
+          return
+        }
+        if (useChatStore.getState().pendingAttachments.length) {
+          setComposerNotice('Guidance accepts text only. Your session attachments and draft are kept.')
+          return
+        }
+        if (!submittedText.trim()) return
+        const receipt = attachedBackend
+          ? servedActivity.steer(target.turnId, target.agentId, submittedText)
+          : steerRun(target.turnId, target.agentId, submittedText)
+        if (receipt.status === 'rejected') {
+          setComposerNotice(receipt.reason === 'full' ? 'Guidance queue is full. Your draft is kept.'
+            : 'The exact guidance target is unavailable. Your draft is kept.')
+          return
+        }
+        const sentDestination = JSON.stringify(composerDestination)
+        const sentScope = activityScope
+        setInputValue({ text: '', cursorPosition: 0, lastEditDueToNav: false })
+        setComposerNotice(`Guidance queued for ${target.label}.`)
+        void receipt.settled.then((settled) => {
+          if (activityScope !== sentScope || JSON.stringify(workspaceNavigation.composerDestination(sentScope)) !== sentDestination) return
+          setComposerNotice(settled === 'applied'
+            ? `Guidance reached ${target.label}'s next step.`
+            : `Guidance was not delivered to ${target.label}.`)
+        })
+        return
+      }
       // Provider commands may contain credential-like arguments; never copy them into the terminal title.
       if (submittedText.trim() && !/^\s*\/(setup|provider|models)(?:\s|$)/i.test(submittedText)) {
         setTerminalTitle(submittedText)
@@ -2518,6 +2616,15 @@ export const Chat = ({
       agentMode,
       handleCommandResult,
       editingMessageId,
+      setInputValue,
+      canSteerRun,
+      steerRun,
+      composerDestination,
+      activityScope,
+      managedLead,
+      attachedBackend,
+      activityRows,
+      servedActivity,
     ],
   )
 
@@ -3924,6 +4031,7 @@ export const Chat = ({
           </box>
         )}
         {modeNotice && <text fg={theme.secondary}>{modeNotice}</text>}
+        {composerNotice && <text fg={theme.muted}>{composerNotice}</text>}
         {!attachedBackend && isStreaming && lastMessageMode && lastMessageMode !== (localAdmission?.ok ? localAdmission.mode : agentMode) && (
           <text fg={theme.secondary}>Running {lastMessageMode} · Selector applies to the next prompt</text>
         )}
@@ -3971,7 +4079,11 @@ export const Chat = ({
             terminalHeight={terminalHeight}
             separatorWidth={separatorWidth}
             shouldCenterInputVertically={shouldCenterInputVertically}
-            inputBoxTitle={managedLead ? 'Send to Lead conversation' : (inputBoxTitle ?? 'Session')}
+            inputBoxTitle={composerDestination.kind === 'lead' ? 'Send to Lead conversation'
+              : composerDestination.kind === 'guidance' ? `Guidance to ${composerDestinationLabel.replace(/^Guidance → /, '')}`
+                : inputBoxTitle ?? 'Session'}
+            composerDestinationLabel={composerDestinationLabel}
+            onCycleComposerDestination={cycleComposerDestination}
             isCompactHeight={isCompactHeight}
             isNarrowWidth={isNarrowWidth}
             inputWidth={inputWidth}

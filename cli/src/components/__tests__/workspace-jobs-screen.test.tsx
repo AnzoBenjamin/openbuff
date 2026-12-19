@@ -791,6 +791,7 @@ renderTest('attached Jobs use revision waits, page bounded output, and update du
     expect(initial).toContain('Enter logs')
     expect(initial).toContain('X Stop')
     expect(initial).toContain('Owning session: stable-chat-origin')
+    expect(initial).toContain('Activity origin: not reported')
     expect(initial).toContain('Consumer sessions: not reported')
     expect(initial).toContain('Only jobs reported by the attached host')
     const initialWait = ui.requests('wait')[0]

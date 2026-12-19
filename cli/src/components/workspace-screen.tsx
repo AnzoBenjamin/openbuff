@@ -13,7 +13,7 @@ import { workspaceNavigation, type WorkspaceSessionRow } from '../utils/workspac
 const source = { current: 'Current', saved: 'Saved', linked: 'Linked', managed: 'Worker' } as const
 
 function section(row: WorkspaceSessionRow) {
-  if (row.kind === 'current' && (row.status === 'Waiting for input' || row.status === 'Blocked' || row.status === 'Interrupted')) return 'attention'
+  if (row.kind === 'current' && (row.status === 'Waiting for input' || row.status === 'Blocked' || row.status === 'Interrupted' || row.status === 'Failed' || row.status === 'Cleanup unconfirmed')) return 'attention'
   if (row.kind === 'managed' && (row.status === 'Failed' || row.status === 'Cleanup unconfirmed')) return 'attention'
   if (row.status === 'Waiting for input') return 'waiting'
   if (row.status === 'Active' || row.status === 'Stopping' || row.status === 'Admitted') return 'running'
