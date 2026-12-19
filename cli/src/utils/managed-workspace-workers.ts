@@ -94,9 +94,10 @@ async function requestEditApproval(review: WorkspaceWorkerEditReview, isCurrent:
 }
 
 /** Observe an independently authenticated Lead; only a separate operator guard can dispatch. */
-export function captureManagedWorkspaceWorkerAccess(cwd: string, leadSessionId: string, isCurrentOperator: () => boolean) {
+export function captureManagedWorkspaceWorkerAccess(cwd: string, leadSessionId: string, isCurrentOperator: () => boolean, isAuthenticatedReader: () => boolean) {
   const binding = captureLocalBinding(cwd, leadSessionId, 'workspace-workers')
-  const { path, worktree, chatId, exact } = binding
+  const { path, worktree, chatId } = binding
+  const exact = () => binding.exact() && isAuthenticatedReader()
   const local = () => exact() && worktree && directory?.path === path && directory.identity === privateDirectoryIdentity(path)
     ? hosts.get(keyFor(worktree)) : undefined
   const read = (): WorkspaceWorkerObservation => {
@@ -146,15 +147,17 @@ export function captureManagedWorkspaceWorkerAccess(cwd: string, leadSessionId: 
 export function captureManagedWorkerLead(cwd: string, coordination: CoordinationPort, isCurrent: () => boolean): WorkspaceWorkerLeadDispatchPort | undefined {
   if (closing || process.platform !== 'linux' || getAttachTarget() || !coordination.durable) return undefined
   const leadSessionId = coordination.id
-  const access = captureManagedWorkspaceWorkerAccess(cwd, leadSessionId, isCurrent)
+  // execute authenticates the exact Lead snapshot before any read or control.
   return {
     leadSessionId,
     async execute(command, signal, source) {
       const unavailable = { status: 'unavailable' }
-      if (!isCurrent() || signal.aborted || !access.exact()) return unavailable
+      if (!isCurrent() || signal.aborted) return unavailable
       const authenticated = await coordination.control({ op: 'snapshot' }, signal)
       if (authenticated.status !== 'ok' || authenticated.snapshot?.id !== leadSessionId || authenticated.snapshot.role !== 'lead' ||
-          !isCurrent() || signal.aborted || !access.exact()) return unavailable
+          !isCurrent() || signal.aborted) return unavailable
+      const access = captureManagedWorkspaceWorkerAccess(cwd, leadSessionId, isCurrent, () => true)
+      if (!access.exact()) return unavailable
       const observed = access.read()
       const result = (() => {
         switch (command.action) {

@@ -1,6 +1,7 @@
 import React from 'react'
 
 import { AgentModeToggle } from './agent-mode-toggle'
+import { Button } from './button'
 import { MultipleChoiceForm } from './ask-user'
 import { FeedbackContainer } from './feedback-container'
 import { InputModeBanner } from './input-mode-banner'
@@ -63,6 +64,8 @@ interface ChatInputBarProps {
   separatorWidth: number
   shouldCenterInputVertically: boolean
   inputBoxTitle: string | undefined
+  composerDestinationLabel?: string
+  onCycleComposerDestination?(): void
   isCompactHeight: boolean
   isNarrowWidth: boolean
   // Columns reserved for the input row. Forwarded to MultilineInput so it
@@ -158,6 +161,8 @@ export const ChatInputBar = ({
   separatorWidth,
   shouldCenterInputVertically,
   inputBoxTitle,
+  composerDestinationLabel,
+  onCycleComposerDestination,
   isCompactHeight,
   isNarrowWidth,
   inputWidth,
@@ -321,6 +326,13 @@ export const ChatInputBar = ({
             )}
           </text>
         ) : null}
+        {composerDestinationLabel && onCycleComposerDestination && (
+          <box paddingLeft={1} flexShrink={0}>
+            <Button isInputActive={isInputActive} onClick={onCycleComposerDestination} focusable={false}>
+              <text fg={theme.link} wrapMode="none">{sliceTextCells(`To: ${composerDestinationLabel} · change`, 0, Math.max(1, separatorWidth - 2))}</text>
+            </Button>
+          </box>
+        )}
         {hasSlashSuggestions ? (
           <SuggestionMenu
             items={slashSuggestionItems}
@@ -426,6 +438,13 @@ export const ChatInputBar = ({
           gap: hasAnyPreview ? 1 : 0,
         }}
       >
+        {composerDestinationLabel && onCycleComposerDestination && (
+          <box flexDirection="row" justifyContent="flex-end" paddingRight={1} flexShrink={0}>
+            <Button isInputActive={isInputActive} onClick={onCycleComposerDestination} focusable={false}>
+              <text fg={theme.link} wrapMode="none">{sliceTextCells(`To: ${composerDestinationLabel} · change`, 0, Math.max(1, separatorWidth - 2))}</text>
+            </Button>
+          </box>
+        )}
         {hasSlashSuggestions ? (
           <SuggestionMenu
             items={slashSuggestionItems}

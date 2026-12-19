@@ -137,6 +137,7 @@ renderTest('Tasks batched Down/Accept cannot accept a neighbor after removal or 
     expect(await view.keys('a', 'enter', 'x', 'r')).toContain('Selected task is unavailable')
     expect(view.requests).toEqual([accept('second')])
     await view.click('Assignment first')
+    await view.update({ tasks: [second, first] })
     await view.keys('a')
     expect(view.requests).toEqual([accept('second'), accept('first')])
   } finally {

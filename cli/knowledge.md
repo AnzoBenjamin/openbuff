@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Orchestration UX and reliability
+
+- `workspaceNavigation` retains composer destinations by worktree/chat scope. Session sends use the normal chat path; Lead sends revalidate the authenticated current Lead; Guidance resolves the selected turn/agent again before steering and preserves the draft when that target is stale. Managed worker reads also require the current authenticated Lead binding, and detached settlement updates the original transcript card even after later turns.
+- Workspace saved-session rows preserve captured terminal outcomes and capture time without implying liveness. Jobs displays missing activity origin as unreported rather than inferring it from parent-agent identity.
+
 ## Native repository intelligence completion
 
 - CLI index status, recovery, and query execution use the installed `openbuff-intelligence` native sidecar through the shared v2 `SourceIndex` path. Binary builds and release workflows package and verify the target-specific native asset manifest; smoke checks exercise the compiled CLI and fail closed when the manifest is missing or invalid.

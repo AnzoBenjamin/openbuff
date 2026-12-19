@@ -373,6 +373,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
       {line(`Reported parent agent: ${selected.agentId || 'not reported'}`, false, cells)}
       {line(`Job: ${selected.jobId}`, false, cells)}
       {line(`Run: ${selected.runId}`, false, cells)}
+      {line('Activity origin: not reported', false, cells)}
       {selected.cleanup === 'unconfirmed' && line('Process cleanup unconfirmed', true, cells)}
     </>
   ) : line(t('No exact job selected.'), false, cells)

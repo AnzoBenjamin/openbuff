@@ -2,6 +2,7 @@ import type { ServedConversationStatus } from '@codebuff/common/types/served-con
 import type { CoordinationPeer, WorkspaceWorkerView } from '@openbuff/sdk'
 
 import type { ActivityDrafts } from './agent-activity'
+import { formatRelativeTime } from './chat-history'
 import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
@@ -86,23 +87,35 @@ export function currentWorkspaceStatus(session: CurrentWorkspaceSession): Worksp
     if (status.phase === 'completed') return 'Finished'
     return 'Ready'
   }
-  if (session.termination === 'completed') return 'Finished'
-  if (session.termination === 'cancelled') return 'Cancelled'
-  if (session.termination === 'cleanup_failure') return 'Cleanup unconfirmed'
-  if (session.termination && ['budget_exhausted', 'step_exhausted', 'deadline_exhausted'].includes(session.termination)) return 'Partial'
-  if (session.termination) return 'Blocked'
+  if (session.termination) return savedOutcomeStatus(session.termination)
   return 'Ready'
 }
 
 function currentSessionDetail(session: CurrentWorkspaceSession) {
-  if (!session.attached) return session.active || session.waitingForInput || session.stopping
-    ? 'Local · current session'
-    : 'Local · ready to type; no live work verified in this session'
+  if (!session.attached) {
+    const ready = 'ready to type; no live work verified in this session'
+    return session.termination
+      ? `Local · last run ${savedOutcomeStatus(session.termination).toLowerCase()} · ${ready}`
+      : session.active || session.waitingForInput || session.stopping
+        ? 'Local · current session'
+        : `Local · ${ready}`
+  }
   if (!session.checkpoint) return 'Attached · no authenticated checkpoint status'
   const { status, freshness } = session.checkpoint
   const phase = status.liveTurn ? 'turn active' : status.phase === 'running' ? 'interrupted turn' : status.phase === 'completed' ? 'settled' : 'empty session'
   const capture = !status.hasCheckpoint ? 'no checkpoint' : status.omitted ? 'partial checkpoint retained' : 'checkpoint retained'
   return `${freshness === 'live' ? 'Attached' : 'Last seen'} · ${phase} · ${capture}`
+}
+
+/** A saved outcome describes the capture, never the current liveness of its owner. */
+function savedOutcomeStatus(termination?: string): WorkspaceStatus {
+  if (!termination) return 'Saved'
+  if (termination === 'completed') return 'Finished'
+  if (termination === 'cancelled') return 'Cancelled'
+  if (termination === 'cleanup_failure') return 'Cleanup unconfirmed'
+  if (['budget_exhausted', 'step_exhausted', 'deadline_exhausted'].includes(termination)) return 'Partial'
+  if (termination === 'failed' || termination === 'resource_failure') return 'Failed'
+  return 'Blocked'
 }
 
 /** Linked presence is not a local or reattachable conversation. */
@@ -125,9 +138,9 @@ export function projectWorkspaceSessions(input: {
     seen.add(key)
     rows.push({
       key, id: item.chatId, kind: 'saved', title: item.lastPrompt,
-      status: item.captureUnavailable ? 'Unavailable' : item.terminalOutcome === 'completed' ? 'Finished' : item.terminalOutcome === 'cancelled' ? 'Cancelled' : item.terminalOutcome ? 'Blocked' : 'Saved',
+      status: item.captureUnavailable ? 'Unavailable' : savedOutcomeStatus(item.terminalOutcome),
       available: !item.captureUnavailable,
-      detail: 'Local history · not a live connection',
+      detail: `Local history · captured ${formatRelativeTime(item.timestamp)} · ${item.captureUnavailable ? 'capture unavailable' : 'last captured state'} · not a live connection`,
     })
   }
   for (const peer of input.peers ?? []) {
@@ -170,6 +183,11 @@ export function projectWorkspaceWorkers(workers: readonly WorkspaceWorkerView[])
   })
 }
 
+export type ComposerDestination =
+  | Readonly<{ kind: 'session' }>
+  | Readonly<{ kind: 'lead'; chatId: string }>
+  | Readonly<{ kind: 'guidance'; turnId: string; agentId?: string }>
+
 export type WorkspaceDraft = { input: InputValue; attachments: PendingAttachment[] }
 export type WorkspaceDraftTarget = {
   scope: string
@@ -194,6 +212,7 @@ export function createWorkspaceNavigationMemory() {
   const selections = new Map<string, string>()
   const drafts = new Map<string, WorkspaceDraft>()
   const guidance = new Map<string, ActivityDrafts>()
+  const composerDestinations = new Map<string, ComposerDestination>()
   const guidanceListeners = new Set<() => void>()
   const draftKey = (target: WorkspaceDraftTarget) => JSON.stringify([target.scope, target.chatId])
   const unusedGuidanceSlot = () => {
@@ -207,6 +226,12 @@ export function createWorkspaceNavigationMemory() {
       selections.delete(scope)
       if (key !== null) selections.set(scope, key)
       if (selections.size > MAX_RETAINED_SCOPES) selections.delete(selections.keys().next().value!)
+    },
+    composerDestination(scope: string) { return composerDestinations.get(scope) ?? { kind: 'session' as const } },
+    setComposerDestination(scope: string, destination: ComposerDestination) {
+      composerDestinations.delete(scope)
+      if (destination.kind !== 'session') composerDestinations.set(scope, structuredClone(destination))
+      if (composerDestinations.size > MAX_RETAINED_SCOPES) composerDestinations.delete(composerDestinations.keys().next().value!)
     },
     activityDrafts(scope: string) { return guidance.get(scope) ?? EMPTY_ACTIVITY_DRAFTS },
     subscribeActivityDrafts(listener: () => void) {

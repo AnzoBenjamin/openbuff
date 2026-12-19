@@ -147,6 +147,21 @@ describe('chat-history', () => {
     expect((await getAllChatsAsync())[0]).toMatchObject({ lastPrompt: 'authoritative prompt', messageCount: 1 })
   })
 
+  test('saved history retains the exact terminal outcome for Workspace projection', async () => {
+    const dir = path.join(tempDataDir, 'chats', 'failed')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'chat-state.json'), JSON.stringify({
+      version: 1,
+      runState: {},
+      messages: [
+        { id: 'prompt', variant: 'user', content: 'Inspect failing tests', timestamp: '2026-01-01T00:00:00Z' },
+        { id: 'outcome', variant: 'ai', content: 'The run stopped.', timestamp: '2026-01-01T00:01:00Z',
+          runOutcome: { termination: 'failed' } },
+      ],
+    }))
+    expect(await getAllChatsAsync()).toMatchObject([{ chatId: 'failed', terminalOutcome: 'failed' }])
+  })
+
   test.each(['corrupt', 'unsupported', 'run-only'])('%s saved state retains a recovery entry without any writes', async kind => {
     const dir = path.join(tempDataDir, 'chats', kind)
     fs.mkdirSync(dir, { recursive: true })

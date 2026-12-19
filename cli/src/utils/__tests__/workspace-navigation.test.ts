@@ -43,6 +43,10 @@ test('prioritizes authoritative current lifecycle without inferring it from hist
   expect(currentWorkspaceStatus({ ...current, active: true, waitingForInput: true, stopping: true })).toBe('Stopping')
   expect(currentWorkspaceStatus({ ...current, blocked: true })).toBe('Blocked')
   expect(currentWorkspaceStatus({ ...current, termination: 'completed' })).toBe('Finished')
+  expect(currentWorkspaceStatus({ ...current, termination: 'failed' })).toBe('Failed')
+  expect(currentWorkspaceStatus({ ...current, termination: 'resource_failure' })).toBe('Failed')
+  expect(projectWorkspaceSessions({ current: { ...current, termination: 'failed' } })[0]?.detail)
+    .toContain('last run failed')
 })
 
 test('separates saved, current and linked identities, with no attached history fallback', () => {
@@ -55,6 +59,17 @@ test('separates saved, current and linked identities, with no attached history f
   expect(projectWorkspaceSessions({ current: { ...current, attached: true }, saved, peers }).map(({ kind }) => kind)).toEqual(['current', 'linked'])
 })
 
+test('saved outcomes retain their meaning without claiming live work', () => {
+  const outcomes = ['completed', 'cancelled', 'cleanup_failure', 'budget_exhausted', 'step_exhausted', 'deadline_exhausted', 'failed', 'resource_failure', 'unknown']
+  const rows = projectWorkspaceSessions({ current, saved: outcomes.map((terminalOutcome) => ({
+    chatId: terminalOutcome, lastPrompt: 'Captured task', timestamp: new Date(0), messageCount: 2, terminalOutcome,
+  })) }).slice(1)
+  expect(rows.map(({ status }) => status)).toEqual([
+    'Finished', 'Cancelled', 'Cleanup unconfirmed', 'Partial', 'Partial', 'Partial', 'Failed', 'Failed', 'Blocked',
+  ])
+  expect(rows.every(({ detail }) => detail?.includes('last captured state') && detail.includes('not a live connection'))).toBe(true)
+})
+
 test('Workspace keeps an attached last-seen checkpoint distinct from a live or finished session', () => {
   const status = { phase: 'running' as const, hasCheckpoint: true, omitted: true, liveTurn: false }
   const attached = { ...current, attached: true }
@@ -63,6 +78,20 @@ test('Workspace keeps an attached last-seen checkpoint distinct from a live or f
   expect(live).toMatchObject({ status: 'Interrupted', detail: 'Attached · interrupted turn · partial checkpoint retained' })
   const stale = projectWorkspaceSessions({ current: { ...attached, checkpoint: { status: { ...status, liveTurn: true }, freshness: 'last-seen' } } })[0]
   expect(stale).toMatchObject({ status: 'Last seen', detail: 'Last seen · turn active · partial checkpoint retained' })
+})
+
+test('composer destination remains exact to its worktree and chat scope', () => {
+  const memory = createWorkspaceNavigationMemory()
+  const firstScope = workspaceActivityScope(workspaceSelectionScope('worktree-a'), 'chat-a')
+  const secondScope = workspaceActivityScope(workspaceSelectionScope('worktree-a'), 'chat-b')
+  const guidance = { kind: 'guidance' as const, turnId: 'turn-a', agentId: 'worker-a' }
+  memory.setComposerDestination(firstScope, { kind: 'lead', chatId: 'chat-a' })
+  expect(memory.composerDestination(firstScope)).toEqual({ kind: 'lead', chatId: 'chat-a' })
+  memory.setComposerDestination(firstScope, guidance)
+  expect(memory.composerDestination(firstScope)).toEqual(guidance)
+  expect(memory.composerDestination(secondScope)).toEqual({ kind: 'session' })
+  memory.setComposerDestination(firstScope, { kind: 'session' })
+  expect(memory.composerDestination(firstScope)).toEqual({ kind: 'session' })
 })
 
 test('selection and draft identities are per worktree; an unsent draft is never silently evicted', () => {
