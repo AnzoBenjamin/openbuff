@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 
 import {
@@ -6,8 +7,13 @@ import {
   type VerificationPlan,
   type VerificationResult,
 } from '@codebuff/common/types/toolchain-verification'
+import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
 
 import { type createVerificationAdapterRegistry } from './adapter-registry'
+import { createVerificationArtifactStore } from './artifact-store'
+import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
+import { createEvidenceDecisionService } from './evidence-decision'
+import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
 import {
   applyVerifiedCandidate,
   captureInputManifest,
@@ -42,6 +48,9 @@ export type VerificationServiceOptions = Readonly<{
   evidenceDir: string
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
+  evidenceAuthority?: AuthorityVerifier
+  inventory?: readonly VerificationInventoryFile[]
+  compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
 
 /**
@@ -50,6 +59,7 @@ export type VerificationServiceOptions = Readonly<{
  * `openbuff verify --json`, and `/verify` comparison views across TV-01 through TV-04.
  */
 export function createToolchainVerificationService(options: VerificationServiceOptions) {
+  const evidenceDecisions = createEvidenceDecisionService({ authority: options.evidenceAuthority })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
 
   const verifyCandidates = async (input: {
@@ -166,6 +176,41 @@ export function createToolchainVerificationService(options: VerificationServiceO
     }
   }
 
+  const discoverTarget = (input: Omit<Parameters<typeof discoverVerificationTarget>[0], 'inventory'>) => {
+    return discoverVerificationTarget({
+      ...input,
+      inventory: options.inventory ?? [],
+    })
+  }
+
+  const verifyComposite = async (input: {
+    steps: Parameters<typeof executeCompositeVerificationPlan>[0]['steps']
+    wallClockMs?: number
+    maxOutputBytes?: number
+    maxConcurrentChecks?: number
+    maxProcesses?: number
+    maxFanout?: number
+    signal?: AbortSignal
+    runTool: CompositeAdapterContext['runTool']
+  }): Promise<CompositeRunOutcome> => {
+    if (!options.compositeAdapters) throw new Error('No reviewed composite adapters are registered by this SDK host.')
+    fs.mkdirSync(options.scratchRoot, { recursive: true })
+    return executeCompositeVerificationPlan({
+      steps: input.steps,
+      adapters: options.compositeAdapters,
+      artifactStore: createVerificationArtifactStore(options.scratchRoot),
+      budgets: {
+        wallClockMs: input.wallClockMs ?? 120_000,
+        maxOutputBytes: input.maxOutputBytes ?? 64 * 1024,
+        ...(input.maxConcurrentChecks ? { maxConcurrentChecks: input.maxConcurrentChecks } : {}),
+        ...(input.maxProcesses ? { maxProcesses: input.maxProcesses } : {}),
+        ...(input.maxFanout ? { maxFanout: input.maxFanout } : {}),
+      },
+      signal: input.signal,
+      runTool: input.runTool,
+    })
+  }
+
   const readVerificationResult = (input: {
     resultId: string
     worktreeScope: string
@@ -174,7 +219,15 @@ export function createToolchainVerificationService(options: VerificationServiceO
     currentToolchainVersion?: string
   }) => evidenceStore.readAuthorized(input)
 
-  return { verifyCandidates, readVerificationResult }
+  return {
+    verifyCandidates,
+    readVerificationResult,
+    discoverTarget,
+    verifyComposite,
+    evaluateClaims: evidenceDecisions.evaluate,
+    projectClaims: evidenceDecisions.project,
+    evidenceJson: evidenceDecisions.json,
+  }
 }
 
 /**

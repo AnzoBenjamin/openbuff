@@ -1,0 +1,81 @@
+import { expect, test } from 'bun:test'
+import React from 'react'
+import { testRender } from '@opentui/react/test-utils'
+
+import { createEvidenceDecisionService } from '@openbuff/sdk'
+import { projectBase2EvidenceDecision } from '../../../../../agents/base2/evidence-projection'
+import { createEvidenceDecisionFixture } from '../../../../../sdk/src/services/verification/__tests__/fixtures/evidence-graph'
+import { initializeThemeStore } from '../../../hooks/use-theme'
+import { StructuredResult } from '../structured-result'
+
+initializeThemeStore()
+
+function projection() {
+  const state = createEvidenceDecisionFixture('runtime')
+  return createEvidenceDecisionService({
+    authority: state.authority!.verify,
+  }).project({
+    graph: state.graph,
+    claimId: state.claimId,
+    purpose: 'verify',
+    evaluatedAtMs: 100,
+  })
+}
+
+test('Base2 preserves the common eligibility and causal evidence records', () => {
+  const state = createEvidenceDecisionFixture('runtime')
+  const result = projectBase2EvidenceDecision({
+    graph: state.graph,
+    claimId: state.claimId,
+    purpose: 'verify',
+    evaluatedAtMs: 100,
+    authority: state.authority!.verify,
+  })
+  expect(result.phase).toBe('admissible')
+  expect(result.eligibility).toBe('admissible')
+  expect(result.executionStatus).toBe('completed')
+  expect(result.propertyVerdict).toBe('pass')
+  if (!result.trail) throw new Error('Expected a causal evidence trail')
+  expect(result.trail.records.some((record) => record.kind === 'basis')).toBe(
+    true,
+  )
+})
+
+test('the actual CLI TUI renders the same verified decision on host-provided authority', async () => {
+  const output = projection()
+  const context = await testRender(
+    <StructuredResult
+      value={output}
+      authority={
+        (
+          await import('../../../../../sdk/src/services/verification/evidence-authority')
+        ).createEvidenceAuthority({
+          issuer: 'host',
+          secret: new Uint8Array(32).fill(9),
+        }).verify
+      }
+    />,
+    { width: 120, height: 16 },
+  )
+  await context.flush()
+  const frame = context.captureCharFrame()
+  await context.dispose()
+  expect(frame).toContain('admissible')
+  expect(frame).toContain('execution: completed')
+  expect(frame).toContain('property: pass')
+  expect(frame).toContain('linked evidence record(s)')
+})
+
+test('the CLI cannot display unsigned verified evidence as admissible', async () => {
+  const output = projection()
+  const context = await testRender(<StructuredResult value={output} />, {
+    width: 120,
+    height: 16,
+  })
+  await context.flush()
+  const frame = context.captureCharFrame()
+  await context.dispose()
+  expect(frame).toContain('ineligible')
+  expect(frame).toContain('invalid-authority')
+  expect(frame).not.toContain('admissible')
+})
