@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -13,6 +14,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { transitionBase2GateSafe } from '@codebuff/agent-runtime/orchestration/workflow-engine'
 import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
 import { getEffectiveAgentToolNames } from '@codebuff/agent-runtime/util/agent-tool-names'
+import { captureGateWorkspace } from '@codebuff/common/util/gate-workspace'
 
 import { createBaseDeep } from '../base2/base-deep'
 import {
@@ -9708,6 +9710,257 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     expect(parsed!.status).toBe('skipped')
     expect(parsed!.repairRound).toBeUndefined()
     expect(parsed!.maxRepairRounds).toBeUndefined()
+  })
+})
+
+describe('base2 structured validation diagnostic handoff', () => {
+  const validationRoot = 'crates/nested'
+  const selectedFile = `${validationRoot}/src/lib.rs`
+
+  const cargoDiagnostic = (overrides: Record<string, unknown> = {}) => ({
+    file: 'src/lib.rs',
+    range: {
+      start: { line: 7, column: 5 },
+      end: { line: 7, column: 8 },
+    },
+    severity: 'error',
+    code: 'E0308',
+    message: 'mismatched types',
+    command: 'cargo check',
+    source: 'cargo',
+    ...overrides,
+  })
+
+  const cargoHook = (diagnostics: unknown = [cargoDiagnostic()], root: unknown = validationRoot) => ({
+    hookName: 'cargo-check',
+    command: 'cargo check',
+    exitCode: 101,
+    executionStatus: { version: 1, kind: 'exited', exitCode: 101, source: 'legacy-exit-code' },
+    stdout: '',
+    stderr: `build context\nsrc/lib.rs:1:1: error TS9999: clipped legacy-looking text\n${'private raw output '.repeat(300)}`,
+    diagnostics,
+    validationRoot: root,
+  })
+
+  const passingCargoHook = () => ({
+    hookName: 'cargo-check',
+    command: 'cargo check',
+    exitCode: 0,
+    executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' },
+    stdout: '',
+    stderr: '',
+  })
+
+  function startFixture() {
+    const root = makeProjectTempDir('structured-rust-')
+    mkdirSync(join(root, 'src'), { recursive: true })
+    mkdirSync(join(root, validationRoot, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/lib.rs'), 'pub fn repository_root() {}\n')
+    writeFileSync(join(root, selectedFile), 'pub fn selected_crate() {}\n')
+    const capturedWorkspace = captureGateWorkspace(root)
+    if (!capturedWorkspace) throw new Error('Expected an admitted test workspace')
+    const gateWorkspace = {
+      ...capturedWorkspace,
+      requestFingerprint: 'structured-rust-fixture',
+      observeComparisonBasis: () => 'a'.repeat(40),
+    }
+    const state = { agentId: 'base2-custom', runId: 'structured-rust-run' } as any
+    const gen = createBase2('default').handleSteps!({
+      agentState: state,
+      prompt: 'Implement the scoped Rust change.',
+      params: { orchestrationControlPlane: { gateProjectRoot: root, gateWorkspace } },
+    } as any)
+    let hookCalls = 0
+    const status = (files: string[] = []) => feedJson({
+      status: files.map((file) => ` M ${file}`).join('\n'),
+      changes: files.map((path) => ({ path, xy: ' M' })),
+      workspaceBasis: {
+        kind: 'observed',
+        checkoutRoot: root,
+        headCommit: 'a'.repeat(40),
+        confirmedDeletions: [],
+      },
+    })
+    expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+    expect(gen.next(status()).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+    expect(gen.next().value).toBe('STEP')
+    expect(gen.next(finishStepWithToolResult(editReceipt(selectedFile))).value).toMatchObject({ toolName: 'git_status' })
+    expect(gen.next(status([selectedFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
+    return {
+      root,
+      state,
+      gen,
+      get hookCalls() { return hookCalls },
+      feedHooks(rows: unknown[]) { hookCalls++; return gen.next(feedJson(rows)) },
+      status,
+    }
+  }
+
+  function repairFinding(call: any) {
+    expect(call).toMatchObject({
+      toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'repair-editor' }] },
+    })
+    return call.input.agents[0].handoff.findings[0]
+  }
+
+  test('uses only the nested span, preserves structured identity, and rechecks once', () => {
+    const fixture = startFixture()
+    try {
+      const repair = fixture.feedHooks([cargoHook([cargoDiagnostic(), cargoDiagnostic()])]).value as any
+      const handoff = repair.input.agents[0].handoff
+      const finding = repairFinding(repair)
+      expect(handoff.findings).toHaveLength(1)
+      expect(finding.id).toMatch(/^VF-[a-f0-9]{16}$/)
+      expect(finding.snapshotFingerprint).toMatch(/^v3:[a-f0-9]{64}$/)
+      expect(finding).toMatchObject({
+        files: [selectedFile],
+        diagnostic: {
+          version: 1,
+          hook: 'cargo-check',
+          code: 'E0308',
+          source: 'cargo',
+          validationRoot,
+          range: { start: { line: 7, column: 5 }, end: { line: 7, column: 8 } },
+          sourceVersion: buildContentMarker(join(fixture.root, selectedFile)),
+        },
+      })
+      expect(handoff.permissions.writablePaths).toEqual([selectedFile])
+      expect(handoff.permissions.writablePaths).not.toContain('src/lib.rs')
+      expect(repair.input.agents[0].prompt).not.toContain('private raw output')
+      expect(repair.input.agents[0].prompt).not.toContain('clipped legacy-looking text')
+
+      const afterRepair = fixture.gen.next(
+        completedRepairReceipt([finding.id], [selectedFile]) as any,
+      )
+      expect(afterRepair.value).toMatchObject({ toolName: 'git_status' })
+      expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
+      let next = fixture.feedHooks([passingCargoHook()])
+      for (let index = 0; index < 16 && !next.done; index++) {
+        const call = next.value as any
+        if (call?.toolName === 'spawn_agent_inline' && call.input.agent_type === 'context-pruner') {
+          next = fixture.gen.next({ toolResult: [] } as any)
+          continue
+        }
+        if (call === 'STEP') {
+          next = fixture.gen.next({ stepsComplete: true, toolResult: [] } as any)
+          continue
+        }
+        if (call?.toolName === 'spawn_agents' && call.input.agents[0]?.agent_type === 'code-reviewer') {
+          expect(fixture.hookCalls).toBe(2)
+          expect(call.input.agents[0].prompt).toContain('Configured file-change hooks passed: cargo-check.')
+          return
+        }
+        expect(call?.toolName).not.toBe('run_file_change_hooks')
+        next = fixture.gen.next(call?.toolName === 'git_status' ? fixture.status([selectedFile]) : undefined)
+      }
+      throw new Error('Expected the correlated repair to advance to review')
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test.each([
+    ['malformed payload', [null], validationRoot],
+    ['warning-only payload', [{ ...cargoDiagnostic(), severity: 'warning' }], validationRoot],
+    ['conflicting payload', [cargoDiagnostic({ message: 'first diagnosis' }), cargoDiagnostic({ message: 'conflicting diagnosis' })], validationRoot],
+    ['path escape', [{ ...cargoDiagnostic(), file: '../src/lib.rs' }], validationRoot],
+    ['ambiguous stale root', [cargoDiagnostic()], '../outside'],
+  ])('rejects %s without a repair instruction', (_name, diagnostics, root) => {
+    const fixture = startFixture()
+    try {
+      const blocked = fixture.feedHooks([cargoHook(diagnostics, root)])
+      const blockedCall = blocked.value as any
+      expect(blockedCall).toMatchObject({ toolName: 'add_message' })
+      expect(blockedCall.input.agents).toBeUndefined()
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+      expect(fixture.hookCalls).toBe(1)
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test('rejects structured evidence when scope bytes changed during the hook', () => {
+    const fixture = startFixture()
+    try {
+      writeFileSync(join(fixture.root, selectedFile), 'pub fn changed_during_check() {}\n')
+      const blocked = fixture.feedHooks([cargoHook()])
+      expect(blocked.value).toMatchObject({ toolName: 'add_message' })
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(1)
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test('rejects a physical symlink escape without a repair instruction', () => {
+    const fixture = startFixture()
+    try {
+      writeFileSync(join(fixture.root, 'outside.rs'), 'pub fn outside() {}\n')
+      symlinkSync(join(fixture.root, 'outside.rs'), join(fixture.root, validationRoot, 'src/escape.rs'))
+      const blocked = fixture.feedHooks([cargoHook([{ ...cargoDiagnostic(), file: 'src/escape.rs' }])])
+      expect(blocked.value).toMatchObject({ toolName: 'add_message' })
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(1)
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['no-op', 'unrelated mutation'] as const)('%s remains unresolved without an automatic rerun', async outcome => {
+    const fixture = startFixture()
+    try {
+      const repair = fixture.feedHooks([cargoHook()]).value as any
+      const finding = repairFinding(repair)
+      const result = fixture.gen.next(repairSpawnReport({
+        receiptId: `repair-${outcome}`,
+        status: 'completed',
+        changedFiles: outcome === 'no-op'
+          ? []
+          : [{ path: 'src/lib.rs', mutationReceiptId: 'unrelated-root-mutation' }],
+        findingsAddressed: [finding.id],
+        value: {
+          completionKind: outcome === 'no-op' ? 'noop' : 'changed',
+          findingOutcomes: [{ id: finding.id, status: 'already_satisfied' }],
+        },
+      }) as any)
+      expect(result.done).toBe(true)
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(1)
+      if (outcome === 'no-op') {
+        expect(fixture.state.base2ActiveWork.latestWorkSummary).toContain(finding.id)
+      }
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test('retains an independent missing-tool blocker after a compiler repair', () => {
+    const fixture = startFixture()
+    try {
+      const missingTool = {
+        hookName: 'missing-tool',
+        errorMessage: 'Hook missing-tool could not start.',
+        executionStatus: { version: 1, kind: 'failed-to-start' },
+      }
+      const repair = fixture.feedHooks([cargoHook(), missingTool]).value as any
+      const finding = repairFinding(repair)
+      expect(fixture.gen.next(completedRepairReceipt([finding.id], [selectedFile]) as any).value)
+        .toMatchObject({ toolName: 'git_status' })
+      expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
+      const blocked = fixture.feedHooks([passingCargoHook(), missingTool])
+      expect(blocked.value).toMatchObject({ toolName: 'add_message' })
+      expect((blocked.value as any).input.content).toContain('missing-tool')
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(2)
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
   })
 })
 

@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Structured validation handoffs (TV-05a)
+
+- `common/src/types/agent-handoff.ts` carries bounded compiler/search driver identities and versioned diagnostic snapshots across child-to-editor repair ownership. These identifiers identify evidence and ownership; they do not grant edit, execution or task-completion authority.
+- The reconstructable Base2 repair function must treat canonical structured-validation helpers as parity fixtures. Missing targets, missing usable evidence, incomplete/no claims and no-op proposals remain unresolved rather than minting fix or completion claims.
+
 ## Native repository intelligence completion
 
 - `common/src/types/contracts/repository-intelligence.ts` carries the shared v2 contracts used by the native Rust runtime, indexer, SDK, and CLI, including bounded query and evidence payloads. `query-index.ts` exposes the aligned retrieval modes and request bounds.

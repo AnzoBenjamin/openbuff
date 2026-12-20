@@ -6525,24 +6525,61 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             markActiveWorkStateChanged()
           } else {
             const repairRound = activeWorkState.repairRoundCount ?? 0
-            const parsed = parseValidationFailures(failures).flatMap((failure) => {
+            const structuredRepair = collectStructuredValidationFailures(
+              hookEvidence.structuredFailures,
+              (file, validationRoot) => resolveValidationDiagnosticSource({
+                file,
+                validationRoot,
+                observeSourceVersion: readGateFileContentMarker,
+              }),
+            )
+            // Preserve malformed/path/conflict blockers independently of any
+            // valid compiler findings. They never fall back to clipped text.
+            failures.push(...structuredRepair.blockers)
+            const legacyParsed = parseValidationFailures(structuredRepair.legacyFailures).flatMap((failure) => {
               const file = normalizeGateFilePath(failure.file)
               return file && file.split('/').every((part) => part && part !== '.' && part !== '..') &&
                 !/[\u0000-\u001f:\\]/.test(file) ? [{ ...failure, file }] : []
             })
-            const diagnosticFindings = parsed.map((item, index) => ({
-              id: `VF-${index + 1}`,
-              text: `${item.file}:${item.line}${item.column === undefined ? '' : `:${item.column}`}: ${item.message}`,
-              file: item.file,
-            }))
+            const parsed: ParsedValidationFailure[] = [...structuredRepair.findings, ...legacyParsed]
+            let legacyFindingIndex = 0
+            const diagnosticFindings = parsed.map((item) => {
+              const id = item.id ?? `VF-${++legacyFindingIndex}`
+              const structured = item.id !== undefined
+              return {
+                id,
+                text: `${item.file}:${item.line}${item.column === undefined ? '' : `:${item.column}`}: ${item.message}`,
+                file: item.file,
+                ...(structured && {
+                  diagnostic: {
+                    version: 1 as const,
+                    hook: item.source,
+                    code: item.code ?? null,
+                    range: item.range!,
+                    source: item.diagnosticSource!,
+                    ...(item.validationRoot ? { validationRoot: item.validationRoot } : {}),
+                    sourceVersion: item.sourceVersion!,
+                  },
+                }),
+              }
+            })
+            const structuredSourcesAreCurrent = () =>
+              structuredRepair.findings.length === 0 || (
+                isAttestableSnapshotFingerprint(reviewSnapshotFingerprint) &&
+                buildGateFingerprint(gateScopeFiles, '') === preValidationScopeFingerprint &&
+                structuredRepair.findings.every(
+                  (finding) => readGateFileContentMarker(finding.file) === finding.sourceVersion,
+                )
+              )
             const hasParseableFailures = diagnosticFindings.length > 0
             const hasInfrastructureFailures = hookEvidence.infrastructureOnly
             // Default unlimited: repair whenever failures are parseable.
             // Optional finite MAX_REPAIR_ROUNDS (createBase2/env) still caps.
-            // Incomplete receipts / remaining failures / infrastructure path
-            // remain fail-closed as before (no budget-only escalation).
+            // Incomplete, stale, or source-unconfirmed structured evidence
+            // remains fail-closed and cannot mint a scoped write instruction.
             const canRepair =
               hasParseableFailures &&
+              structuredSourcesAreCurrent() &&
               (!Number.isFinite(MAX_REPAIR_ROUNDS) ||
                 repairRound < MAX_REPAIR_ROUNDS)
             if (canRepair) {
@@ -6593,6 +6630,16 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   debuggerContext = 'Debugger output was not serializable.'
                 }
               }
+              // The optional debugger may have taken time or observed external
+              // changes. Re-check source versions immediately before granting
+              // the existing repair-editor its exact diagnostic write scope.
+              if (!structuredSourcesAreCurrent()) {
+                activeWorkState.currentPhase = 'blocked'
+                activeWorkState.nextRequiredAction = 'Refresh stale validation diagnostics before authorizing a repair.'
+                activeWorkState.latestWorkSummary = 'Validation diagnostics no longer match the admitted source snapshot.'
+                markActiveWorkStateChanged()
+                break
+              }
               const repair = yield {
                 toolName: 'spawn_agents',
                 input: {
@@ -6627,8 +6674,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           'Stale validation diagnostics or overlapping user edits.',
                         ],
                         unknowns: [],
-                        findings: diagnosticFindings.map(({ id, text, file }) => ({
+                        findings: diagnosticFindings.map(({ id, text, file, diagnostic }) => ({
                           id, text, files: [file], snapshotFingerprint: reviewSnapshotFingerprint,
+                          ...(diagnostic ? { diagnostic } : {}),
                         })),
                         permissions: {
                           readablePaths: repairEditorReadablePaths(
@@ -6676,7 +6724,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               if (!addressesDiagnostic) {
                 activeWorkState.currentPhase = 'blocked'
                 activeWorkState.nextRequiredAction = 'Obtain a confirmed mutation on a diagnosed path before rerunning validation.'
-                activeWorkState.latestWorkSummary = 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
+                activeWorkState.latestWorkSummary = repairChangedFiles.length === 0
+                  ? `Validation repair returned no confirmed mutation; unresolved finding(s): ${diagnosticFindings.map(({ id }) => id).slice(0, 8).join(', ')}`
+                  : 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
                 markActiveWorkStateChanged()
                 break
               }
@@ -12697,7 +12747,254 @@ type ParsedValidationFailure = {
     message: string;
     /** Hook name extracted from the `- {name} failed (exit N):` prefix, or 'unknown'. */
     source: string;
+    /** Stable content-derived identity for structured findings; legacy rows keep VF-N. */
+    id?: string;
+    code?: string | null;
+    range?: ValidationDiagnosticRange;
+    sourceVersion?: string;
+    validationRoot?: string;
+    diagnosticSource?: string;
 };
+
+type ValidationDiagnosticPosition = {
+    line: number;
+    column: number;
+};
+
+type ValidationDiagnosticRange = {
+    start: ValidationDiagnosticPosition;
+    end: ValidationDiagnosticPosition;
+};
+
+/**
+ * The failed-hook projection retained by inspectHookEvidence. `diagnostics`
+ * is deliberately unknown: the producer schema is not an authority boundary,
+ * and direct/legacy tool-result callers can supply malformed values.
+ */
+type StructuredValidationHookFailure = {
+    hookName: string;
+    command: string;
+    hasStructuredDiagnostics: boolean;
+    diagnostics?: unknown;
+    validationRoot?: unknown;
+    failureText: string;
+};
+
+type StructuredValidationFailure = ParsedValidationFailure & {
+    id: string;
+    code: string | null;
+    range: ValidationDiagnosticRange;
+    sourceVersion: string;
+    diagnosticSource: string;
+};
+
+type ResolvedValidationDiagnosticSource = {
+    file: string;
+    sourceVersion: string;
+    validationRoot?: string;
+};
+
+function validDiagnosticPosition(value: unknown): value is ValidationDiagnosticPosition {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const position = value as Record<string, unknown>;
+    return [position.line, position.column].every((part) => typeof part === 'number' && Number.isSafeInteger(part) && part > 0);
+}
+
+function validDiagnosticRange(value: unknown): value is ValidationDiagnosticRange {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const range = value as Record<string, unknown>;
+    if (!validDiagnosticPosition(range.start) || !validDiagnosticPosition(range.end))
+        return false;
+    return range.end.line > range.start.line ||
+        (range.end.line === range.start.line && range.end.column >= range.start.column);
+}
+
+function boundedDiagnosticText(value: unknown, maximum = 2000): value is string {
+    return typeof value === 'string' && value.length > 0 && value.length <= maximum &&
+        !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
+}
+
+/**
+ * Resolve a producer-normalized diagnostic path exactly once. Relative paths
+ * belong to the verified hook root, not the repository root. Absolute or URI
+ * paths are ambiguous at this boundary and cannot mint a writable path.
+ * The observer both rejects unsafe/symlink escapes and binds the finding to
+ * the currently admitted source bytes.
+ */
+function resolveValidationDiagnosticSource(params: {
+    file: unknown;
+    validationRoot?: unknown;
+    observeSourceVersion: (file: string) => string;
+}): ResolvedValidationDiagnosticSource | undefined {
+    const { file, validationRoot, observeSourceVersion } = params;
+    if (!boundedDiagnosticText(file, 1024))
+        return undefined;
+    let root: string | undefined;
+    if (validationRoot !== undefined) {
+        if (!boundedDiagnosticText(validationRoot, 1024) ||
+            /[\\:\u0000-\u001f\u007f]/.test(validationRoot) ||
+            validationRoot.split('/').some((part) => !part || part === '.' || part === '..'))
+            return undefined;
+        root = validationRoot;
+    }
+    // SDK normalization makes in-root absolute compiler paths relative to the
+    // exact execution cwd. Anything still absolute here has no safe origin.
+    if (file.startsWith('/') || file.startsWith('file://') || file.startsWith('res://') ||
+        /^[A-Za-z]:[\\/]/.test(file))
+        return undefined;
+    const relative = file.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    if (relative.split('/').some((part) => part === '..'))
+        return undefined;
+    const combined = root ? `${root}/${relative}` : relative;
+    const normalized = normalizeGateFilePath(combined);
+    if (!normalized || normalized.length > 1024 ||
+        /[\u0000-\u001f:\\]/.test(normalized) ||
+        normalized.split('/').some((part) => !part || part === '.' || part === '..'))
+        return undefined;
+    // Canonicalization must not silently reinterpret a diagnostic origin. A
+    // single leading ./ is notation; all other normalization is rejected.
+    const canonicalInput = combined.replace(/\\/g, '/');
+    if (canonicalInput !== normalized)
+        return undefined;
+    let sourceVersion: string;
+    try {
+        sourceVersion = observeSourceVersion(normalized);
+    }
+    catch {
+        return undefined;
+    }
+    // Missing, unreadable, unsafe, protected, and symlink-escaping paths do not
+    // obtain a source version and therefore cannot enter the write scope.
+    if (!/^sha256:[a-f0-9]{64}:\d+$/.test(sourceVersion))
+        return undefined;
+    return { file: normalized, sourceVersion, ...(root ? { validationRoot: root } : {}) };
+}
+
+function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): string | undefined {
+    const identity = JSON.stringify([
+        'validation-finding-v1',
+        finding.source,
+        finding.validationRoot ?? '',
+        finding.file,
+        finding.range,
+        finding.code,
+        finding.message,
+        finding.diagnosticSource,
+    ]);
+    const digest = hashGateSnapshotDetails(identity);
+    return isAttestableSnapshotFingerprint(digest) ? `VF-${digest.slice(3, 19)}` : undefined;
+}
+
+/**
+ * Convert only confirmed, error-severity structured records. Text parsing is
+ * reserved for hooks with NO diagnostics property; malformed structured
+ * payloads never fall back to clipped stdout/stderr.
+ */
+function collectStructuredValidationFailures(hookFailures: readonly StructuredValidationHookFailure[], resolveSource: (file: unknown, validationRoot?: unknown) => ResolvedValidationDiagnosticSource | undefined): {
+    findings: StructuredValidationFailure[];
+    legacyFailures: string[];
+    blockers: string[];
+} {
+    const findings: StructuredValidationFailure[] = [];
+    const legacyFailures: string[] = [];
+    const blockers: string[] = [];
+    for (const hook of hookFailures) {
+        if (!hook.hasStructuredDiagnostics) {
+            legacyFailures.push(hook.failureText);
+            continue;
+        }
+        if (!Array.isArray(hook.diagnostics) || hook.diagnostics.length > 200 ||
+            !boundedDiagnosticText(hook.hookName, 256) || !boundedDiagnosticText(hook.command, 4000)) {
+            blockers.push(`Validation hook "${hook.hookName.slice(0, 256)}" supplied malformed structured diagnostics.`);
+            continue;
+        }
+        type Candidate = Omit<StructuredValidationFailure, 'id'> & {
+            locationKey: string;
+        };
+        const candidates = new Map<string, Candidate>();
+        const conflictingKeys = new Set<string>();
+        let malformed = 0;
+        let unusable = 0;
+        for (const value of hook.diagnostics) {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                malformed++;
+                continue;
+            }
+            const diagnostic = value as Record<string, unknown>;
+            const severity = diagnostic.severity;
+            if (!['error', 'warning', 'info', 'hint'].includes(String(severity)) ||
+                typeof diagnostic.command !== 'string' || diagnostic.command !== hook.command ||
+                !boundedDiagnosticText(diagnostic.message) || !boundedDiagnosticText(diagnostic.source, 256) ||
+                !(diagnostic.code === null || boundedDiagnosticText(diagnostic.code, 256)) ||
+                !(diagnostic.range === null || validDiagnosticRange(diagnostic.range))) {
+                malformed++;
+                continue;
+            }
+            if (severity !== 'error')
+                continue;
+            if (diagnostic.range === null) {
+                malformed++;
+                continue;
+            }
+            const resolved = resolveSource(diagnostic.file, hook.validationRoot);
+            if (!resolved) {
+                unusable++;
+                continue;
+            }
+            const candidate: Candidate = {
+                file: resolved.file,
+                line: diagnostic.range.start.line,
+                column: diagnostic.range.start.column,
+                message: diagnostic.message,
+                source: hook.hookName,
+                code: diagnostic.code as string | null,
+                range: diagnostic.range,
+                sourceVersion: resolved.sourceVersion,
+                diagnosticSource: diagnostic.source,
+                ...(resolved.validationRoot ? { validationRoot: resolved.validationRoot } : {}),
+                locationKey: JSON.stringify([
+                    hook.hookName, resolved.validationRoot ?? '', resolved.file, diagnostic.range,
+                    diagnostic.code, diagnostic.source,
+                ]),
+            };
+            if (conflictingKeys.has(candidate.locationKey))
+                continue;
+            const previous = candidates.get(candidate.locationKey);
+            if (!previous) {
+                candidates.set(candidate.locationKey, candidate);
+                continue;
+            }
+            const previousIdentity = JSON.stringify({ ...previous, locationKey: undefined });
+            const candidateIdentity = JSON.stringify({ ...candidate, locationKey: undefined });
+            if (previousIdentity !== candidateIdentity) {
+                conflictingKeys.add(candidate.locationKey);
+                candidates.delete(candidate.locationKey);
+                unusable++;
+            }
+        }
+        if (malformed > 0) {
+            blockers.push(`Validation hook "${hook.hookName}" supplied ${malformed} malformed structured diagnostic record(s).`);
+        }
+        if (unusable > 0 || conflictingKeys.size > 0) {
+            blockers.push(`Validation hook "${hook.hookName}" supplied unusable or conflicting diagnostic locations.`);
+        }
+        for (const candidate of candidates.values()) {
+            if (conflictingKeys.has(candidate.locationKey))
+                continue;
+            const { locationKey: _locationKey, ...finding } = candidate;
+            const id = structuredFindingId(finding);
+            if (!id) {
+                blockers.push(`Validation hook "${hook.hookName}" could not establish stable diagnostic identities.`);
+                continue;
+            }
+            if (!findings.some((existing) => existing.id === id))
+                findings.push({ ...finding, id });
+        }
+    }
+    return { findings, legacyFailures, blockers: Array.from(new Set(blockers)).slice(0, 20) };
+}
 
 /**
  * Parses raw hook-failure strings into structured file:line:column records.
@@ -17273,9 +17570,11 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         confirmedNoHooksRan: boolean
         failures: string[]
         infrastructureOnly: boolean
+        structuredFailures: StructuredValidationHookFailure[]
       } {
         const hooks = extractHookResults(toolResult)
         const failures: string[] = []
+        const structuredFailures: StructuredValidationHookFailure[] = []
         const passed: string[] = []
         let infrastructureFailures = 0
         let hooksRan = false
@@ -17315,11 +17614,23 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           if (typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode >= 0) {
             hooksRan = true
             if (exitCode !== 0) {
-              const detail = [hook.stdout, hook.stderr]
-                .filter((text): text is string => typeof text === 'string' && text !== '')
-                .join('\n')
-                .slice(0, 2_000)
-              failures.push(`- ${name} failed (exit ${exitCode}):\n${detail}`)
+              const hasStructuredDiagnostics = Object.prototype.hasOwnProperty.call(hook, 'diagnostics')
+              const detail = hasStructuredDiagnostics
+                ? 'Structured diagnostics supplied; raw output is withheld from the repair handoff.'
+                : [hook.stdout, hook.stderr]
+                  .filter((text): text is string => typeof text === 'string' && text !== '')
+                  .join('\n')
+                  .slice(0, 2_000)
+              const failureText = `- ${name} failed (exit ${exitCode}):\n${detail}`
+              failures.push(failureText)
+              structuredFailures.push({
+                hookName: name,
+                command: typeof hook.command === 'string' ? hook.command : '',
+                hasStructuredDiagnostics,
+                diagnostics: hook.diagnostics,
+                validationRoot: hook.validationRoot,
+                failureText,
+              })
               continue
             }
           }
@@ -17355,6 +17666,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             hook.executionStatus === undefined && hook.exitCode === undefined,
           ),
           infrastructureOnly: failures.length > 0 && infrastructureFailures === failures.length,
+          structuredFailures,
         }
       }
 

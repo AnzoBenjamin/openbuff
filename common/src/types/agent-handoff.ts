@@ -74,6 +74,19 @@ export const agentFindingSchema = z
     dimension: z.string().min(1).optional(),
     evidence: z.array(z.string().min(1)).optional(),
     correction: z.string().min(1).optional(),
+    /** Host-confirmed compiler/linter evidence for a validation repair. */
+    diagnostic: z.object({
+      version: z.literal(1),
+      hook: z.string().min(1),
+      code: z.string().nullable(),
+      range: z.object({
+        start: z.object({ line: z.number().int().positive(), column: z.number().int().positive() }).strict(),
+        end: z.object({ line: z.number().int().positive(), column: z.number().int().positive() }).strict(),
+      }).strict(),
+      source: z.string().min(1),
+      validationRoot: z.string().min(1).optional(),
+      sourceVersion: z.string().regex(/^sha256:[a-f0-9]{64}:\d+$/),
+    }).strict().optional(),
   })
   .strict()
 

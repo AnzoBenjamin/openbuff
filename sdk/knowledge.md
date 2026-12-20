@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Structured file-change diagnostics (TV-05a)
+
+- `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. These bounded diagnostics are repair inputs, not automatic verification of a fix.
+- Host-captured execution and cleanup evidence remains authoritative. A structural-first diagnostic read accompanies, not replaces, the bounded raw-output evidence path.
+
 ## Native repository intelligence completion
 
 - `sdk/src/tools/query-index.ts`, `services/repository-intelligence.ts`, and the MCP query adapter share the bounded native v2 index path. Installed SDK ESM and CommonJS consumers resolve and verify their packaged native assets rather than relying on repository-local Rust binaries.
