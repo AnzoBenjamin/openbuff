@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## MCP stdio cleanup ownership
+
+- Protocol and process lifetimes are distinct. A cached SDK `Client` ID does not mean its concrete `StdioClientTransport` subprocess has exited. `closeMCPClient` and `cleanupClient` retain transport identity across callback-driven cache removal; pending physical cleanup reserves capacity before a replacement may connect.
+- Tests that obtain real stdio clients register their IDs for tracked `afterEach` closure and join transport cleanup. This prevents one result-decoder fixture from leaking a subprocess reservation into subsequent capacity or retained-kernel tests. Protocol client cleanup remains separate from confirming every owned descendant has exited.
+
 ## Native repository intelligence completion
 
 - `common/src/types/contracts/repository-intelligence.ts` carries the shared v2 contracts used by the native Rust runtime, indexer, SDK, and CLI, including bounded query and evidence payloads. `query-index.ts` exposes the aligned retrieval modes and request bounds.

@@ -1,8 +1,16 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { join } from 'node:path'
 
-import { callMCPTool, getMCPClient, markMCPConfigOrigin } from '../client'
+import { callMCPTool, closeMCPClient, getMCPClient, markMCPConfigOrigin } from '../client'
 import { getMcpWireResult, isMcpToolResultEnvelope } from '../result'
+
+const activeClientIds: string[] = []
+
+// Own the real stdio child as well as the protocol client. A later capacity
+// fixture must never inherit this test's live process reservation.
+afterEach(async () => {
+  await Promise.all(activeClientIds.splice(0).map((id) => closeMCPClient(id)))
+})
 
 test('real MCP tools/call retains empty, structured, resource and media outcomes', async () => {
   const config = {
@@ -13,6 +21,7 @@ test('real MCP tools/call retains empty, structured, resource and media outcomes
   }
   markMCPConfigOrigin(config, 'project')
   const clientId = await getMCPClient(config)
+  activeClientIds.push(clientId)
   const richContent = [
     { type: 'text', text: 'detail', annotations: { audience: ['user'] } },
     {
