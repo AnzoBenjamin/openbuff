@@ -1,6 +1,8 @@
 import { readdirSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 
+import { assertProjectBun } from '../sdk/src/__tests__/fixtures/assert-project-bun'
+
 const repoRoot = resolve(import.meta.dir, '..')
 const pruned = new Set(['node_modules', '.git', 'dist'])
 const testSuffix = /\.test\.tsx?$/
@@ -92,6 +94,7 @@ export async function runSuites(
   argv: string[] = [],
   options: { root?: string; bunArgs?: string[]; env?: NodeJS.ProcessEnv } = {},
 ): Promise<number> {
+  assertProjectBun(join(repoRoot, 'sdk'))
   const root = options.root ?? join(repoRoot, workspace)
   // Reset the per-attempt receipt before discovery, even when a prior retry reached Bun.
   const receiptPath = process.env.OPENBUFF_TEST_RECEIPT

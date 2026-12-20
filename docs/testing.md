@@ -58,6 +58,21 @@ CLI hook testing note: React 19 + Bun + RTL `renderHook()` is unreliable; prefer
   releases had FFI/TDZ initialization failures (oven-sh/bun#30651 and
   oven-sh/bun#30717); use the current pin rather than downgrading OpenTUI tests.
 
+  The executable README and browser-egress fixtures also require the exact Bun
+  pin. The shared workspace-test launcher checks `.bun-version` and
+  `engines.bun` before discovery. Their guard compares that requirement with
+  the actual interpreter version. On Bun 1.2.4 these fixtures lost
+  `@openbuff/sdk` import mapping and timed out waiting for an expected
+  malformed-URL rejection; do not replace SDK imports or relax HTTP error
+  handling to compensate for an unsupported host runtime. See
+  `sdk/src/__tests__/fixtures/assert-project-bun.ts`.
+
+  For full CLI or SDK tests, generate the ignored agent catalog first (as CI
+  does) with `(cd cli && bun run prebuild:agents)`. Installed-package hoist
+  probes also require `.node-version`'s Node: `node:module.registerHooks` is
+  not merely a TypeScript availability concern, and Node 20 rejects that import.
+  Select a verified pinned interpreter instead of weakening the probe.
+
 - **Run the exact CI discovery+invocation before pushing.** `bun test --isolate`
   does NOT give each file its own process — files share a pool of worker processes,
   so which files cohabit a module registry depends on the machine's core count and

@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import { once } from 'node:events'
 import { createServer as httpServer } from 'node:http'
 import { createConnection, createServer } from 'node:net'
+import path from 'node:path'
+
+import { assertProjectBun } from './fixtures/assert-project-bun'
 
 import {
   startBrowserResearchEgress,
@@ -9,6 +12,7 @@ import {
 } from '../tools/browser-research-egress'
 
 const publicIp = '8.8.8.8'
+assertProjectBun(path.resolve(import.meta.dir, '../..'))
 const cleanup: Array<() => Promise<void>> = []
 
 afterEach(async () => {

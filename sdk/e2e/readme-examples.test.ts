@@ -4,8 +4,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import ts from 'typescript'
+import { pathToFileURL } from 'node:url'
 
 const sdkDir = path.resolve(import.meta.dir, '..')
+const { assertProjectBun } = await import(pathToFileURL(path.join(sdkDir, 'src/__tests__/fixtures/assert-project-bun.ts')).href)
+assertProjectBun(sdkDir)
 const repoDir = path.dirname(sdkDir)
 const readmePath = path.join(sdkDir, 'README.md')
 const readme = fs.readFileSync(readmePath, 'utf8')
