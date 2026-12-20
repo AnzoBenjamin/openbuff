@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Pinned runtime for SDK discovery
+
+- Require the repository pins in `.bun-version` and `.node-version` for SDK discovery, installed-package probes and their child processes. `scripts/run-workspace-tests.ts` refuses an unsupported Bun before discovery, avoiding false missing-module and malformed-request failures. The required CLI agent catalog is prepared with `bun --cwd cli run prebuild:agents`.
+- `sdk/src/__tests__/fixtures/assert-project-bun.ts` guards the two runtime-sensitive fixtures explicitly. Use the verified repository-pinned executables on `PATH`; no SDK production behavior or assertion is weakened to accommodate an old host runtime.
+
 ## Native repository intelligence completion
 
 - `sdk/src/tools/query-index.ts`, `services/repository-intelligence.ts`, and the MCP query adapter share the bounded native v2 index path. Installed SDK ESM and CommonJS consumers resolve and verify their packaged native assets rather than relying on repository-local Rust binaries.
