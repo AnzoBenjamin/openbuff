@@ -1,5 +1,11 @@
 # SDK Package Knowledge
 
+## Verification recipes and evidence host (TV-01 and TV-21)
+
+- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. Real host-qualified native graphs exercise Rust/C, Rust/Wasm, PyO3/Python and schema/client profiles. Tool availability is reported per attempt; descriptor counts are not verified-language counts.
+- `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` and the toolchain service in `verification-service.ts` reduce the same common evidence graph for SDK and JSON callers. Keys, filesystem roots, raw artifacts, and private logs never enter that DTO or grant approvals.
+- The older snapshot below describes additional verification facilities outside this branch. Only facilities verified in the current checkout may be presented as available.
+
 ## Native repository intelligence completion
 
 - `sdk/src/tools/query-index.ts`, `services/repository-intelligence.ts`, and the MCP query adapter share the bounded native v2 index path. Installed SDK ESM and CommonJS consumers resolve and verify their packaged native assets rather than relying on repository-local Rust binaries.

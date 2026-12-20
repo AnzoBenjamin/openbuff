@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Structured verification evidence (TV-21)
+
+- `cli/src/components/tools/evidence-decision.ts` decodes only the V1 evidence-wire DTO, calls a host-supplied authority verifier, and recalculates the common claim decision before rendering it in `structured-result.tsx`. Adapter or model-supplied verdict text cannot manufacture that verification.
+- `evidence-decision-view.tsx` shows eligibility, property outcome, evidence kind, quantifier and source identity. Cover every supported descriptor in generated support guidance; read-only presentation is not an active verification workflow or artifact-read grant. The documented active workflow/TUI integration remains a separate delivery increment.
+
 ## Orchestration UX and reliability
 
 - `workspaceNavigation` retains composer destinations by worktree/chat scope. Session sends use the normal chat path; Lead sends revalidate the authenticated current Lead; Guidance resolves the selected turn/agent again before steering and preserves the draft when that target is stale. Managed worker reads also require the current authenticated Lead binding, and detached settlement updates the original transcript card even after later turns.
