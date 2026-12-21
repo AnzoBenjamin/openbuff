@@ -15,16 +15,20 @@ const bases = (state: ReturnType<typeof createEvidenceDecisionFixture>) =>
 
 function projection() {
   const state = createEvidenceDecisionFixture('runtime')
-  return createEvidenceDecisionService({
-    authority: state.authority!.verify,
-    clock: () => 100,
-    observeCurrentBasisIds: () => bases(state),
-  }).project({
-    graph: state.graph,
-    claimId: state.claimId,
-    purpose: 'verify',
-    evaluatedAtMs: 100,
-  })
+  return {
+    output: createEvidenceDecisionService({
+      authority: state.authority!.verify,
+      clock: () => 100,
+      observeCurrentBasisIds: () => bases(state),
+    }).project({
+      graph: state.graph,
+      claimId: state.claimId,
+      purpose: 'verify',
+      evaluatedAtMs: 100,
+      currentBasisIds: bases(state),
+    }),
+    basisIds: bases(state),
+  }
 }
 
 test('Base2 preserves the common eligibility and causal evidence records', () => {
@@ -48,11 +52,11 @@ test('Base2 preserves the common eligibility and causal evidence records', () =>
 })
 
 test('the actual CLI TUI renders the same verified decision on host-provided authority', async () => {
-  const output = projection()
+  const { output, basisIds } = projection()
   const context = await testRender(
     <StructuredResult
       value={output}
-      evidenceHost={{ clock: () => 100, observeCurrentBasisIds: () => output.graph?.records.filter((record) => record.kind === 'basis').map((record) => record.id) ?? [] }}
+      evidenceHost={{ clock: () => 100, observeCurrentBasisIds: () => basisIds }}
       authority={
         (
           await import('../../../../../sdk/src/services/verification/evidence-authority')
@@ -74,8 +78,8 @@ test('the actual CLI TUI renders the same verified decision on host-provided aut
 })
 
 test('the CLI cannot display unsigned verified evidence as admissible', async () => {
-  const output = projection()
-  const context = await testRender(<StructuredResult value={output} />, {
+  const { output, basisIds } = projection()
+  const context = await testRender(<StructuredResult value={output} evidenceHost={{ clock: () => 100, observeCurrentBasisIds: () => basisIds }} />, {
     width: 120,
     height: 16,
   })
