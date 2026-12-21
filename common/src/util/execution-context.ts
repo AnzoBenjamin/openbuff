@@ -583,7 +583,10 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
     const signals = new Set([launch.request.controller.signal, launch.resource.controller.signal])
     if (cancellation) signals.add(cancellation)
     const refusal = () => checkRequest(launch.request) ?? checkResource(launch.resource) ??
-      refuse('cancelled', 'Execution admission cancelled')
+      (launch.resource.lifetime.deadline.kind === 'finite' &&
+        inputs.clock.nowMs() >= launch.resource.lifetime.deadline.expiresAtMs
+        ? refuse('deadline-exhausted', 'Execution deadline exhausted')
+        : refuse('cancelled', 'Execution admission cancelled'))
     for (const signal of signals) if (signal.aborted) return refusal()
     return new Promise(resolve => {
       let settled = false
@@ -883,8 +886,10 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
         launch.stage = 'admitting'
         try {
           const decision = await awaitDecision(launch, cancellation)
-          if (cancellation?.aborted)
-            return noLaunch(launch, refuse('cancelled', 'Execution admission cancelled'))
+          if (cancellation?.aborted || launch.request.controller.signal.aborted || launch.resource.controller.signal.aborted)
+            return noLaunch(launch, decision && typeof decision === 'object' && (decision as { ok?: unknown }).ok === false
+              ? decision as Refusal
+              : refuse('cancelled', 'Execution admission cancelled'))
           return issue(launch, decision, false)
         } catch {
           return noLaunch(launch, refuse('unavailable', 'Execution authorizer unavailable'))
