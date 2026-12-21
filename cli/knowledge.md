@@ -4,6 +4,7 @@
 
 - The generated agent-definition and spawn-handoff type mirrors in `cli/src/data/initial-agent-type-sources.generated.ts` include bounded compiler diagnostic identities. They describe an exact verification snapshot for specialist/editor repair ownership, not edit or completion authority.
 - Regenerate all tool and starter-agent type mirrors together after handoff-contract changes. The mirror catalog confirms the schema only; the receiving editor and host still validate the diagnostic and current source bytes.
+- The workspace Git observation fixture retries transient repository cleanup locks on Windows, like the revision and scope suites. It still fails if the temporary repository cannot be removed after the bounded retries.
 
 ## Orchestration UX and reliability
 
