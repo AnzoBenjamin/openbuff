@@ -1,25 +1,28 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { isRegisteredHostAuthority } from '@codebuff/common/util/execution-context'
+
+import { resolvePortableProfile } from '../../host-execution'
 import { createNativeHostRegistry } from '../native-host-execution'
+import { nativeExpiryNs } from '../native-exec'
 import {
   captureQualifiedCacheIdentity,
   verifyQualifiedCacheIdentity,
 } from './qualified-cache'
-import {
-  strictQualifiedNativeProfile,
-  type QualifiedNativeProfileInternal,
-} from './qualified-native-internals'
+import { strictQualifiedNativeProfile } from './qualified-native-internals'
 
 import type { NativeHostExecution } from '../native-host-execution'
-import type { NativeClockMapping } from '../native-exec'
+import type { NativeDispatchOptions } from '../native-exec'
+import type { HostAuthority, Result } from '@codebuff/common/types/contracts/execution-context'
 import type { ToolchainExecutionContext } from '../toolchain-execution'
 import type { QualifiedNativeExecutionHost } from './qualified-types'
 
 export { strictQualifiedNativeProfile }
-export type { QualifiedNativeProfileInternal }
 export type NativeHostExecutionOptions = Readonly<{
   context: ToolchainExecutionContext
+  /** Root host authority owning context.execution, e.g. hostServices.execution. */
+  authority: HostAuthority
   native: NativeHostExecution
   /** Host-selected shared dependency cache, never supplied by an adapter. */
   cacheDirectory?: string
@@ -29,7 +32,7 @@ export type NativeHostExecutionOptions = Readonly<{
 const registered = new WeakMap<
   QualifiedNativeExecutionHost,
   Readonly<{
-    registry: ReturnType<typeof createNativeHostRegistry>
+    authority: HostAuthority
     native: NativeHostExecution
     cache?: Readonly<{ directory: string; identity: string; verify(): boolean }>
   }>
@@ -66,12 +69,18 @@ export function createVerifiedNativeExecutionHost(
       'Qualified native execution is unavailable on this exact host platform',
     )
   }
-  const { context, native } = options
+  const { context, native, authority } = options
+  if (!isRegisteredHostAuthority(authority)) {
+    throw new Error('Qualified execution requires the registered root host authority')
+  }
+  const parent = authority.actionRegistration(context.execution)
+  if (!parent.ok) throw new Error(parent.cause)
+  const profile = parent.value.bounds?.profile ?? context.profile
   if (
-    context.profile.policy !== 'workspace-write' ||
-    context.profile.preferredBackend !== 'native-exec' ||
-    context.profile.allowBackendFallback ||
-    context.profile.required.includes('memory-limit')
+    profile.policy !== 'workspace-write' ||
+    profile.preferredBackend !== 'native-exec' ||
+    profile.allowBackendFallback ||
+    profile.required.includes('memory-limit')
   ) {
     throw new Error(
       'Qualified native execution requires its enforced workspace profile and no fallback',
@@ -87,7 +96,7 @@ export function createVerifiedNativeExecutionHost(
   ] as const
   if (
     !required.every((capability) =>
-      context.profile.required.includes(capability),
+      profile.required.includes(capability),
     )
   ) {
     throw new Error(
@@ -105,11 +114,8 @@ export function createVerifiedNativeExecutionHost(
       'Qualified native profile requires the selected artifact, denied network and strengthened filesystem confinement',
     )
   }
-  if (
-    identityIsNotLiveCalibration(options.native.mapping, options.native.clock)
-  ) {
-    throw new Error('Native calibration is not bound to its selected clock')
-  }
+  const calibration = nativeExpiryNs(native.mapping, native.installation, native.clock, native.clock.nowMs() + 1000)
+  if (!calibration.ok) throw new Error(calibration.cause)
   const cache =
     options.cacheDirectory === undefined
       ? undefined
@@ -148,59 +154,72 @@ export function createVerifiedNativeExecutionHost(
     ...native,
     verification: 'read-only-input-private-scratch' as const,
     targetOutput: 'bounded-host-spool' as const,
-    ...(cache
-      ? {
-          runtimePaths: Object.freeze([
-            ...native.runtimePaths,
-            cache.directory,
-          ]),
-        }
-      : {}),
+    runtimePaths: Object.freeze([...native.runtimePaths]),
   })
-  const registry = createNativeHostRegistry(
-    boundNative,
-    native.clock,
-    context.spawn,
-  )
-  // This is the host's private mapping. It cannot be supplied in either plan JSON
-  // or a model-supplied execution string. Existing resolved hosts remain bound.
-  registry.bind(context.execution)
   const host: QualifiedNativeExecutionHost = Object.freeze({
     kind: 'verified-native-sandbox',
     backend: 'native-exec',
     context: Object.freeze({
       ...context,
+      projectRoot: parent.value.bounds?.projectRoot ?? context.projectRoot,
+      mode: parent.value.bounds?.mode ?? context.mode,
       allowedPaths: Object.freeze([]),
       profile: strictQualifiedNativeProfile,
     }),
   })
-  registered.set(host, { registry, native: boundNative, cache })
+  registered.set(host, { authority, native: boundNative, cache })
   return host
-}
-
-function identityIsNotLiveCalibration(
-  calibration: NativeClockMapping,
-  clock: { readonly domainId: string },
-): boolean {
-  return (
-    typeof calibration.domainId !== 'string' ||
-    calibration.domainId !== clock.domainId ||
-    !Number.isFinite(calibration.hostSendMs) ||
-    !Number.isFinite(calibration.hostReceiveMs) ||
-    calibration.hostReceiveMs < calibration.hostSendMs ||
-    !/^\d{1,20}$/.test(calibration.nativeSampleNs)
-  )
 }
 
 export function qualifiedNativeProfileRegistration(
   host: QualifiedNativeExecutionHost,
-): QualifiedNativeProfileInternal {
+) {
   const value = registered.get(host)
   if (!value)
     throw new Error('Native host is not registered by this SDK process')
   return Object.freeze({
-    context: host.context,
-    resolve: value.registry.resolve,
     cache: value.cache,
+    bindAttempt(input: {
+      inputRoot: string
+      scratchDir: string
+      sourceRoot: string
+      useCache: boolean
+      remainingMs: number
+      qualified: NonNullable<NativeDispatchOptions['qualified']>
+    }): Result<ToolchainExecutionContext> {
+      const { native } = value
+      const runtimePaths = [
+        ...native.runtimePaths,
+        ...(input.useCache && value.cache ? [value.cache.directory] : []),
+      ]
+      for (const runtime of runtimePaths) {
+        const canonical = fs.realpathSync(runtime)
+        const encloses = (parent: string, child: string) =>
+          parent === child || child.startsWith(parent + path.sep)
+        for (const root of [input.sourceRoot, path.dirname(input.inputRoot)]) {
+          if (encloses(canonical, root) || encloses(root, canonical)) {
+            return { ok: false, reason: 'denied', cause: 'Qualified runtime mount overlaps the source or private attempt' }
+          }
+        }
+      }
+      const registry = createNativeHostRegistry(
+        { ...native, runtimePaths }, native.clock, host.context.spawn, {}, input.qualified,
+      )
+      const bounds = Object.freeze({
+        projectRoot: input.inputRoot,
+        allowedPaths: Object.freeze([input.scratchDir]),
+        profile: strictQualifiedNativeProfile,
+        mode: host.context.mode,
+      })
+      const port = value.authority.bindScopedAction({
+        parent: host.context.execution,
+        limit: { kind: 'finite', durationMs: input.remainingMs },
+        bounds,
+        resolveProfile: (request, target) => registry.resolve(request, target, resolvePortableProfile(request)),
+      })
+      if (!port.ok) return port
+      registry.bind(port.value)
+      return { ok: true, value: Object.freeze({ ...bounds, execution: port.value, signal: port.value.signal }) }
+    },
   })
 }

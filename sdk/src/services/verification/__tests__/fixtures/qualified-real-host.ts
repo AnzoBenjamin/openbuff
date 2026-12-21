@@ -4,19 +4,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { createTerminalExecutionFixture } from '../../../../__tests__/fixtures/b19-terminal-execution'
-import { resolvePortableProfile } from '../../../../host-execution'
 import {
   calibrateNativeClock,
   joinNativeScopeCleanup,
   retainedNativeScopes,
   verifyNativeInstallation,
 } from '../../../native-exec'
-import { createVerifiedNativeExecutionHost } from '../../qualified-executor'
-import { createVerifiedWasmExecutionHost } from '../../qualified-wasm'
-import { qualifiedNativeProfileRegistration } from '../../qualified-native'
+import { createVerifiedNativeExecutionHost, createVerifiedWasmExecutionHost } from '../../../../index'
 import { strictQualifiedNativeProfile } from '../../qualified-native-internals'
 
-import type { Result } from '@codebuff/common/types/contracts/execution-context'
+import type { LaunchEvent, Result } from '@codebuff/common/types/contracts/execution-context'
 import type {
   QualifiedNativeExecutionHost,
   QualifiedWasmEngine,
@@ -27,8 +24,8 @@ const fixtureRepositoryRoot = fs.realpathSync(
   path.resolve(import.meta.dir, '../../../../../..'),
 )
 export const qualifiedFixtureBinaries = Object.freeze({
-  native: path.join(fixtureRepositoryRoot, 'rust/target/debug/openbuff-native'),
-  wasmtime: path.join(
+  native: process.env.OPENBUFF_TEST_QUALIFIED_NATIVE_ARTIFACT ?? path.join(fixtureRepositoryRoot, 'rust/target/debug/openbuff-native'),
+  wasmtime: process.env.OPENBUFF_TEST_QUALIFIED_WASM_ARTIFACT ?? path.join(
     fixtureRepositoryRoot,
     'rust/target/release/openbuff-verification-wasm',
   ),
@@ -46,6 +43,7 @@ export async function createQualifiedRealHost(options: {
   runtimePaths?: readonly string[]
   readOnlyCacheDir?: string
   wasmEngine?: QualifiedWasmEngine
+  onLaunchEvent?: (event: LaunchEvent) => void
 }): Promise<
   Readonly<{
     host: QualifiedNativeExecutionHost
@@ -78,18 +76,12 @@ export async function createQualifiedRealHost(options: {
       },
     }),
   )
-  let resolveNative:
-    ReturnType<typeof qualifiedNativeProfileRegistration>['resolve'] | undefined
   const terminal = createTerminalExecutionFixture({
     projectRoot: options.projectRoot,
     allowedPaths: [options.projectRoot],
     policy: 'workspace-write',
     bindProcessClock: true,
-    resolveProfile: (request, target) => {
-      if (!resolveNative)
-        throw new Error('Qualified native resolver is not ready')
-      return resolveNative(request, target, resolvePortableProfile(request))
-    },
+    record: options.onLaunchEvent,
     actionLimit: { kind: 'finite', durationMs: 120_000 },
   })
   let disposed = false
@@ -130,6 +122,7 @@ export async function createQualifiedRealHost(options: {
     })
     const hostOptions = {
       context,
+      authority: terminal.authority,
       native: {
         installation,
         mapping,
@@ -158,7 +151,6 @@ export async function createQualifiedRealHost(options: {
           wasmEngine: options.wasmEngine,
         })
       : createVerifiedNativeExecutionHost(hostOptions)
-    resolveNative = qualifiedNativeProfileRegistration(host).resolve
     return {
       host,
       retainedScopes() {

@@ -12,10 +12,19 @@ export type QualifiedInputLimits = Readonly<{
 export type QualifiedInputAllocation = Readonly<{
   kind: 'qualified-input-allocation'
   ownershipDigest: string
+  manifest: QualifiedInputManifest
   inputRoot: string
   scratchDir: string
   cleanupPrivateRoot(): void
 }>
+
+export type QualifiedInputManifest = Readonly<{
+  digest: string
+  entries: readonly Readonly<{ selector: string; sha256: string; byteLength: number }>[]
+}>
+
+/** Materialization failed and no positive removal observation was available. */
+export class QualifiedInputCleanupError extends Error {}
 
 type FileIdentity = Readonly<{
   dev: bigint
@@ -40,6 +49,7 @@ type AllocationState = {
   readonly privateRoot: string
   readonly rootIdentity: FileIdentity
   readonly files: readonly SnapshotFile[]
+  readonly limits: QualifiedInputLimits
   state: 'active' | 'complete' | 'failed'
 }
 
@@ -189,6 +199,11 @@ function digestFileList(
       }),
     ),
   )
+}
+
+/** Compute the same byte/mode commitment before materializing a reviewed snapshot. */
+export function digestQualifiedInputFiles(files: readonly Readonly<{ path: string; bytes: Buffer }>[]): string {
+  return digestFileList(files.map((file) => ({ ...file, mode: SOURCE_FILE_MODE })))
 }
 
 export function canonicalPrivatePath(candidate: string, label: string): string {
@@ -390,8 +405,10 @@ function readSourceFile(
 function readSnapshotFile(
   inputRoot: string,
   relative: string,
+  observed?: fs.BigIntStats,
 ): { bytes: Buffer; identity: FileIdentity } {
   const stat = assertSourcePath(inputRoot, relative, 'file')
+  if (observed) assertIdentity(identity(observed), identity(stat), 'Input snapshot file')
   if ((stat.mode & 0o777n) !== BigInt(SOURCE_FILE_MODE)) {
     throw new Error('Input snapshot files must remain read-only')
   }
@@ -465,9 +482,12 @@ function writeSnapshotFile(inputRoot: string, entry: SnapshotFile): void {
   readSnapshotFile(inputRoot, entry.path)
 }
 
-function collectSnapshotDigest(inputRoot: string): string {
+function collectSnapshotDigest(inputRoot: string, limits: QualifiedInputLimits): string {
   const files: { path: string; mode: number; bytes: Buffer }[] = []
+  let totalBytes = 0
+  let directories = 0
   const visit = (relativeDirectory: string): void => {
+    if (++directories > 4096) throw new Error('Input snapshot directory limit exceeded')
     const directory = relativeDirectory
       ? path.join(inputRoot, ...relativeDirectory.split('/'))
       : inputRoot
@@ -485,7 +505,10 @@ function collectSnapshotDigest(inputRoot: string): string {
       if (stat.isDirectory()) {
         visit(relative)
       } else if (stat.isFile()) {
-        const file = readSnapshotFile(inputRoot, relative)
+        if (files.length >= limits.maxFiles || stat.size > BigInt(limits.maxBytesPerFile) ||
+          (totalBytes += Number(stat.size)) > limits.maxTotalBytes)
+          throw new Error('Input snapshot size or membership limit exceeded')
+        const file = readSnapshotFile(inputRoot, relative, stat)
         files.push({
           path: relative,
           mode: SOURCE_FILE_MODE,
@@ -538,7 +561,7 @@ export function prepareQualifiedInput(
   ) {
     throw new Error('Writable scratch must not overlap the pinned input tree')
   }
-  assertOwnedDirectory(scratchParent)
+  assertOwnedDirectory(scratchParent, true)
   if (input.includeFiles !== undefined && !Array.isArray(input.includeFiles)) {
     throw new Error('Selected input files must be a host-provided array')
   }
@@ -560,7 +583,6 @@ export function prepareQualifiedInput(
   const privateRoot = fs.mkdtempSync(
     path.join(scratchParent, 'openbuff-qualified-'),
   )
-  fs.chmodSync(privateRoot, PRIVATE_DIRECTORY_MODE)
   let rootIdentity: FileIdentity
   let admissionComplete = false
   const sourceEntries: SnapshotFile[] = []
@@ -569,12 +591,8 @@ export function prepareQualifiedInput(
   const cleanupPrivateRoot = () => {
     const missing =
       fs.lstatSync(privateRoot, { throwIfNoEntry: false }) === undefined
-    if (missing) {
-      cleanupState = 'complete'
-      const record = allocations.get(allocation)
-      if (record) record.state = 'complete'
-      return
-    }
+    if (missing && cleanupState === 'complete') return
+    if (missing) throw new Error('Private input root disappeared before removal could be confirmed')
     if (cleanupState === 'complete')
       throw new Error('Private input path reappeared after confirmed cleanup')
     try {
@@ -598,6 +616,7 @@ export function prepareQualifiedInput(
     }
   }
   try {
+    fs.chmodSync(privateRoot, PRIVATE_DIRECTORY_MODE)
     const inputRoot = path.join(privateRoot, 'input')
     const scratchDir = path.join(privateRoot, 'scratch')
     fs.mkdirSync(inputRoot, { mode: PRIVATE_DIRECTORY_MODE })
@@ -719,6 +738,12 @@ export function prepareQualifiedInput(
     allocation = Object.freeze({
       kind: 'qualified-input-allocation',
       ownershipDigest,
+      manifest: Object.freeze({
+        digest: ownershipDigest,
+        entries: Object.freeze(files.map((file) => Object.freeze({
+          selector: file.path, sha256: fileDigest(file.bytes), byteLength: file.bytes.length,
+        }))),
+      }),
       inputRoot,
       scratchDir,
       cleanupPrivateRoot,
@@ -727,6 +752,7 @@ export function prepareQualifiedInput(
       privateRoot,
       rootIdentity,
       files,
+      limits: Object.freeze({ ...input.limits }),
       state: 'active',
     })
     assertQualifiedAllocation(allocation)
@@ -734,9 +760,12 @@ export function prepareQualifiedInput(
     return allocation
   } finally {
     if (!admissionComplete) {
-      fs.rmSync(privateRoot, { recursive: true, force: false, maxRetries: 0 })
-      if (fs.lstatSync(privateRoot, { throwIfNoEntry: false }) !== undefined) {
-        throw new Error('Failed to remove an unadmitted private input root')
+      try {
+        fs.rmSync(privateRoot, { recursive: true, force: false, maxRetries: 0 })
+        if (fs.lstatSync(privateRoot, { throwIfNoEntry: false }) !== undefined)
+          throw new Error('Unadmitted private input root remains')
+      } catch (cause) {
+        throw new QualifiedInputCleanupError('Failed to remove an unadmitted private input root', { cause })
       }
     }
   }
@@ -770,7 +799,7 @@ export function assertQualifiedAllocation(
   }
   if (
     digestFileList(record.files) !== allocation.ownershipDigest ||
-    collectSnapshotDigest(allocation.inputRoot) !== allocation.ownershipDigest
+    collectSnapshotDigest(allocation.inputRoot, record.limits) !== allocation.ownershipDigest
   ) {
     throw new Error('Input snapshot no longer matches its ownership digest')
   }

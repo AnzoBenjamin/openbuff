@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -28,11 +29,18 @@ import {
   type VerificationInventoryFile,
 } from './target-discovery'
 import {
-  applyVerifiedCandidate,
-  captureInputManifest,
+  admitsCandidateCompilerRecipe,
+  candidateCompilerConfigurationDigest,
+  createCandidateClaimReducer,
+  type CandidateClaimDecision,
+  type CandidateCompilerRecipe,
+} from './candidate-claim'
+import {
   materializeCandidate,
   type CandidateApplyApproval,
+  type CandidateApplyResult,
   type CandidatePatchFile,
+  type InputManifest,
 } from './candidate-staging'
 import {
   createVerificationEvidenceStore,
@@ -44,7 +52,34 @@ import {
   executeQualifiedVerification,
   type IsolationProfileKind,
 } from './qualified-executor'
-import { executeQualifiedWasmVerification } from './qualified-wasm'
+import {
+  assertQualifiedAllocation,
+  digestQualifiedInputFiles,
+  prepareQualifiedInput,
+} from './qualified-inputs'
+
+const INPUT_LIMITS = Object.freeze({ maxFiles: 4096, maxBytesPerFile: 8 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024 })
+const digest = (value: Buffer | string) => createHash('sha256').update(value).digest('hex')
+
+/** Do not read arbitrary checkout paths through the legacy staging helper. */
+function captureCandidateInput(projectRoot: string, declaredInputs: readonly string[], scratchRoot: string): InputManifest {
+  const pinned = prepareQualifiedInput({ sourceRoot: projectRoot, includeFiles: declaredInputs, scratchParent: scratchRoot, limits: INPUT_LIMITS })
+  try {
+    const files = declaredInputs.map((relativePath) => {
+      const bytes = fs.readFileSync(path.join(pinned.inputRoot, relativePath))
+      // The reference tree is read-only; the private candidate copy is mutable
+      // until it is independently re-sealed by the qualified executor.
+      return { relativePath, mode: 0o600, sha256: digest(bytes), bytes }
+    })
+    assertQualifiedAllocation(pinned)
+    if (digestQualifiedInputFiles(files.map((file) => ({ path: file.relativePath, bytes: file.bytes }))) !== pinned.ownershipDigest) {
+      throw new Error('Candidate baseline snapshot differs from the admitted bytes.')
+    }
+    return { projectRoot, manifestHash: pinned.ownershipDigest, files }
+  } finally {
+    pinned.cleanupPrivateRoot()
+  }
+}
 
 export type WorkspaceVerificationProjection = Readonly<{
   resultId: string
@@ -64,6 +99,8 @@ export type VerificationServiceOptions = Readonly<{
   supportedProfiles: readonly IsolationProfileKind[]
   /** An actual host-registered execution profile, never a profile-name flag. */
   qualifiedHost?: QualifiedNativeExecutionHost
+  /** Explicit host-owned opt-in for a named, pinned compiler recipe. */
+  candidateCompilerRecipe?: CandidateCompilerRecipe
   evidenceAuthority?: AuthorityVerifier
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
@@ -83,6 +120,13 @@ export function createToolchainVerificationService(
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
   fs.mkdirSync(options.scratchRoot, { recursive: true, mode: 0o700 })
   const scratchRoot = fs.realpathSync(options.scratchRoot)
+  const candidateRecipe = options.candidateCompilerRecipe && Object.freeze({
+    ...options.candidateCompilerRecipe,
+    args: Object.freeze([...options.candidateCompilerRecipe.args]),
+    inputs: Object.freeze([...options.candidateCompilerRecipe.inputs]),
+    protectedInputs: Object.freeze({ ...options.candidateCompilerRecipe.protectedInputs }),
+  })
+  const reduceCandidateClaim = createCandidateClaimReducer()
 
   const verifyCandidates = async (input: {
     plan: VerificationPlan
@@ -103,162 +147,214 @@ export function createToolchainVerificationService(
         ok: true
         manifestHash: string
         ranking: RankedCandidatesResult
-        applyWinner: (
-          approval: CandidateApplyApproval,
-        ) => ReturnType<typeof applyVerifiedCandidate>
+        claimDecisions: Readonly<Record<string, CandidateClaimDecision>>
+        /** Verification ranks a scratch candidate. It grants no live-write authority. */
+        applyWinner: (approval: CandidateApplyApproval) => CandidateApplyResult
       }
     | { ok: false; reason: string }
   > => {
+    const candidates: typeof input.candidates = input.candidates
     const planValid = validateVerificationPlan(input.plan)
     if (!planValid.ok) return { ok: false, reason: planValid.reason }
-
-    const adapter = options.registry.get(input.plan.adapterId)
-    if (!adapter) {
-      return {
-        ok: false,
-        reason: `Verification adapter "${input.plan.adapterId}" is not registered.`,
+    if (!Array.isArray(input.declaredInputs) || input.declaredInputs.length > INPUT_LIMITS.maxFiles ||
+      !Array.isArray(candidates) || !candidates.length ||
+      candidates.length > Math.min(input.plan.budgets.maxCandidates ?? 64, input.plan.budgets.maxProcesses ?? 64, 64)) {
+      return { ok: false, reason: 'The candidate or declared-input budget is invalid.' }
+    }
+    let patchBytes = 0
+    for (const candidate of candidates) {
+      if (!Array.isArray(candidate.patches) || candidate.patches.length > input.declaredInputs.length) {
+        return { ok: false, reason: 'The patch list exceeds the declared input closure.' }
+      }
+      for (const patch of candidate.patches) {
+        const bytes = typeof patch.content === 'string' ? Buffer.byteLength(patch.content) : patch.content.length
+        patchBytes += bytes
+        if (bytes > INPUT_LIMITS.maxBytesPerFile || patchBytes > INPUT_LIMITS.maxTotalBytes) {
+          return { ok: false, reason: 'The candidate patches exceed the byte budget.' }
+        }
       }
     }
-
-    const captured = captureInputManifest(
-      input.plan.projectRoot,
-      input.declaredInputs,
-    )
-    if (!captured.ok) return { ok: false, reason: captured.reason }
-
+    const frozen = {
+      ...input,
+      plan: structuredClone(input.plan),
+      declaredInputs: [...input.declaredInputs],
+      protectedPaths: [...(input.protectedPaths ?? [])],
+      args: input.args && [...input.args],
+      candidates: input.candidates.map(({ candidateId, patches }) => ({
+        candidateId,
+        patches: patches.map(({ relativePath, content }) => ({
+          relativePath,
+          content: typeof content === 'string' ? content : Buffer.from(content),
+        })),
+      })),
+    }
+    const { plan, declaredInputs, worktreeScope, sessionId } = frozen
+    if (!options.qualifiedHost) return { ok: false, reason: 'Candidate verification requires a registered native host.' }
+    if (!candidateRecipe || frozen.requiredProfile !== 'native-sandbox' || frozen.wasm ||
+      !admitsCandidateCompilerRecipe({ recipe: candidateRecipe, plan, declaredInputs, executable: frozen.executable, args: frozen.args })) {
+      return { ok: false, reason: 'No host-reviewed compiler recipe matches this exact candidate verification plan.' }
+    }
+    const adapter = options.registry.get(plan.adapterId)
+    if (!adapter || adapter.version !== plan.adapterVersion || adapter.effectClass !== plan.effectClass ||
+      !adapter.supportedOperations.includes(plan.operation) || !adapter.ownsTarget(candidateRecipe.target)) {
+      return { ok: false, reason: 'No registered adapter owns this compiler recipe and target.' }
+    }
+    // A check may not run free-form per-call arguments or admit paths outside
+    // the declared input closure. Protected tests/config are host-owned.
+    const protectedPaths = [...new Set([...Object.keys(candidateRecipe.protectedInputs), ...frozen.protectedPaths])]
+    const allowedPaths = new Set(declaredInputs)
+    const candidateIds = new Set(frozen.candidates.map(({ candidateId }) => candidateId))
+    if (candidateIds.size !== frozen.candidates.length ||
+      frozen.candidates.some(({ candidateId, patches }) => !candidateId ||
+        new Set(patches.map(({ relativePath }) => relativePath)).size !== patches.length ||
+        patches.some(({ relativePath }) => !allowedPaths.has(relativePath)))) {
+      return { ok: false, reason: 'Candidates must be unique, bounded, and modify only declared inputs.' }
+    }
     const startedAt = performance.now()
+    let manifest: InputManifest
+    try {
+      manifest = captureCandidateInput(plan.projectRoot, declaredInputs, scratchRoot)
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : 'Candidate input capture failed.' }
+    }
+    const manifestFiles = new Map(manifest.files.map((file) => [file.relativePath, file.sha256]))
+    if (Object.entries(candidateRecipe.protectedInputs).some(([file, digest]) => manifestFiles.get(file) !== digest)) {
+      return { ok: false, reason: 'Protected compiler configuration or expectations changed since host admission.' }
+    }
+    if (plan.toolchainIdentity && (
+      plan.toolchainIdentity.inputManifestHash !== manifest.manifestHash ||
+      plan.toolchainIdentity.executableDigest !== candidateRecipe.executableSha256 ||
+      plan.toolchainIdentity.configurationDigest !== candidateCompilerConfigurationDigest(candidateRecipe) ||
+      plan.toolchainIdentity.arguments.length !== candidateRecipe.args.length ||
+      plan.toolchainIdentity.arguments.some((arg, index) => arg !== candidateRecipe.args[index]) ||
+      plan.toolchainIdentity.policyProfile !== 'native-sandbox'
+    )) return { ok: false, reason: 'Candidate request toolchain identity disagrees with the admitted recipe or baseline.' }
+
     const evaluations: CandidateEvaluation[] = []
+    const claimDecisions: Record<string, CandidateClaimDecision> = Object.create(null)
+    const rejected: { candidateId: string; reason: string }[] = []
     const stagingRoot = fs.mkdtempSync(path.join(scratchRoot, 'candidates-'))
     const executionRoot = fs.mkdtempSync(path.join(scratchRoot, 'execution-'))
-    const materializedById = new Map<
-      string,
-      ReturnType<typeof materializeCandidate>
-    >()
-
-    for (const cand of input.candidates) {
-      const scratchDir = fs.mkdtempSync(path.join(stagingRoot, 'candidate-'))
-      const staged = materializeCandidate({
-        candidateId: cand.candidateId,
-        manifest: captured.manifest,
-        scratchDir,
-        patches: cand.patches,
-        protectedPaths: input.protectedPaths,
-      })
-      materializedById.set(cand.candidateId, staged)
-      if (!staged.ok) {
-        continue
-      }
-
-      const commonExecution = {
-        cwd: scratchDir,
-        inputRoot: scratchDir,
-        scratchDir: executionRoot,
-        includeFiles: input.declaredInputs,
-        host: options.qualifiedHost,
-        effectClass: input.plan.effectClass,
-        supportedProfiles: options.supportedProfiles,
-        timeoutMs: Math.max(
-          1,
-          input.plan.budgets.wallClockMs -
-            Math.floor(performance.now() - startedAt),
-        ),
-        maxOutputBytes: input.plan.budgets.maxOutputBytes,
-      } as const
-      let execRes
-      if (input.requiredProfile === 'wasm-sandbox') {
-        if (!input.wasm)
-          return {
-            ok: false,
-            reason:
-              'Qualified Wasm requires a selected module, its hash, and finite fuel/memory limits.',
-          }
-        execRes = await executeQualifiedWasmVerification({
-          ...commonExecution,
-          requiredProfile: 'wasm-sandbox',
-          host: options.qualifiedHost!,
-          wasm: input.wasm,
-        })
-      } else {
-        if (!input.executable || !input.args)
-          return {
-            ok: false,
-            reason:
-              'Native verification requires an explicitly selected executable and literal arguments.',
-          }
-        execRes = await executeQualifiedVerification({
-          ...commonExecution,
-          requiredProfile: input.requiredProfile,
-          executable: input.executable,
-          args: input.args,
-        })
-      }
-
-      if (execRes.status === 'refused') {
-        return { ok: false, reason: execRes.reason }
-      }
-      if (
-        execRes.status !== 'completed' ||
-        !execRes.eligibleForPropertyAnalysis
-      ) {
-        return {
-          ok: false,
-          reason:
-            execRes.notice ??
-            `Execution ${execRes.status} is not eligible for property analysis`,
+    let uncertainCleanup = false
+    try {
+      for (const cand of frozen.candidates) {
+        const remaining = Math.floor(plan.budgets.wallClockMs - (performance.now() - startedAt))
+        if (remaining < 1) {
+          rejected.push({ candidateId: cand.candidateId, reason: 'Verification wall-clock budget exhausted.' })
+          continue
         }
+        const scratchDir = fs.mkdtempSync(path.join(stagingRoot, 'candidate-'))
+        const staged = materializeCandidate({
+          candidateId: cand.candidateId,
+          manifest,
+          scratchDir,
+          patches: cand.patches,
+          protectedPaths,
+        })
+        if (!staged.ok) {
+          rejected.push({ candidateId: cand.candidateId, reason: staged.reason })
+          continue
+        }
+        const patches = new Map(staged.candidate.patches.map((patch) => [patch.relativePath, patch]))
+        const expectedFiles = manifest.files.map((file) => ({
+          path: file.relativePath,
+          bytes: patches.get(file.relativePath)?.bytes ?? file.bytes,
+          sha256: patches.get(file.relativePath)?.postimageSha256 ?? file.sha256,
+        }))
+        const expectedInputDigest = digestQualifiedInputFiles(expectedFiles)
+        const execRes = await executeQualifiedVerification({
+          cwd: scratchDir,
+          inputRoot: scratchDir,
+          scratchDir: executionRoot,
+          includeFiles: declaredInputs,
+          host: options.qualifiedHost,
+          effectClass: plan.effectClass,
+          requiredProfile: 'native-sandbox',
+          supportedProfiles: options.supportedProfiles,
+          executable: candidateRecipe.executable,
+          args: candidateRecipe.args,
+          toolchainIdentity: { executableDigest: candidateRecipe.executableSha256 },
+          timeoutMs: remaining,
+          maxOutputBytes: plan.budgets.maxOutputBytes,
+        })
+        if (!execRes.cleanupConfirmed) uncertainCleanup = true
+        if (execRes.status === 'refused') return { ok: false, reason: execRes.reason }
+        if (execRes.status !== 'completed' || !execRes.eligibleForPropertyAnalysis) {
+          rejected.push({ candidateId: cand.candidateId, reason: execRes.notice ?? `Execution ${execRes.status} is not eligible for property analysis.` })
+          if (uncertainCleanup) return { ok: false, reason: 'Qualified process cleanup could not be confirmed.' }
+          continue
+        }
+        const decoded = adapter.decodeOutput({
+          planId: plan.planId,
+          projectRoot: plan.projectRoot,
+          scope: candidateRecipe.target,
+          inputManifestHash: manifest.manifestHash,
+          stdout: execRes.stdout,
+          stderr: execRes.stderr,
+          exitCode: execRes.exitCode ?? 1,
+        })
+        const decision = reduceCandidateClaim({
+          recipe: candidateRecipe,
+          plan,
+          baselineDigest: manifest.manifestHash,
+          expectedInputDigest,
+          files: expectedFiles.map((file) => ({ selector: file.path, sha256: file.sha256, byteLength: file.bytes.length })),
+          worktreeScope,
+          sessionId,
+          result: decoded,
+          execution: execRes,
+          executableIdentityConfirmed: execRes.enforcedCapabilities.includes('sealed-executable'),
+        })
+        // Never publish a decoder-claimed pass or authority as a substitute
+        // for the canonical decision. Retain non-passing results as observations.
+        const result: VerificationResult = {
+          ...decoded,
+          resultId: `candidate-${randomUUID()}`,
+          planId: plan.planId,
+          adapterId: plan.adapterId,
+          adapterVersion: plan.adapterVersion,
+          projectRoot: plan.projectRoot,
+          scope: candidateRecipe.target,
+          inputManifestHash: manifest.manifestHash,
+          evidenceRefs: [],
+          ...(!decision && {
+            claimKind: 'observation',
+            ...(decoded.outcome === 'pass' && { outcome: 'inconclusive' }),
+          }),
+        }
+        const stored = evidenceStore.save({ worktreeScope, sessionId, result })
+        if (!decision || !stored.ok) {
+          rejected.push({ candidateId: cand.candidateId, reason: !stored.ok ? stored.reason : 'No canonical passing compiler claim on the exact candidate basis.' })
+          continue
+        }
+        claimDecisions[result.resultId] = decision
+        evaluations.push({
+          candidateId: cand.candidateId,
+          result,
+          changedBytes: staged.candidate.patches.reduce((sum, patch) => sum + patch.bytes.length, 0),
+        })
       }
-
-      const decoded = adapter.decodeOutput({
-        planId: input.plan.planId,
-        projectRoot: input.plan.projectRoot,
-        scope: input.plan.targets.join(','),
-        inputManifestHash: captured.manifest.manifestHash,
-        stdout: execRes.stdout,
-        stderr: execRes.stderr,
-        exitCode: execRes.exitCode ?? 1,
-      })
-
-      evidenceStore.save({
-        worktreeScope: input.worktreeScope,
-        sessionId: input.sessionId,
-        result: decoded,
-      })
-
-      const changedBytes = staged.candidate.patches.reduce(
-        (sum, p) => sum + p.bytes.length,
-        0,
-      )
-      evaluations.push({
-        candidateId: cand.candidateId,
-        result: decoded,
-        changedBytes,
-      })
+    } finally {
+      // If cleanup is unknown, no further scratch or output assumptions are safe.
+      if (!uncertainCleanup) {
+        fs.rmSync(executionRoot, { recursive: true, force: true })
+        fs.rmSync(stagingRoot, { recursive: true, force: true })
+      }
     }
-
     const ranking = rankVerificationCandidates(evaluations, {
-      expectedManifestHash: captured.manifest.manifestHash,
-      requiredConfirmations: input.plan.budgets.repeatConfirmations,
+      expectedManifestHash: manifest.manifestHash,
+      requiredConfirmations: plan.budgets.repeatConfirmations,
     })
-
     return {
       ok: true,
-      manifestHash: captured.manifest.manifestHash,
-      ranking,
-      applyWinner: (approval) => {
-        const staged = materializedById.get(approval.candidateId)
-        if (!staged || !staged.ok) {
-          return {
-            ok: false,
-            code: 'APPROVAL_MISMATCH',
-            reason: `Candidate "${approval.candidateId}" is not staged for apply.`,
-          }
-        }
-        return applyVerifiedCandidate({
-          manifest: captured.manifest,
-          candidate: staged.candidate,
-          approval,
-        })
-      },
+      manifestHash: manifest.manifestHash,
+      ranking: Object.freeze({ ...ranking, rejected: Object.freeze([...rejected, ...ranking.rejected]) }),
+      claimDecisions: Object.freeze(claimDecisions),
+      applyWinner: () => ({
+        ok: false,
+        code: 'APPROVAL_MISMATCH',
+        reason: 'A scratch compiler claim is not live write authority. Use a separately authorized guarded publication and validate the actual result.',
+      }),
     }
   }
 

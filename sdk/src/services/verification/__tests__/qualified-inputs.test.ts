@@ -332,6 +332,7 @@ describe('TV-02 qualified input snapshots', () => {
         assertQualifiedAllocation({
           kind: 'qualified-input-allocation',
           ownershipDigest: allocation.ownershipDigest,
+          manifest: allocation.manifest,
           inputRoot: allocation.inputRoot,
           scratchDir: allocation.scratchDir,
           cleanupPrivateRoot: () => {},

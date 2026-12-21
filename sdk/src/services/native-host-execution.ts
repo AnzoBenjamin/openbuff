@@ -58,6 +58,7 @@ export function createNativeHostRegistry(
   clock: Clock,
   spawn?: Spawn,
   environment: Readonly<Record<string, string | undefined>> = {},
+  qualified?: NativeDispatchOptions['qualified'],
 ) {
   const selected =
     native &&
@@ -78,6 +79,9 @@ export function createNativeHostRegistry(
       pins.nativeNetwork,
       pins.nativeLandlock,
       pins.nativeMaxRetainedOutputBytes,
+      pins.nativeQualifiedExecutableSha256,
+      pins.nativeQualifiedEnvironmentDigest,
+      pins.nativeQualifiedInputDigest,
     ])
   const supported = (target: TargetDescription) =>
     target.adapterOptions.runtime === 'node' &&
@@ -124,10 +128,8 @@ export function createNativeHostRegistry(
         : mapping
     const verification =
       selected.verification === 'read-only-input-private-scratch'
-    if (
-      verification &&
-      target.adapterOptions.qualifiedLocalVerification !== 'v1'
-    ) {
+    if (verification !== (qualified !== undefined) ||
+      (verification && target.adapterOptions.qualifiedLocalVerification !== 'v1')) {
       return refusal(
         'Qualified verification target is missing its host mount selection',
       )
@@ -174,7 +176,14 @@ export function createNativeHostRegistry(
       return target.profile.allowBackendFallback
         ? { ok: true, value: target }
         : pins
+    const qualifiedPins: Readonly<Record<string, string>> = qualified ? {
+      nativeQualifiedExecutableSha256: qualified.executableSha256,
+      nativeQualifiedEnvironmentDigest: qualified.environmentDigest,
+      nativeQualifiedInputDigest: qualified.inputDigest,
+    } : {}
+    const selectedPins = Object.freeze({ ...pins.value, ...qualifiedPins })
     const options = Object.freeze({
+      qualified,
       installation: selected.installation,
       mapping: selected.mapping,
       clock,
@@ -186,8 +195,8 @@ export function createNativeHostRegistry(
     })
     // Policy is part of mount identity; network/layer choices are immutable per host.
     selections.set(
-      selectionKey(pins.value),
-      Object.freeze({ pins: pins.value, options }),
+      selectionKey(selectedPins),
+      Object.freeze({ pins: selectedPins, options }),
     )
     let executable = target.executable
     if (!path.isAbsolute(executable)) {
@@ -223,7 +232,7 @@ export function createNativeHostRegistry(
         executable,
         adapterOptions: Object.freeze({
           ...target.adapterOptions,
-          ...pins.value,
+          ...selectedPins,
         }),
       }),
     }
@@ -341,6 +350,7 @@ export function dispatchRegisteredNativeLaunch(
   const options = launches.get(admitted.launch)
   if (!options)
     return refusal('Selected native launch has no host-registered adapter')
+  launches.delete(admitted.launch)
   return dispatchNativeLaunch(admitted, {
     ...options,
     ...(termination.output ? { output: termination.output } : {}),

@@ -14,7 +14,6 @@ import {
   admitNodeLaunch,
   dispatchNodeLaunch,
   prepareNodeLaunch,
-  deriveExecutionContext,
   type NodeDispatchHandle,
 } from '../execution-launch'
 import { buildScopedExecutionEnvironment } from './qualified-environment'
@@ -24,12 +23,10 @@ import {
   isPathInside,
   prepareQualifiedInput,
 } from './qualified-inputs'
-import { strictQualifiedNativeProfile } from './qualified-native-internals'
 import { qualifiedNativeProfileRegistration } from './qualified-native'
 import { inspectQualifiedNativeObservations } from './qualified-native-observations'
 
 import type { NativeFinalResult } from '../native-exec'
-import type { ToolchainExecutionContext } from '../toolchain-execution'
 import type {
   QualifiedExecutionIdentity,
   QualifiedExecutionOutcome,
@@ -283,7 +280,8 @@ function stageFailure(
   privateScratch: boolean,
   startedAt: number,
   cause: string | undefined,
-  processScope?: CleanupResult,
+  processScope: CleanupResult | undefined,
+  dispatched: boolean,
 ): QualifiedExecutionOutcome {
   return Object.freeze({
     status:
@@ -298,7 +296,7 @@ function stageFailure(
     truncated: true,
     cleanupConfirmed:
       privateScratch &&
-      (processScope === undefined || processScope.status === 'complete'),
+      (!dispatched || processScope?.status === 'complete'),
     durationMs: performance.now() - startedAt,
     output: { stdout: OUTPUT_ZERO, stderr: OUTPUT_ZERO },
     identity,
@@ -389,65 +387,6 @@ function requestRelativeWorkingDirectory(value: string | undefined): string {
   return relative.startsWith('./') ? relative.slice(2) || '.' : relative
 }
 
-function verifyExactInputImage(allocation: QualifiedInputAllocation): boolean {
-  assertQualifiedAllocation(allocation)
-  const files: { path: string; mode: number; bytes: Buffer }[] = []
-  const visit = (relative: string): void => {
-    const source = path.join(
-      allocation.inputRoot,
-      ...relative.split('/').filter(Boolean),
-    )
-    const stat = fs.lstatSync(source)
-    if (stat.isSymbolicLink())
-      throw new Error('Input snapshot contains a symbolic link')
-    if (stat.isDirectory()) {
-      for (const name of fs.readdirSync(source).sort()) {
-        if (
-          name === '.' ||
-          name === '..' ||
-          name.includes('/') ||
-          name.includes('\\')
-        ) {
-          throw new Error('Unexpected input path separator')
-        }
-        visit(relative ? `${relative}/${name}` : name)
-      }
-    } else if (
-      stat.isFile() &&
-      stat.size <= INPUT_LIMITS.maxBytesPerFile &&
-      (stat.mode & 0o777) === 0o400
-    ) {
-      files.push({
-        path: relative,
-        mode: 0o400,
-        bytes: fs.readFileSync(source),
-      })
-    } else {
-      throw new Error(
-        'Input snapshot no longer contains only private read-only regular files',
-      )
-    }
-  }
-  visit('')
-  const currentDigest = digest(
-    JSON.stringify({
-      format: 1,
-      files: files.map((file) => ({
-        path: file.path,
-        mode: file.mode,
-        digest: digest(file.bytes),
-        bytes: file.bytes.length,
-      })),
-    }),
-  )
-  return (
-    currentDigest === allocation.ownershipDigest &&
-    files.length <= INPUT_LIMITS.maxFiles &&
-    files.reduce((total, file) => total + file.bytes.length, 0) <=
-      INPUT_LIMITS.maxTotalBytes
-  )
-}
-
 /**
  * Exact target execution through the existing admitted native launch registry.
  * Any missing enforcement/output/cleanup observation is explicit, not an OS-label fallback.
@@ -467,8 +406,10 @@ export async function executeQualifiedVerification(
     prepareCancellation.abort(new Error('Qualified verification cancelled'))
   }
   request.signal?.addEventListener('abort', onRequestAbort, { once: true })
+  if (request.signal?.aborted) onRequestAbort()
   let timer: ReturnType<typeof setTimeout> | undefined
   let handle: NodeDispatchHandle | undefined
+  let dispatched = false
   let scopeCleanup: CleanupResult | undefined
   let failure: string | undefined
   let native: NativeFinalResult | undefined
@@ -550,7 +491,7 @@ export async function executeQualifiedVerification(
       argumentDigest: digest(JSON.stringify(request.args)),
       environmentDigest: environment.digest,
       inputDigest: allocation.ownershipDigest,
-      ...(registration.cache
+      ...(request.readOnlyCacheDir && registration.cache
         ? { cacheDigest: registration.cache.identity }
         : {}),
     })
@@ -561,19 +502,21 @@ export async function executeQualifiedVerification(
       termination.reason = 'deadline'
       throw new Error('Qualified execution budget exhausted during preparation')
     }
-    const baseContext: ToolchainExecutionContext = Object.freeze({
-      ...host.context,
-      allowedPaths: Object.freeze([allocation.scratchDir]),
-      projectRoot: allocation.inputRoot,
-      profile: strictQualifiedNativeProfile,
+    const bound = registration.bindAttempt({
+      inputRoot: allocation.inputRoot,
+      scratchDir: allocation.scratchDir,
+      sourceRoot,
+      useCache: Boolean(request.readOnlyCacheDir),
+      remainingMs,
+      qualified: {
+        executableSha256,
+        environmentDigest: environment.digest,
+        inputDigest: allocation.ownershipDigest,
+        validateBeforeEntry: () => assertQualifiedAllocation(allocation!),
+      },
     })
-    const derived = deriveExecutionContext(
-      baseContext,
-      branchId,
-      Object.freeze({ kind: 'finite', durationMs: remainingMs }),
-    )
-    if (!derived.ok) throw new Error(derived.cause)
-    const executionContext = derived.value as ToolchainExecutionContext
+    if (!bound.ok) throw new Error(bound.cause)
+    const executionContext = bound.value
     const onDeadline = () => {
       termination.reason = 'deadline'
       prepareCancellation.abort(
@@ -609,6 +552,8 @@ export async function executeQualifiedVerification(
       executionContext.spawn ??
       ((command, argv = [], options) =>
         nodeSpawn(command, [...argv], options ?? {}))
+    prepareCancellation.signal.throwIfAborted()
+    dispatched = true
     const launched = dispatchNodeLaunch(
       admitted.value,
       (target) =>
@@ -671,10 +616,11 @@ export async function executeQualifiedVerification(
       request,
       identity,
       termination.reason,
-      cleanupInput(allocation),
+      (!dispatched || scopeCleanup?.status === 'complete') && cleanupInput(allocation),
       startedAt,
       failure,
       scopeCleanup,
+      dispatched,
     )
   }
   const observations = inspectQualifiedNativeObservations({
@@ -685,15 +631,17 @@ export async function executeQualifiedVerification(
   let unchangedInput = false
   let unchangedExecutable = false
   try {
-    unchangedInput = verifyExactInputImage(allocation!)
+    assertQualifiedAllocation(allocation!)
+    unchangedInput = true
     unchangedExecutable =
       digestQualifiedExecutable(request.executable) ===
       identity.executableSha256
   } catch (error) {
     failure ??= error instanceof Error ? error.message : String(error)
   }
-  const unchangedCache = !registration?.cache || registration.cache.verify()
-  const privateScratch = cleanupInput(allocation)
+  const unchangedCache = !request.readOnlyCacheDir || registration?.cache?.verify() === true
+  const privateScratch = scopeCleanup?.status === 'complete' && cleanupInput(allocation)
+  const sealedExecutable = native.sealedExecutableSha256 === identity.executableSha256
   const stopped =
     termination.reason === 'deadline'
       ? 'timeout'
@@ -714,7 +662,7 @@ export async function executeQualifiedVerification(
     !stopped &&
     !failure &&
     !native.cause &&
-    outputLimitEnforced
+    outputLimitEnforced && sealedExecutable
   const status =
     stopped ??
     (failure
@@ -737,13 +685,15 @@ export async function executeQualifiedVerification(
       ...(unchangedExecutable
         ? { postRunExecutableSha256: identity.executableSha256 }
         : {}),
-      ...(unchangedCache && registration?.cache
+      ...(request.readOnlyCacheDir && unchangedCache && registration?.cache
         ? { postRunCacheDigest: registration.cache.identity }
         : {}),
     }),
     profile: 'native-sandbox',
     backend: 'native-exec',
-    enforcedCapabilities: observations.capabilities,
+    enforcedCapabilities: sealedExecutable && complete
+      ? [...observations.capabilities, 'sealed-executable' as const]
+      : observations.capabilities,
     cleanup: {
       ...(scopeCleanup ? { processScope: scopeCleanup } : {}),
       privateScratch,

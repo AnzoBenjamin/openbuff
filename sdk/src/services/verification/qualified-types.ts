@@ -14,6 +14,7 @@ export type QualifiedExecutionCapability =
   | 'process-tree-containment'
   | 'deadline-termination'
   | 'bounded-output'
+  | 'sealed-executable'
   | 'memory-limit'
   | 'deterministic-fuel'
   | 'capability-only-imports'

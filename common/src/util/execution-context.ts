@@ -24,6 +24,12 @@ const families = new Set(['sync-shell', 'background-job', 'supervised-child', 'c
   'diagnostic-build-version-scip', 'lsp', 'mcp-stdio', 'chrome', 'blender', 'native-role'])
 
 const deadlineSignals = new WeakMap<AbortSignal, WeakSet<Error>>()
+const hostAuthorities = new WeakSet<HostAuthority>()
+
+/** Internal host composition check, not an adapter grant. */
+export function isRegisteredHostAuthority(authority: HostAuthority): boolean {
+  return hostAuthorities.has(authority)
+}
 
 /** Only registered host signals carrying their own authority's expiry reason qualify. */
 export function isExecutionDeadlineSignal(signal: AbortSignal): boolean {
@@ -183,6 +189,10 @@ type Owner = { id: string; description: Parameters<HostAuthority['registerOwner'
   lifetime: Limiter; receiver: ReceiverCapability }
 type Budget = Limiter & { owner: Owner; correlation: Correlation; root: Budget;
   children: Map<string, Budget>; registrationKey?: string }
+type ScopedAction = Readonly<{
+  bounds: ExecutionTargetBounds
+  resolveProfile: HostAuthorityInputs['resolveProfile']
+}>
 type Request = { id: string; budget: Budget; controller: AbortController; maintenanceResource?: Resource;
   bounds?: ExecutionTargetBounds }
 type Destination = { id: string; snapshotId: string; origin: string;
@@ -193,6 +203,7 @@ type Resource = {
   id: string; generation: string; generationNumber: number; owner: Owner; lifetime: Limiter
   destination: Destination; target: TargetDescription; env: Readonly<Record<string, string>>
   delegation?: Delegation; profile: ProfileFacts; compatibility: string
+  scope?: ScopedAction
   reuse: 'none' | 'exact-host-scope-lifetime-owner'
   restartPolicy: Parameters<HostAuthority['registerResource']>[0]['restartPolicy']
   restartAttempts: number; correlation?: Correlation; originalBudget?: Budget
@@ -431,9 +442,11 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
     }
   }
 
-  function captureProfile(target: TargetDescription): Result<ProfileFacts> {
+  const scopedBudgets = new WeakMap<Budget, ScopedAction>()
+
+  function captureProfile(target: TargetDescription, scope?: ScopedAction): Result<ProfileFacts> {
     try {
-      const profile = inputs.resolveProfile(copy(target.profile), copy(target))
+      const profile = (scope?.resolveProfile ?? inputs.resolveProfile)(copy(target.profile), copy(target))
       if (thenable(profile) || !plain(profile) || !Array.isArray(profile.available) || !Array.isArray(profile.enforced) ||
         JSON.stringify(profile.requested) !== JSON.stringify(target.profile) || profile.active !== null ||
         profile.available.some(backend => !nonempty(backend.backend) || !nonempty(backend.generation) ||
@@ -462,7 +475,7 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
   }
 
   function mergeEnvironment(target: TargetDescription, destination: Destination, owner: Owner,
-    lifetime: Limiter): Result<{ env: Readonly<Record<string, string>>; delegation?: Delegation }> {
+    lifetime: Limiter, scope?: ScopedAction): Result<{ env: Readonly<Record<string, string>>; delegation?: Delegation }> {
     const result: Record<string, string> = Object.create(null)
     const originalCase = new Map<string, string>()
     const merge = (map: Readonly<Record<string, string | undefined>> | undefined): boolean => {
@@ -479,7 +492,10 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       }
       return true
     }
-    if ((inheritEnv && !merge(inheritance)) || !merge(overrides) || !merge(target.environmentOverlay))
+    if (scope && (target.delegation !== undefined || !target.environmentOverlay ||
+      Object.entries(target.environmentOverlay).some(([name, value]) => value === undefined || credentialNames.has(credentialKey(name)))))
+      return refuse('denied', 'Scoped execution requires an exact credential-free replacement environment')
+    if ((!scope && ((inheritEnv && !merge(inheritance)) || !merge(overrides))) || !merge(target.environmentOverlay))
       return refuse('invalid-context', 'Invalid exact child environment')
     for (const name of Object.keys(result)) if (credentialNames.has(credentialKey(name))) delete result[name]
     const delegation = target.delegation === undefined ? undefined : get(delegations, target.delegation)
@@ -540,7 +556,7 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
     try {
       if (!inputs.isCurrentBasis(launch.correlation)) return refuse('stale-authority',
         inputs.describeBasisMismatch?.(launch.correlation) ?? 'Action basis changed')
-      const current = captureProfile(launch.resource.target)
+      const current = captureProfile(launch.resource.target, launch.resource.scope)
       if (!current.ok) return current
       if (JSON.stringify(current.value.selected) !== JSON.stringify(launch.resource.profile.selected))
         return refuse('stale-authority', 'Selected backend generation changed')
@@ -636,7 +652,7 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       requestId: launch.request.id, resourceId: resource.id, resourceGeneration: launch.generation,
       leaseId: launch.lease.id, ownerId: launch.binding.ownerId, destinationId: launch.binding.destinationId,
       environment: { format: 'openbuff.env.v1', keyEpochId, keyedDigest: launch.binding.environmentDigest,
-        inherited: inheritEnv, entryCount: Object.keys(resource.env).length, rosterId: configuration.rosterId,
+        inherited: !resource.scope && inheritEnv, entryCount: Object.keys(resource.env).length, rosterId: configuration.rosterId,
         delegationIds: resource.delegation ? [resource.delegation.id] : [] },
       deadlines: deadlineFacts(launch), profile: { ...resource.profile,
         ...(launch.observed && launch.nativeReady ? { enforced: launch.nativeReady.enforced } : {}),
@@ -939,6 +955,8 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
   }
 
   function boundPort(request: Request, budget: Budget, owner: Owner): ActionExecutionPort {
+    const scoped = scopedBudgets.get(budget)
+    let scopedPrepared = false
     const port: ActionExecutionPort = {
       get signal() {
         if (get(actionPorts, this)?.request !== request) throw new Error('Invalid action port receiver')
@@ -950,6 +968,7 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
           return refuse('stale-authority', 'Invalid action port receiver')
         const failure = checkRequest(request)
         if (failure) return failure
+        if (scoped) return refuse('denied', 'A scoped attempt cannot derive another action')
         const parentHandle = handle<BudgetHandle, Budget>(budgets, budget)
         const child = authority.deriveBudget({ parent: parentHandle, memoKey: p.memoKey, limit: p.limit })
         if (!child.ok) return child
@@ -964,6 +983,12 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
         if (get(actionPorts, this)?.request !== request) return refuse('stale-authority', 'Invalid action port receiver')
         const failure = checkRequest(request) ?? executionTargetBoundsRefusal(request.bounds, p.target)
         if (failure) return failure
+        if (scoped) {
+          if (scopedPrepared || p.destination || p.target.processType !== 'SYNC' ||
+              JSON.stringify(p.target.allowedPaths) !== JSON.stringify(scoped.bounds.allowedPaths))
+            return refuse('denied', 'A scoped attempt requires its exact one-shot grants')
+          scopedPrepared = true
+        }
         const ownerHandle = handle<OwnerHandle, Owner>(owners, owner)
         const budgetHandle = handle<BudgetHandle, Budget>(budgets, budget)
         let destination = p.destination
@@ -982,6 +1007,8 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       },
       requestResource(resourceHandle) {
         if (get(actionPorts, this)?.request !== request) return refuse('stale-authority', 'Invalid action port receiver')
+        if (scoped && get(resources, resourceHandle)?.lifetime !== budget)
+          return refuse('denied', 'A scoped attempt cannot lease a foreign resource')
         const requestHandle = handle<RequestHandle, Request>(requests, request)
         const ownerHandle = handle<OwnerHandle, Owner>(owners, owner)
         const budgetHandle = handle<BudgetHandle, Budget>(budgets, budget)
@@ -1099,6 +1126,29 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       }
       return ok(boundPort(request, budget, owner))
     },
+    bindScopedAction(p) {
+      const parent = get(actionPorts, p.parent)
+      if (!parent) return refuse('stale-authority', 'Scoped action requires a registered parent port')
+      const failure = checkRequest(parent.request)
+      if (failure) return failure
+      const prior = parent.request.bounds
+      if (scopedBudgets.has(parent.budget) || p.limit.kind !== 'finite' || !validBounds(p.bounds) ||
+          typeof p.resolveProfile !== 'function' || (prior && (prior.mode !== p.bounds.mode ||
+            prior.profile.policy !== p.bounds.profile.policy || prior.profile.preferredBackend !== p.bounds.profile.preferredBackend ||
+            (!prior.profile.allowBackendFallback && p.bounds.profile.allowBackendFallback) ||
+            prior.profile.required.some(capability => !p.bounds.profile.required.includes(capability)))))
+        return refuse('invalid-context', 'Scoped action cannot weaken its authenticated parent profile')
+      // Fresh request and budget with the original owner, basis and absolute ceiling.
+      const child = registerBudget(parent.owner, parent.budget, parent.budget.correlation, p.limit)
+      if (!child.ok) return child
+      const budget = get(budgets, child.value)!
+      budget.root = parent.budget.root
+      const request = authority.registerRequest({ budget: child.value, signal: parent.request.controller.signal })
+      if (!request.ok) return request
+      const bounds = copy(p.bounds)
+      scopedBudgets.set(budget, Object.freeze({ bounds, resolveProfile: p.resolveProfile }))
+      return authority.bindAction({ owner: handle<OwnerHandle, Owner>(owners, parent.owner), budget: child.value, request: request.value, bounds })
+    },
     actionRegistration(port) {
       const registration = get(actionPorts, port)
       if (!registration) return refuse('stale-authority', 'Unknown action execution port')
@@ -1152,9 +1202,14 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       const capturedTarget = Object.freeze({ ...target, ...(p.launchTemplate.delegation ? { delegation: p.launchTemplate.delegation } : {}) })
       if (destination.resolved.command !== capturedTarget.executable || JSON.stringify(destination.resolved.args) !== JSON.stringify(capturedTarget.argv))
         return refuse('invalid-context', 'Resolved destination does not match the exact executable')
-      const profile = captureProfile(capturedTarget)
+      const scope = scopedBudgets.get(lifetime as Budget)
+      if (scope && (p.reuse !== 'none' || p.restartPolicy.kind !== 'none' ||
+        executionTargetBoundsRefusal(scope.bounds, capturedTarget) ||
+        JSON.stringify(capturedTarget.allowedPaths) !== JSON.stringify(scope.bounds.allowedPaths)))
+        return refuse('denied', 'Scoped resource exceeds the exact one-shot target grants')
+      const profile = captureProfile(capturedTarget, scope)
       if (!profile.ok) return profile
-      const environment = mergeEnvironment(capturedTarget, destination, owner, lifetime)
+      const environment = mergeEnvironment(capturedTarget, destination, owner, lifetime, scope)
       if (!environment.ok) return environment
       const compatibility = keyed(['openbuff.resource-compatibility.v1', hostContextId, configuration.snapshotId,
         owner.id, lifetime.id, destination.id, capturedTarget.executable, capturedTarget.argv, capturedTarget.cwd,
@@ -1168,7 +1223,7 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
         if (state?.current && !state.stopCommitted && !state.controller.signal.aborted) return ok(existing!)
       }
       const resource: Resource = { id: randomUUID(), generation: randomUUID(), generationNumber: 0, owner, lifetime, destination,
-        target: capturedTarget, env: environment.value.env, delegation: environment.value.delegation, profile: profile.value,
+        target: capturedTarget, env: environment.value.env, delegation: environment.value.delegation, profile: profile.value, scope,
         compatibility, reuse: p.reuse, restartPolicy: copy(p.restartPolicy), restartAttempts: 0,
         transferId: null, current: true, stopCommitted: false, controller: registeredController(), extraSignal: p.resourceSignal, leases: new Set() }
       resource.unlinkOwner = link(lifetime.controller.signal, resource.controller)
@@ -1403,5 +1458,6 @@ export function createHostAuthority(inputs: HostAuthorityInputs): HostAuthority 
       return ok({ transferId: resource.transferId, resource: handle<ResourceHandle, Resource>(resources, resource) })
     },
   }
+  hostAuthorities.add(authority)
   return Object.freeze(authority)
 }

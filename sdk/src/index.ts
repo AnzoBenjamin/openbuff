@@ -758,6 +758,7 @@ export {
   projectEvidenceDecision,
 } from './services/verification/evidence-decision'
 export type { VerificationServiceOptions } from './services/verification/verification-service'
+export type { CandidateCompilerRecipe, CandidateClaimDecision } from './services/verification/candidate-claim'
 export type {
   AuthorityVerifier,
   ClaimDecisionInput,

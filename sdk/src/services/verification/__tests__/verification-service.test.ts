@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   mkdtempSync,
@@ -108,7 +109,7 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     ).toMatchObject({ ok: false, code: 'STALE_SNAPSHOT' })
   })
 
-  test('runs end-to-end TV-01..TV-05 candidate verification, ranking, authorized read, projection, and guarded apply', async () => {
+  test('refuses candidate credit without a native host and a registered compiler recipe', async () => {
     const repo = makeTempDir('openbuff-tv05-repo-')
     writeFileSync(
       path.join(repo, 'check.js'),
@@ -220,45 +221,15 @@ describe('TV-05 structured repair handoff and unified verification service', () 
       ],
     })
 
-    if (!native) {
-      expect(run.ok).toBe(false)
-      if (!run.ok) expect(run.reason).toContain('registered native host')
-      expect(readFileSync(path.join(repo, 'val.txt'), 'utf8')).toBe('41\n')
-      return
-    }
-
-    expect(run).toMatchObject({ ok: true })
-    if (!run.ok) return
-    expect(run.ranking.winner?.candidateId).toBe('cand-good')
-    expect(run.ranking.rejected).toHaveLength(1)
-    expect(run.ranking.rejected[0]?.candidateId).toBe('cand-bad')
-
-    // Checkout is still untouched until explicit guarded apply.
-    expect(readFileSync(path.join(repo, 'val.txt'), 'utf8').trim()).toBe('41')
-
-    // Authorized read & workspace projection.
-    const readRes = service.readVerificationResult({
-      resultId: run.ranking.winner!.resultId,
-      worktreeScope: 'wt-e2e',
-      sessionId: 'sess-e2e',
-      currentManifestHash: run.manifestHash,
+    expect(run).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining(native ? 'host-reviewed compiler recipe' : 'registered native host'),
     })
-    expect(readRes.ok).toBe(true)
-    if (readRes.ok) {
-      const projection = projectVerificationToWorkspaceSummary(
-        readRes.record.result,
-      )
-      expect(projection.outcome).toBe('pass')
-      expect(projection.needsAttention).toBe(false)
-    }
-
-    // Apply verified winner with operator approval.
-    const applied = run.applyWinner({
-      candidateId: 'cand-good',
-      manifestHash: run.manifestHash,
-      evidenceId: run.ranking.winner!.resultId,
-    })
-    expect(applied).toEqual({ ok: true, appliedFiles: ['val.txt'] })
-    expect(readFileSync(path.join(repo, 'val.txt'), 'utf8').trim()).toBe('42')
+    expect(readFileSync(path.join(repo, 'val.txt'), 'utf8')).toBe('41\n')
+    expect(service.readVerificationResult({ resultId: 'missing', worktreeScope: 'wt-e2e', sessionId: 'sess-e2e' })).toMatchObject({ ok: false })
+    expect(projectVerificationToWorkspaceSummary(simpleAdapter.decodeOutput({
+      planId: 'summary', projectRoot: repo, scope: 'val.txt', inputManifestHash: createHash('sha256').update('fixture').digest('hex'),
+      stdout: '', stderr: '', exitCode: 1,
+    }))).toMatchObject({ outcome: 'fail', needsAttention: true })
   })
 })

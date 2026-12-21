@@ -26,7 +26,7 @@ async function fixture(withEngine = true) {
     fs.mkdtempSync(path.join(os.tmpdir(), 'tv02-qualified-wasm-')),
   )
   const scratchDir = path.join(root, 'attempts')
-  fs.mkdirSync(scratchDir)
+  fs.mkdirSync(scratchDir, { mode: 0o700 })
   const host = await createQualifiedRealHost({
     artifact: qualifiedFixtureBinaries.native,
     bwrap: '/usr/bin/bwrap',

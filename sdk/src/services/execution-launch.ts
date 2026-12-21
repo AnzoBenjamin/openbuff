@@ -248,7 +248,7 @@ export async function admitNodeLaunch(
 ): Promise<Result<AdmittedNodeLaunch>> {
   if (signal?.aborted) return refusalForSignal(signal)
   try {
-    const admission = await launch.admit()
+    const admission = await launch.admit(signal)
     if (!admission.ok) return admission
     // Cancellation between policy completion and actual dispatch still grants
     // no spawn. A consumed permit is never renewed by this adapter.

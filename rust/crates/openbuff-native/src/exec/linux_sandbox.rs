@@ -181,6 +181,66 @@ pub fn verified_file(path: &str, expected: &str, executable: bool) -> Result<Fil
     Ok(file)
 }
 
+/// Copy an admitted ELF into an executable memfd, seal it and hash the sealed
+/// image. No path lookup or mutable descriptor is used at target exec.
+pub(super) fn seal_target(path: &str, expected: &str, until: u64) -> Result<File, String> {
+    const MAX: u64 = 256 * 1024 * 1024;
+    let mut source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = source.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() < 64 || meta.len() > MAX || meta.mode() & 0o111 == 0 {
+        return Err("qualified executable is not a bounded executable ELF".into());
+    }
+    // MFD_EXEC is required: systems that prohibit executable memfds refuse.
+    let fd = unsafe { libc::memfd_create(c"openbuff-target".as_ptr(),
+        libc::MFD_EXEC | libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 { return Err(io::Error::last_os_error().to_string()); }
+    use std::io::Write;
+    let mut sealed = unsafe { File::from_raw_fd(fd) };
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = meta.len();
+    while remaining > 0 {
+        if control::monotonic_ns() >= until {
+            return Err("deadline sealing qualified executable".into());
+        }
+        let count = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..count]).map_err(|e| e.to_string())?;
+        if remaining == meta.len() && !buffer.starts_with(b"\x7fELF\x02\x01\x01") {
+            return Err("qualified executable must be a little-endian ELF64 image".into());
+        }
+        sealed.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+        remaining -= count as u64;
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL | libc::F_SEAL_EXEC;
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 ||
+        unsafe { libc::fcntl(fd, libc::F_GET_SEALS) } & seals != seals {
+        return Err("qualified executable seal unavailable".into());
+    }
+    // Re-open read-only (an O_RDWR executable descriptor causes ETXTBSY).
+    let image = File::open(format!("/proc/self/fd/{fd}")).map_err(|e| e.to_string())?;
+    let reopened = image.metadata().map_err(|e| e.to_string())?;
+    let original = sealed.metadata().map_err(|e| e.to_string())?;
+    if reopened.dev() != original.dev() || reopened.ino() != original.ino() {
+        return Err("sealed executable image identity changed".into());
+    }
+    drop(sealed);
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0u8; meta.len() as usize];
+    for (index, chunk) in bytes.chunks_mut(buffer.len()).enumerate() {
+        if control::monotonic_ns() >= until {
+            return Err("deadline checking sealed executable".into());
+        }
+        image.read_exact_at(chunk, (index * buffer.len()) as u64).map_err(|e| e.to_string())?;
+    }
+    if control::sha256_before(&bytes, until)? != expected {
+        return Err("sealed executable checksum mismatch".into());
+    }
+    Ok(image)
+}
+
 pub struct SandboxCommand {
     pub command: Command,
     // Keep mount/filter/tool fds live across Command::spawn; mounted artifact is

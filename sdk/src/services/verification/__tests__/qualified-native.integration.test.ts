@@ -13,14 +13,14 @@ import {
 const enabled = process.env.OPENBUFF_TEST_QUALIFIED_NATIVE === '1'
 const artifact = qualifiedFixtureBinaries.native
 
-async function fixture(options: { cache?: boolean } = {}) {
+async function fixture(options: { cache?: boolean; onNativeEntry?: () => void; onNativePrepared?: () => void } = {}) {
   const root = fs.realpathSync(
     fs.mkdtempSync(path.join(tmpdir(), 'openbuff-qualified-native-')),
   )
   const project = path.join(root, 'project')
   const scratchParent = path.join(root, 'scratch')
   fs.mkdirSync(project)
-  fs.mkdirSync(scratchParent)
+  fs.mkdirSync(scratchParent, { mode: 0o700 })
   fs.copyFileSync(
     path.resolve(import.meta.dir, 'fixtures/qualified-target.mjs'),
     path.join(project, 'qualified-target.mjs'),
@@ -48,6 +48,10 @@ async function fixture(options: { cache?: boolean } = {}) {
       bwrap: '/usr/bin/bwrap',
       projectRoot: project,
       runtimePaths: [fs.realpathSync(process.execPath)],
+      onLaunchEvent(event) {
+        if (event.phase === 'spawn-observed') options.onNativeEntry?.()
+        if (event.phase === 'native-prepared') options.onNativePrepared?.()
+      },
       ...(cacheDir ? { readOnlyCacheDir: cacheDir } : {}),
     })
   } catch (error) {
@@ -230,7 +234,13 @@ describe('TV-02 actual Linux qualified execution', () => {
   test.skipIf(!enabled)(
     'bounds oversized output and actually terminates deadline work',
     async () => {
-      const { root, run, native } = await fixture()
+      let onEntry: (() => void) | undefined
+      let onPrepared: (() => void) | undefined
+      let entries = 0
+      const { root, run, native } = await fixture({
+        onNativeEntry: () => { entries++; onEntry?.() },
+        onNativePrepared: () => onPrepared?.(),
+      })
       try {
         const oversized = await run('overflow', { maxOutputBytes: 16 * 1024 })
         expect(oversized, JSON.stringify(oversized)).toMatchObject({
@@ -244,18 +254,14 @@ describe('TV-02 actual Linux qualified execution', () => {
           cleanupConfirmed: true,
         })
         const controller = new AbortController()
-        const ownerCancellation = setTimeout(
-          () =>
-            controller.abort(
-              new Error('owner cancelled this qualified attempt'),
-            ),
-          500,
-        )
+        // Cancel after the authenticated entry event, not after a guess at
+        // how long sandbox/sealed-image preparation takes on a runner.
+        onEntry = () => queueMicrotask(() => controller.abort(new Error('owner cancelled this qualified attempt')))
         const cancelled = await run('loop', {
           timeoutMs: 8_000,
           signal: controller.signal,
         })
-        clearTimeout(ownerCancellation)
+        onEntry = undefined
         expect(cancelled.status).toBe('cancelled')
         if (cancelled.status === 'refused')
           throw new Error('Active cancellation was refused before execution')
@@ -263,20 +269,19 @@ describe('TV-02 actual Linux qualified execution', () => {
           cancelled.cleanup.processScope?.launchFacts?.profile?.active?.backend,
         ).toBe('native-exec')
         expect(cancelled.cleanupConfirmed).toBe(true)
+        const beforeEarly = entries
         const earlyController = new AbortController()
-        const earlyCancellation = setTimeout(
-          () => earlyController.abort(new Error('early owner cancellation')),
-          100,
-        )
+        onPrepared = () => earlyController.abort(new Error('cancelled at native preparation'))
         const early = await run('loop', {
           timeoutMs: 8_000,
           signal: earlyController.signal,
         })
-        clearTimeout(earlyCancellation)
+        onPrepared = undefined
         expect(early.status).toBe('cancelled')
         if (early.status === 'refused')
           throw new Error('Early cancellation was refused before execution')
         expect(early.eligibleForPropertyAnalysis).toBe(false)
+        expect(entries).toBe(beforeEarly)
         expect(native.retainedScopes()).toBe(0)
       } finally {
         await native.dispose()

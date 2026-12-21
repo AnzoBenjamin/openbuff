@@ -669,6 +669,11 @@ mod native {
                                     match v["type"].as_str() {
                                         Some("stub-prepared") if !prepared && !committed => {
                                             let selected = plan.as_ref().unwrap();
+                                            if v["sealedExecutableSha256"].as_str() != selected.sealed_executable_sha256.as_deref() {
+                                                cause.get_or_insert("qualified sealed executable not observed".into());
+                                                stop.get_or_insert(now);
+                                                continue;
+                                            }
                                             if selected.mode != "full-access" && v["seccomp"] != 2 {
                                                 cause.get_or_insert(
                                                     "seccomp application not observed".into(),
@@ -687,7 +692,7 @@ mod native {
                                             }
                                             enforced=serde_json::Value::Array(["exact-env","cooperative-cancellation","filesystem-isolation","network-isolation","process-tree-containment","memory-limit","deadline-termination"].into_iter().map(|c|{let requested=selected.required.iter().chain(selected.optional.iter()).any(|v|v==c);let applied=match c{"exact-env"|"cooperative-cancellation"=>true,"filesystem-isolation"|"process-tree-containment"=>selected.mode!="full-access","network-isolation"=>selected.network=="deny","deadline-termination"=>selected.mode!="full-access"&&expires.is_some(),_=>false};serde_json::json!({"capability":c,"status":if applied{"enforced"}else if requested{"not-enforced"}else{"not-requested"},"evidenceId":scope_id})}).collect());
                                             prepared = true;
-                                            if let Err(e)=host.enqueue(&serde_json::json!({"type":"prepared","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"scopeId":scope_id,"waiterPid":waiter.as_ref().map(|v|v.0),"waiterStartTime":waiter.as_ref().map(|v|&v.1),"pidNamespace":ns,"namespaceDepth":ns_depth,"enforced":enforced,"landlock":v["landlock"],"seccomp":v["seccomp"]})){cause.get_or_insert(e);stop.get_or_insert(now);}
+                                            if let Err(e)=host.enqueue(&serde_json::json!({"type":"prepared","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"scopeId":scope_id,"waiterPid":waiter.as_ref().map(|v|v.0),"waiterStartTime":waiter.as_ref().map(|v|&v.1),"pidNamespace":ns,"namespaceDepth":ns_depth,"enforced":enforced,"landlock":v["landlock"],"seccomp":v["seccomp"],"sealedExecutableSha256":selected.sealed_executable_sha256})){cause.get_or_insert(e);stop.get_or_insert(now);}
                                         }
                                         Some("child-created")
                                             if prepared
@@ -890,7 +895,7 @@ mod native {
                     });
                 if changed || target_wait.is_some_and(|s| libc::WIFEXITED(s)) {
                     entry = "entered";
-                    if let Err(e)=host.enqueue(&serde_json::json!({"type":"target-entered","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"scopeId":scope_id,"pid":target.as_ref().map(|v|v.0),"targetPid":target.as_ref().map(|v|v.0),"targetLocalPid":target_local,"targetStartTime":target.as_ref().map(|v|&v.1),"waiterPid":waiter.as_ref().map(|v|v.0),"waiterStartTime":waiter.as_ref().map(|v|&v.1),"pidNamespace":ns,"namespaceDepth":ns_depth,"observation":if changed{"exec-image"}else{"normal-wait-after-intent-eof"}})){cause.get_or_insert(e);stop.get_or_insert(now);}
+                    if let Err(e)=host.enqueue(&serde_json::json!({"type":"target-entered","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"scopeId":scope_id,"pid":target.as_ref().map(|v|v.0),"targetPid":target.as_ref().map(|v|v.0),"targetLocalPid":target_local,"targetStartTime":target.as_ref().map(|v|&v.1),"waiterPid":waiter.as_ref().map(|v|v.0),"waiterStartTime":waiter.as_ref().map(|v|&v.1),"pidNamespace":ns,"namespaceDepth":ns_depth,"sealedExecutableSha256":plan.as_ref().and_then(|p|p.sealed_executable_sha256.as_ref()),"observation":if changed{"exec-image"}else{"normal-wait-after-intent-eof"}})){cause.get_or_insert(e);stop.get_or_insert(now);}
                 }
             }
             if let Some(anchor) = stop {

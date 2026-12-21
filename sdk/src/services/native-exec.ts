@@ -772,6 +772,12 @@ export type NativeDispatchOptions = Readonly<{
   scopeCancellation?: Readonly<{ signal: AbortSignal; deadline: () => boolean }>
   /** Explicit bounded native target streams; absent keeps legacy unavailable output. */
   captureTargetOutput?: boolean
+  qualified?: Readonly<{
+    executableSha256: string
+    environmentDigest: string
+    inputDigest: string
+    validateBeforeEntry(): void
+  }>
   spawn?: CodebuffSpawn
 }>
 type NativeCleanup = Readonly<{
@@ -945,11 +951,16 @@ export type NativeFinalResult = Readonly<{
     scope: string
   }> | null
   cleanup: NativeCleanup
+  /** Only populated from correlated native prepared and target-entry frames. */
+  sealedExecutableSha256?: string
   outputs?: readonly NativeToolOutput[]
   outputAuthority?: 'host-spool' | 'unavailable'
 }>
 export type NativeDispatchHandle = NodeDispatchHandle &
-  Readonly<{ nativeResult: Promise<Result<NativeFinalResult>> }>
+  Readonly<{
+    nativeResult: Promise<Result<NativeFinalResult>>
+    nativeTargetEntry(): NativeFinalResult['targetEntry']
+  }>
 const retainedScopes = new Map<
   OwnedProcessScope,
   Readonly<{
@@ -1340,6 +1351,17 @@ export function dispatchNativeLaunch(
           throw new Error(
             'Native output/cleanup selection is not captured by this launch',
           )
+        const qualified = options.qualified
+        const env = Object.entries(input.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        if (qualified && (
+            input.adapterOptions.nativeQualifiedExecutableSha256 !== qualified.executableSha256 ||
+            input.adapterOptions.nativeQualifiedEnvironmentDigest !== qualified.environmentDigest ||
+            input.adapterOptions.nativeQualifiedInputDigest !== qualified.inputDigest ||
+            digest(JSON.stringify(env)) !== qualified.environmentDigest ||
+            initial.environment.inherited || initial.environment.delegationIds.length !== 0
+          )) throw new Error('Qualified exact executable, environment or input selection was not captured')
+        if (options.scopeCancellation?.signal.aborted)
+          throw new Error('Qualified dispatch cancelled before monitor startup')
         const plan = {
           schema: 'openbuff.exec.plan.v1',
           protocol: EXEC_PROTOCOL,
@@ -1358,9 +1380,10 @@ export function dispatchNativeLaunch(
             workspaceProtocol: state.artifact.workspaceProtocol,
           },
           executable: input.executable,
+          ...(qualified ? { sealedExecutableSha256: qualified.executableSha256 } : {}),
           argv: input.argv,
           cwd: input.cwd,
-          env: Object.entries(input.env).sort(([a], [b]) => a.localeCompare(b)),
+          env,
           policy: profile.policy,
           required: profile.required,
           optional: profile.optional ?? [],
@@ -1424,6 +1447,8 @@ export function dispatchNativeLaunch(
           finalSettled = false,
           protocolInvalidated = false,
           entryRejected = false,
+          entryAuthorized = false,
+          entered = false,
           waiterIdentity: NativeWaiterIdentity | undefined,
           targetIdentity: NativeTargetIdentity | undefined,
           scopeId = `native-transport-${initial.launchId}`
@@ -1433,7 +1458,7 @@ export function dispatchNativeLaunch(
           stderrDrained = false,
           stdoutSeenBytes = 0,
           stderrSeenBytes = 0,
-          deferredScopeStop: StopReason | undefined
+          pendingScopeStop: StopReason | undefined
         let resolveClose!: () => void
         const close = new Promise<void>((resolve) => {
           resolveClose = resolve
@@ -1641,6 +1666,7 @@ export function dispatchNativeLaunch(
                   closed &&
                   !protocolInvalidated &&
                   final?.cleanup.complete === true &&
+                  (!qualified || (!final.cleanup.observationsTruncated && final.cleanup.allChildrenReaped)) &&
                   (final.cleanup.scopeTier === scope.tier ||
                     noTargetSetupProof) &&
                   stdoutDrained &&
@@ -1714,18 +1740,18 @@ export function dispatchNativeLaunch(
               options.scopeCancellation?.deadline() === true
                 ? 'deadline'
                 : 'owner-cancel'
-            if (phase !== 'entered' && !failure && !protocolInvalidated) {
-              deferredScopeStop = reason
-              return
-            }
             failure ??= refuse(
               reason === 'deadline' ? 'deadline-exhausted' : 'cancelled',
               reason === 'deadline'
                 ? 'Qualified execution deadline exhausted'
                 : 'Qualified owner cancellation requested',
             )
-            // Cancellation is intentional scope control, not a forged target
-            // protocol message. Keep the native frames for actual cleanup.
+            // Finish the handshake so the monitor can correlate a pre-prepare
+            // stop with the plan without ever creating a target scope.
+            if (phase === 'spawn' || phase === 'initialize') {
+              pendingScopeStop = reason
+              return
+            }
             stop(reason)
           }
           options.scopeCancellation?.signal.addEventListener(
@@ -1797,6 +1823,7 @@ export function dispatchNativeLaunch(
                     )
                   installationLease.verify()
                   phase = 'prepare'
+                  if (pendingScopeStop) stop(pendingScopeStop)
                   send({ type: 'prepare', ...identity, planJson }, true)
                   continue
                 }
@@ -1850,6 +1877,15 @@ export function dispatchNativeLaunch(
                     policy !== 'full-access',
                   )
                   scopeId = frame.scopeId
+                  if (qualified && frame.sealedExecutableSha256 !== qualified.executableSha256) {
+                    rejectEntry(refuse('unavailable', 'Native monitor did not observe the selected sealed executable'))
+                    continue
+                  }
+                  if (options.scopeCancellation?.signal.aborted) {
+                    onScopeCancellation()
+                    rejectEntry(failure!)
+                    continue
+                  }
                   installationLease.verify()
                   const prepared = observer.nativePrepared({
                     source: 'native-adapter-ready',
@@ -1862,6 +1898,17 @@ export function dispatchNativeLaunch(
                     if (prepared.reason === 'invalid-context')
                       throw new Error(prepared.cause)
                     rejectEntry(prepared)
+                    continue
+                  }
+                  try {
+                    qualified?.validateBeforeEntry()
+                  } catch (error) {
+                    rejectEntry(refuse('unavailable', String(error)))
+                    continue
+                  }
+                  if (options.scopeCancellation?.signal.aborted) {
+                    onScopeCancellation()
+                    rejectEntry(failure!)
                     continue
                   }
                   const commit = observer.commitNativeTargetEntry(identity)
@@ -1878,6 +1925,11 @@ export function dispatchNativeLaunch(
                     throw new Error(
                       'Native committed execution binding differs',
                     )
+                  if (options.scopeCancellation?.signal.aborted) {
+                    onScopeCancellation()
+                    rejectEntry(failure!)
+                    continue
+                  }
                   if (
                     input.resourceSignal.aborted ||
                     (expiry !== null &&
@@ -1908,6 +1960,7 @@ export function dispatchNativeLaunch(
                   }
                   phase = 'commit'
                   send({ type: 'commit', ...identity, expiryNs: expiry })
+                  entryAuthorized = true
                   continue
                 }
                 if (frame.type === 'target-created' && phase === 'commit') {
@@ -1931,6 +1984,7 @@ export function dispatchNativeLaunch(
                     Object.entries(targetIdentity).some(
                       ([key, value]) => frame[key] !== value,
                     ) ||
+                    (qualified && frame.sealedExecutableSha256 !== qualified.executableSha256) ||
                     !['exec-image', 'normal-wait-after-intent-eof'].includes(
                       String(frame.observation),
                     )
@@ -1942,13 +1996,14 @@ export function dispatchNativeLaunch(
                     pid: frame.pid,
                     ...identity,
                   })
-                  if (!observedEntry.ok) throw new Error(observedEntry.cause)
+                  if (!observedEntry.ok && (!options.scopeCancellation?.signal.aborted || observedEntry.reason === 'invalid-context'))
+                    throw new Error(observedEntry.cause)
                   phase = 'entered'
+                  entered = true
                   finishStart({
                     ok: true,
                     value: Object.freeze({ pid: frame.pid }),
                   })
-                  if (deferredScopeStop) onScopeCancellation()
                   continue
                 }
                 if (frame.type === 'final' && phase !== 'final') {
@@ -2021,6 +2076,7 @@ export function dispatchNativeLaunch(
                   }
                   final = Object.freeze({
                     ...candidate,
+                    ...(qualified && entered ? { sealedExecutableSha256: qualified.executableSha256 } : {}),
                     ...(options.captureTargetOutput
                       ? {
                           outputAuthority:
@@ -2082,6 +2138,7 @@ export function dispatchNativeLaunch(
             if (
               !protocolInvalidated &&
               final?.cleanup.complete &&
+              (!qualified || (!final.cleanup.observationsTruncated && final.cleanup.allChildrenReaped)) &&
               (final.cleanup.scopeTier === scope.tier ||
                 (final.targetEntry === 'not-entered' &&
                   final.targetPid === null &&
@@ -2110,6 +2167,7 @@ export function dispatchNativeLaunch(
                   ),
             scope,
             nativeResult,
+            nativeTargetEntry: () => final?.targetEntry ?? (entered ? 'entered' : entryAuthorized ? 'unknown' : 'not-entered'),
           })
         } catch (error) {
           // A returned child may already be alive. Keep its lease through its
