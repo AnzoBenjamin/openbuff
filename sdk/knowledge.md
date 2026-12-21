@@ -2,7 +2,7 @@
 
 ## Structured file-change diagnostics (TV-05a)
 
-- `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. These bounded diagnostics are repair inputs, not automatic verification of a fix.
+- `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. Only an absolute span under the checked project root is actionable; an unqualified relative span is retained without repair authority. No second Cargo command is run.
 - Host-captured execution and cleanup evidence remains authoritative. A structural-first diagnostic read accompanies, not replaces, the bounded raw-output evidence path.
 
 ## Native repository intelligence completion

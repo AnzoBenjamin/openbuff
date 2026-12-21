@@ -1234,6 +1234,16 @@ export interface SpawnAgentsParams {
               }
               source: string
               validationRoot?: string
+              configuredCommand?: string
+              pathProvenance?: {
+                version: 1
+                basis: 'absolute-project'
+                sourceRoot: ''
+                rootIdentity: {
+                  dev: string
+                  ino: string
+                }
+              }
               sourceVersion: string
             }
           }[]

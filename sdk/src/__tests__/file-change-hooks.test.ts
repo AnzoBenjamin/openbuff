@@ -866,7 +866,7 @@ describe('runFileChangeHooks', () => {
 
     expect(calls).toEqual(['tsc --noEmit'])
     expect(jsonValue(out)).toEqual([
-      { command: 'tsc --noEmit', hookName: 'typecheck', exitCode: 0, stdout: 'ok', stderr: '',
+      { command: 'tsc --noEmit', configuredCommandHash: expect.stringMatching(/^[a-f0-9]{64}$/), hookName: 'typecheck', exitCode: 0, stdout: 'ok', stderr: '',
         executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
@@ -887,7 +887,7 @@ describe('runFileChangeHooks', () => {
     })
 
     expect(jsonValue(out)).toEqual([
-      { command: 'tsc --noEmit', hookName: 'typecheck', exitCode: 0, stdout: '', stderr: '',
+      { command: 'tsc --noEmit', configuredCommandHash: expect.stringMatching(/^[a-f0-9]{64}$/), hookName: 'typecheck', exitCode: 0, stdout: '', stderr: '',
         executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
@@ -1039,7 +1039,7 @@ describe('runFileChangeHooks', () => {
     })
 
     expect(jsonValue(out)).toEqual([
-      { command: 'tsc --noEmit', hookName: 'typecheck', errorMessage: 'Hook "typecheck" failed to run: hook blew up',
+      { command: 'tsc --noEmit', configuredCommandHash: expect.stringMatching(/^[a-f0-9]{64}$/), hookName: 'typecheck', errorMessage: 'Hook "typecheck" failed to run: hook blew up',
         executionStatus: { version: 1, kind: 'missing' } },
     ])
   })
@@ -1111,6 +1111,7 @@ describe('runFileChangeHooks', () => {
     expect(jsonValue(out)).toEqual([
       {
         command: 'tsc --noEmit',
+        configuredCommandHash: expect.stringMatching(/^[a-f0-9]{64}$/),
         hookName: 'typecheck',
         exitCode: 0,
         executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' },
@@ -1176,7 +1177,7 @@ describe('runFileChangeHooks', () => {
     await withTempDirAsync(async cwd => {
       const project = createRustDiagnosticProject({ projectRoot: cwd, validationRoot: 'crates/nested' })
       const { run } = fakeRunner({
-        'cargo check': { exitCode: 101, stderr: rustCompilerOutput({ beyondHookClip: true }) },
+        'cargo check': { exitCode: 101, stderr: rustCompilerOutput({ file: path.join(cwd, project.selectedFile), beyondHookClip: true }) },
       })
       const out = await runCapturedHooks({
         files: [project.selectedFile],
@@ -1192,7 +1193,8 @@ describe('runFileChangeHooks', () => {
         validationRoot: 'crates/nested',
         exitCode: 101,
         diagnostics: [{
-          file: 'src/lib.rs',
+          file: project.selectedFile,
+          pathProvenance: { version: 1, basis: 'absolute-project', sourceRoot: '' },
           severity: 'error',
           code: 'E0308',
           message: 'mismatched types',
@@ -1208,7 +1210,7 @@ describe('runFileChangeHooks', () => {
   })
 
   test.each([undefined, 'crates/nested', 'packages/nested-crate'] as const)(
-    'keeps producer path provenance for validation root %s',
+    'does not infer the source origin of a relative span from validation root %s',
     async validationRoot => {
       await withTempDirAsync(async cwd => {
         const project = createRustDiagnosticProject({ projectRoot: cwd, validationRoot })
@@ -1222,10 +1224,13 @@ describe('runFileChangeHooks', () => {
           runCommand: run,
         })
         expect(paramsList[0]?.cwd).toBe(project.executionRoot)
-        expect(jsonValue(out)?.[0]).toMatchObject({
+        const hook = jsonValue(out)?.[0]
+        expect(hook).toMatchObject({
           diagnostics: [{ file: 'src/lib.rs' }],
           ...(validationRoot ? { validationRoot } : {}),
         })
+        expect(hook?.diagnostics?.[0]?.pathProvenance).toBeUndefined()
+        expect(paramsList).toHaveLength(1)
       })
     },
   )

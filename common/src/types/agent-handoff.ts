@@ -85,6 +85,16 @@ export const agentFindingSchema = z
       }).strict(),
       source: z.string().min(1),
       validationRoot: z.string().min(1).optional(),
+      configuredCommand: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+      pathProvenance: z.object({
+        version: z.literal(1),
+        basis: z.literal('absolute-project'),
+        sourceRoot: z.literal(''),
+        rootIdentity: z.object({
+          dev: z.string().regex(/^\d{1,32}$/),
+          ino: z.string().regex(/^\d{1,32}$/),
+        }).strict(),
+      }).strict().optional(),
       sourceVersion: z.string().regex(/^sha256:[a-f0-9]{64}:\d+$/),
     }).strict().optional(),
   })

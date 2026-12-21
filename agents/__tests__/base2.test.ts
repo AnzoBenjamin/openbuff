@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  statSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -9692,7 +9693,8 @@ describe('base2 structured validation diagnostic handoff', () => {
   const selectedFile = `${validationRoot}/src/lib.rs`
 
   const cargoDiagnostic = (overrides: Record<string, unknown> = {}) => ({
-    file: 'src/lib.rs',
+    file: selectedFile,
+    pathProvenance: { version: 1, basis: 'absolute-project', sourceRoot: '' },
     range: {
       start: { line: 7, column: 5 },
       end: { line: 7, column: 8 },
@@ -9732,6 +9734,8 @@ describe('base2 structured validation diagnostic handoff', () => {
     mkdirSync(join(root, validationRoot, 'src'), { recursive: true })
     writeFileSync(join(root, 'src/lib.rs'), 'pub fn repository_root() {}\n')
     writeFileSync(join(root, selectedFile), 'pub fn selected_crate() {}\n')
+    const rootStat = statSync(root, { bigint: true })
+    const rootIdentity = { dev: String(rootStat.dev), ino: String(rootStat.ino) }
     const capturedWorkspace = captureGateWorkspace(root)
     if (!capturedWorkspace) throw new Error('Expected an admitted test workspace')
     const gateWorkspace = {
@@ -9766,7 +9770,19 @@ describe('base2 structured validation diagnostic handoff', () => {
       state,
       gen,
       get hookCalls() { return hookCalls },
-      feedHooks(rows: unknown[]) { hookCalls++; return gen.next(feedJson(rows)) },
+      feedHooks(rows: unknown[]) {
+        hookCalls++
+        return gen.next(feedJson(rows.map((row) => {
+          const hook = row as ReturnType<typeof cargoHook>
+          return Array.isArray(hook.diagnostics) ? {
+            ...hook,
+            diagnostics: hook.diagnostics.map((item) => item?.pathProvenance ? {
+              ...item,
+              pathProvenance: { rootIdentity, ...item.pathProvenance },
+            } : item),
+          } : hook
+        })))
+      },
       status,
     }
   }
@@ -9840,6 +9856,8 @@ describe('base2 structured validation diagnostic handoff', () => {
     ['warning-only payload', [{ ...cargoDiagnostic(), severity: 'warning' }], validationRoot],
     ['conflicting payload', [cargoDiagnostic({ message: 'first diagnosis' }), cargoDiagnostic({ message: 'conflicting diagnosis' })], validationRoot],
     ['path escape', [{ ...cargoDiagnostic(), file: '../src/lib.rs' }], validationRoot],
+    ['ambiguous relative origin', [cargoDiagnostic({ file: 'src/lib.rs', pathProvenance: undefined })], validationRoot],
+    ['mismatched producer root', [cargoDiagnostic({ pathProvenance: { version: 1, basis: 'absolute-project', sourceRoot: '', rootIdentity: { dev: '0', ino: '0' } } })], validationRoot],
     ['ambiguous stale root', [cargoDiagnostic()], '../outside'],
   ])('rejects %s without a repair instruction', (_name, diagnostics, root) => {
     const fixture = startFixture()
@@ -9875,7 +9893,7 @@ describe('base2 structured validation diagnostic handoff', () => {
     try {
       writeFileSync(join(fixture.root, 'outside.rs'), 'pub fn outside() {}\n')
       symlinkSync(join(fixture.root, 'outside.rs'), join(fixture.root, validationRoot, 'src/escape.rs'))
-      const blocked = fixture.feedHooks([cargoHook([{ ...cargoDiagnostic(), file: 'src/escape.rs' }])])
+      const blocked = fixture.feedHooks([cargoHook([{ ...cargoDiagnostic(), file: `${validationRoot}/src/escape.rs` }])])
       expect(blocked.value).toMatchObject({ toolName: 'add_message' })
       expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
       expect(fixture.hookCalls).toBe(1)
@@ -9918,7 +9936,7 @@ describe('base2 structured validation diagnostic handoff', () => {
     const fixture = startFixture()
     try {
       writeFileSync(join(fixture.root, validationRoot, 'src/other.rs'), 'pub fn other() {}\n')
-      const result = fixture.feedHooks([cargoHook([cargoDiagnostic({ file: 'src/other.rs' })])])
+      const result = fixture.feedHooks([cargoHook([cargoDiagnostic({ file: `${validationRoot}/src/other.rs` })])])
       expect(result.value).toMatchObject({ toolName: 'add_message' })
       expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
       expect(fixture.hookCalls).toBe(1)

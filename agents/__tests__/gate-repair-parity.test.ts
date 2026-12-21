@@ -31,6 +31,7 @@ const INLINE_HELPER_NAMES = [
   'validDiagnosticPosition',
   'validDiagnosticRange',
   'boundedDiagnosticText',
+  'validDiagnosticPathProvenance',
   'resolveValidationDiagnosticSource',
   'structuredFindingId',
   'collectStructuredValidationFailures',
@@ -151,8 +152,10 @@ describe('gate-repair helpers — inline copies match canonical exports', () => 
 
 describe('structured validation diagnostics', () => {
   const sourceVersion = `sha256:${'a'.repeat(64)}:32`
+  const provenance = { version: 1 as const, basis: 'absolute-project' as const, sourceRoot: '', rootIdentity: { dev: '1', ino: '2' } }
   const diagnostic = (message = 'mismatched types') => ({
-    file: 'src/lib.rs',
+    file: 'crates/nested/src/lib.rs',
+    pathProvenance: provenance,
     range: {
       start: { line: 7, column: 5 },
       end: { line: 7, column: 8 },
@@ -186,9 +189,10 @@ describe('structured validation diagnostics', () => {
     for (const hooks of cases) {
       const run = (helpers: GateRepairHelpers) => helpers.collectStructuredValidationFailures(
         hooks,
-        (file, validationRoot) => helpers.resolveValidationDiagnosticSource({
+        (file, validationRoot, pathProvenance) => helpers.resolveValidationDiagnosticSource({
           file,
           validationRoot,
+          pathProvenance,
           observeSourceVersion: () => sourceVersion,
         }),
       )
@@ -203,9 +207,10 @@ describe('structured validation diagnostics', () => {
 
     const resolved = collectStructuredValidationFailures(
       [hook([diagnostic(), diagnostic()])],
-      (file, validationRoot) => resolveValidationDiagnosticSource({
+      (file, validationRoot, pathProvenance) => resolveValidationDiagnosticSource({
         file,
         validationRoot,
+        pathProvenance,
         observeSourceVersion: () => sourceVersion,
       }),
     )
@@ -235,16 +240,19 @@ describe('structured validation diagnostics', () => {
       expect(resolveValidationDiagnosticSource({
         file: item.file,
         validationRoot: item.validationRoot,
+        pathProvenance: provenance,
         observeSourceVersion: () => item.marker ?? sourceVersion,
       })).toBeUndefined()
     }
     expect(resolveValidationDiagnosticSource({
-      file: './src/lib.rs',
+      file: 'crates/nested/src/lib.rs',
       validationRoot: 'crates/nested',
+      pathProvenance: provenance,
       observeSourceVersion: () => sourceVersion,
     })).toEqual({
       file: 'crates/nested/src/lib.rs',
       validationRoot: 'crates/nested',
+      pathProvenance: provenance,
       sourceVersion,
     })
   })
