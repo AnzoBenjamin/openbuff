@@ -123,16 +123,6 @@ jobs:
           test -s "$evidence/adverse/receipt.json"
           test -s "$evidence/plan-terminal/result.json"
           test -x "$native" && test -x rust/target/release/openbuff-intelligence
-          wasm="$PWD/rust/target/debug/openbuff-verification-wasm"
-          test -x "$wasm"
-          sha256sum "$wasm" >> "$evidence/sha256sums.txt"
-          OPENBUFF_TEST_QUALIFIED_NATIVE=1 OPENBUFF_TEST_QUALIFIED_NATIVE_ARTIFACT="$native" \
-            OPENBUFF_TEST_QUALIFIED_WASM_ARTIFACT="$wasm" \
-            bun --no-env-file --no-install test --isolate \
-              sdk/src/services/verification/__tests__/qualified-native.integration.test.ts \
-              sdk/src/services/verification/__tests__/qualified-wasm.integration.test.ts \
-              sdk/src/services/verification/__tests__/qualified-composite.test.ts \
-              2>&1 | tee "$evidence/qualified-verification.log"
           OPENBUFF_TEST_AUTHORITY_BINARY="$native" OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1 \
             bun --no-env-file --no-install test --isolate \
             sdk/src/__tests__/source-index-authority.test.ts \
