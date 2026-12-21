@@ -38,6 +38,10 @@ export type NativeHostExecution = Readonly<{
   runtimePaths: readonly string[]
   network?: 'deny' | 'inherit'
   landlock?: 'disabled' | 'optional' | 'required'
+  /** Opt-in only through the qualified local host; ordinary runs stay unchanged. */
+  verification?: 'read-only-input-private-scratch'
+  /** Explicit bounded host capture for qualified verification. */
+  targetOutput?: 'bounded-host-spool'
 }>
 
 type Registry = ReturnType<typeof createNativeHostRegistry>
@@ -118,12 +122,31 @@ export function createNativeHostRegistry(
       return target.profile.allowBackendFallback
         ? { ok: true, value: target }
         : mapping
-    const mounts = captureNativeMountPolicy({
-      projectRoot: target.projectRoot,
-      allowedPaths: target.allowedPaths,
-      policy: target.profile.policy,
-      runtimePaths: selected.runtimePaths,
-    })
+    const verification =
+      selected.verification === 'read-only-input-private-scratch'
+    if (
+      verification &&
+      target.adapterOptions.qualifiedLocalVerification !== 'v1'
+    ) {
+      return refusal(
+        'Qualified verification target is missing its host mount selection',
+      )
+    }
+    const mounts = verification
+      ? captureNativeMountPolicy({
+          projectRoot: target.projectRoot,
+          allowedPaths: target.allowedPaths,
+          policy: target.profile.policy,
+          runtimePaths: selected.runtimePaths,
+          verification: 'read-only-input-private-scratch',
+        })
+      : captureNativeMountPolicy({
+          projectRoot: target.projectRoot,
+          allowedPaths: target.allowedPaths,
+          policy: target.profile.policy,
+          runtimePaths: selected.runtimePaths,
+        })
+
     if (!mounts.ok)
       return target.profile.allowBackendFallback
         ? { ok: true, value: target }
@@ -159,6 +182,7 @@ export function createNativeHostRegistry(
       network,
       landlock,
       ...(spawn ? { spawn } : {}),
+      captureTargetOutput: selected.targetOutput === 'bounded-host-spool',
     })
     // Policy is part of mount identity; network/layer choices are immutable per host.
     selections.set(
@@ -320,5 +344,8 @@ export function dispatchRegisteredNativeLaunch(
   return dispatchNativeLaunch(admitted, {
     ...options,
     ...(termination.output ? { output: termination.output } : {}),
+    ...(termination.scopeCancellation
+      ? { scopeCancellation: termination.scopeCancellation }
+      : {}),
   })
 }

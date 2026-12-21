@@ -1,0 +1,12 @@
+[package]
+name = "openbuff-verification-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+# Exact, cacheable toolchain for the deterministic core Wasm engine. Keep WASI,
+# async execution, caching, components, and parallel compilation disabled.
+wasmtime = { version = "=40.0.0", default-features = false, features = ["runtime", "cranelift", "std"] }
+sha2 = { version = "=0.10.9", default-features = false }

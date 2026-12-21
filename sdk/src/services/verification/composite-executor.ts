@@ -12,6 +12,7 @@ import type {
   ConsumedVerificationArtifact,
   VerificationProducerReceipt,
 } from './artifact-store'
+import type { QualifiedWasmSelection } from './qualified-types'
 import { createVerificationArtifactStore } from './artifact-store'
 import { validateCompositeVerificationSteps } from './composite-plans'
 
@@ -23,6 +24,12 @@ export type CompositeToolCall = Readonly<{
   timeoutMs: number
   signal?: AbortSignal
   maxOutputBytes?: number
+  /** Explicit OS-isolated request; absence preserves the existing portable runner. */
+  requiredProfile?: 'native-sandbox' | 'wasm-sandbox'
+  /** Required for OS-isolated snapshots, not implicitly sourced from manifests. */
+  includeFiles?: readonly string[]
+  inputRoot?: string
+  wasm?: QualifiedWasmSelection
 }>
 
 export type CompositeAdapterContext = Readonly<{
@@ -42,7 +49,11 @@ export type CompositeAdapter = Readonly<{
   version: string
   execute: (context: CompositeAdapterContext) => Promise<{
     result: VerificationResult
-    outputs: readonly { outputKey: string; format: string; content: Buffer | string }[]
+    outputs: readonly {
+      outputKey: string
+      format: string
+      content: Buffer | string
+    }[]
   }>
 }>
 
@@ -101,7 +112,10 @@ function resultBlocked(
   }
 }
 
-async function raceWithSignal<T>(effect: Promise<T>, signal: AbortSignal): Promise<T> {
+async function raceWithSignal<T>(
+  effect: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false
     const settle = (callback: () => void) => {
@@ -110,9 +124,14 @@ async function raceWithSignal<T>(effect: Promise<T>, signal: AbortSignal): Promi
       signal.removeEventListener('abort', onAbort)
       callback()
     }
-    const onAbort = () => settle(() => reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Composite verification was cancelled.'),
-    ))
+    const onAbort = () =>
+      settle(() =>
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error('Composite verification was cancelled.'),
+        ),
+      )
     if (signal.aborted) {
       onAbort()
       return
@@ -137,7 +156,12 @@ export async function executeCompositeVerificationPlan(input: {
   signal?: AbortSignal
   runTool?: CompositeAdapterContext['runTool']
 }): Promise<CompositeRunOutcome> {
-  const adapterVersions = Object.fromEntries(Object.values(input.adapters).map((adapter) => [adapter.id, adapter.version]))
+  const adapterVersions = Object.fromEntries(
+    Object.values(input.adapters).map((adapter) => [
+      adapter.id,
+      adapter.version,
+    ]),
+  )
   const validated = validateCompositeVerificationSteps({
     steps: input.steps,
     adapterVersions,
@@ -148,15 +172,26 @@ export async function executeCompositeVerificationPlan(input: {
   const attemptNamespace = randomUUID()
   const concurrency = input.budgets.maxConcurrentChecks ?? 2
   const processBudget = input.budgets.maxProcesses ?? 64
-  if (!Number.isSafeInteger(concurrency) || concurrency <= 0 || !Number.isSafeInteger(processBudget) || processBudget <= 0 ||
-    !Number.isSafeInteger(input.budgets.wallClockMs) || input.budgets.wallClockMs <= 0 ||
-    !Number.isSafeInteger(input.budgets.maxOutputBytes) || input.budgets.maxOutputBytes <= 0) {
-    throw new Error('Composite concurrency, process, wall-clock, and output bounds must be positive integers.')
+  if (
+    !Number.isSafeInteger(concurrency) ||
+    concurrency <= 0 ||
+    !Number.isSafeInteger(processBudget) ||
+    processBudget <= 0 ||
+    !Number.isSafeInteger(input.budgets.wallClockMs) ||
+    input.budgets.wallClockMs <= 0 ||
+    !Number.isSafeInteger(input.budgets.maxOutputBytes) ||
+    input.budgets.maxOutputBytes <= 0
+  ) {
+    throw new Error(
+      'Composite concurrency, process, wall-clock, and output bounds must be positive integers.',
+    )
   }
   const parallel = Math.min(concurrency, graph.steps.length)
   const started = Date.now()
   const ownController = new AbortController()
-  const signal = input.signal ? AbortSignal.any([input.signal, ownController.signal]) : ownController.signal
+  const signal = input.signal
+    ? AbortSignal.any([input.signal, ownController.signal])
+    : ownController.signal
   let deadlineExpired = false
   const deadline = setTimeout(() => {
     deadlineExpired = true
@@ -165,19 +200,36 @@ export async function executeCompositeVerificationPlan(input: {
   const completed = new Map<string, CompositeStepOutcome>()
   let processCount = 0
 
-  const executeStep = async (step: VerificationCompositeStep): Promise<CompositeStepOutcome> => {
+  const executeStep = async (
+    step: VerificationCompositeStep,
+  ): Promise<CompositeStepOutcome> => {
     const adapter = input.adapters[step.adapterId]
     if (!adapter) {
       const reason = `No registered adapter is available for "${step.adapterId}".`
-      const result = resultBlocked(step, reason, 'unavailable', adapterVersions[step.adapterId] ?? 'unknown', graph.recipeId)
-      return { stepId: step.stepId, status: 'unavailable', result, blockedReason: reason, reads: [] }
+      const result = resultBlocked(
+        step,
+        reason,
+        'unavailable',
+        adapterVersions[step.adapterId] ?? 'unknown',
+        graph.recipeId,
+      )
+      return {
+        stepId: step.stepId,
+        status: 'unavailable',
+        result,
+        blockedReason: reason,
+        reads: [],
+      }
     }
     const reads: CompositeStepOutcome['reads'][number][] = []
     const dependencies = new Map<string, ConsumedVerificationArtifact>()
     try {
       for (const binding of step.inputBindings ?? []) {
         const parent = completed.get(binding.producerStepId)
-        if (!parent?.producer) throw new Error(`No artifact receipt exists for "${binding.producerStepId}".`)
+        if (!parent?.producer)
+          throw new Error(
+            `No artifact receipt exists for "${binding.producerStepId}".`,
+          )
         const consumed = input.artifactStore.materialize({
           producer: parent.producer,
           binding,
@@ -194,63 +246,121 @@ export async function executeCompositeVerificationPlan(input: {
         })
       }
       const remainingMs = input.budgets.wallClockMs - (Date.now() - started)
-      if (remainingMs <= 0 || signal.aborted) throw new Error(signal.aborted ? 'Composite verification was cancelled.' : 'Composite wall-clock budget exhausted.')
-      const executed = await raceWithSignal(Promise.resolve().then(() => adapter.execute({
-        step,
-        inputs: dependencies,
-        signal,
-        runTool: input.runTool && (async (call) => {
-          if (processCount >= processBudget) throw new Error('Composite process-start budget exceeded.')
-          processCount++
-          return input.runTool!({
-            ...call,
+      if (remainingMs <= 0 || signal.aborted)
+        throw new Error(
+          signal.aborted
+            ? 'Composite verification was cancelled.'
+            : 'Composite wall-clock budget exhausted.',
+        )
+      const executed = await raceWithSignal(
+        Promise.resolve().then(() =>
+          adapter.execute({
+            step,
+            inputs: dependencies,
             signal,
-            timeoutMs: Math.max(1, Math.min(call.timeoutMs, input.budgets.wallClockMs - (Date.now() - started))),
-            maxOutputBytes: Math.min(call.maxOutputBytes ?? input.budgets.maxOutputBytes, input.budgets.maxOutputBytes),
-          })
-        }) || (async (call) => {
-          throw new Error(`Adapter "${adapter.id}" requested tool execution without a qualified host runner (${call.label}).`)
-        }),
-      })), signal)
-      if (deadlineExpired || Date.now() - started >= input.budgets.wallClockMs) {
+            runTool:
+              (input.runTool &&
+                (async (call) => {
+                  if (processCount >= processBudget)
+                    throw new Error('Composite process-start budget exceeded.')
+                  processCount++
+                  return input.runTool!({
+                    ...call,
+                    signal,
+                    timeoutMs: Math.max(
+                      1,
+                      Math.min(
+                        call.timeoutMs,
+                        input.budgets.wallClockMs - (Date.now() - started),
+                      ),
+                    ),
+                    maxOutputBytes: Math.min(
+                      call.maxOutputBytes ?? input.budgets.maxOutputBytes,
+                      input.budgets.maxOutputBytes,
+                    ),
+                  })
+                })) ||
+              (async (call) => {
+                throw new Error(
+                  `Adapter "${adapter.id}" requested tool execution without a qualified host runner (${call.label}).`,
+                )
+              }),
+          }),
+        ),
+        signal,
+      )
+      if (
+        deadlineExpired ||
+        Date.now() - started >= input.budgets.wallClockMs
+      ) {
         throw new Error('Composite wall-clock budget exhausted.')
       }
       const invalid = validateVerificationResult(executed.result)
       if (!invalid.ok) throw new Error(invalid.reason)
-      const unread = [...dependencies.values()].filter((artifact) => artifact.readCount() === 0)
+      const unread = [...dependencies.values()].filter(
+        (artifact) => artifact.readCount() === 0,
+      )
       if (unread.length > 0) {
-        throw new Error(`Consumer "${step.stepId}" skipped required artifact reads: ${unread.map((artifact) => artifact.slot).join(', ')}.`)
+        throw new Error(
+          `Consumer "${step.stepId}" skipped required artifact reads: ${unread.map((artifact) => artifact.slot).join(', ')}.`,
+        )
       }
       if (executed.result.outcome === 'pass') {
-        const declared = new Map((step.outputs ?? []).map((output) => [output.outputKey, output.format]))
-        const actual = new Map(executed.outputs.map((output) => [output.outputKey, output.format]))
+        const declared = new Map(
+          (step.outputs ?? []).map((output) => [
+            output.outputKey,
+            output.format,
+          ]),
+        )
+        const actual = new Map(
+          executed.outputs.map((output) => [output.outputKey, output.format]),
+        )
         for (const [outputKey, format] of declared) {
-          if (actual.get(outputKey) !== format) throw new Error(`Adapter "${adapter.id}" did not produce declared artifact "${outputKey}" (${format}).`)
+          if (actual.get(outputKey) !== format)
+            throw new Error(
+              `Adapter "${adapter.id}" did not produce declared artifact "${outputKey}" (${format}).`,
+            )
         }
       }
-      const producer = executed.result.outcome === 'pass'
-        ? input.artifactStore.capture({
-          stepId: step.stepId,
-          revision: step.producerRevision ?? 'unversioned',
-          outputs: executed.outputs,
-        })
-        : undefined
+      const producer =
+        executed.result.outcome === 'pass'
+          ? input.artifactStore.capture({
+              stepId: step.stepId,
+              revision: step.producerRevision ?? 'unversioned',
+              outputs: executed.outputs,
+            })
+          : undefined
       return {
         stepId: step.stepId,
         status: executed.result.outcome,
         result: executed.result,
-        ...(executed.result.outcome === 'pass' ? {} : { blockedReason: executed.result.notice ?? 'Dependent step did not pass.' }),
+        ...(executed.result.outcome === 'pass'
+          ? {}
+          : {
+              blockedReason:
+                executed.result.notice ?? 'Dependent step did not pass.',
+            }),
         ...(producer ? { producer } : {}),
         reads,
       }
     } catch (error) {
       const cancelled = signal.aborted && !deadlineExpired
-      const status: 'cancelled' | 'fail' | 'timeout' = deadlineExpired ? 'timeout' : cancelled ? 'cancelled' : 'fail'
+      const status: 'cancelled' | 'fail' | 'timeout' = deadlineExpired
+        ? 'timeout'
+        : cancelled
+          ? 'cancelled'
+          : 'fail'
       const reason = error instanceof Error ? error.message : String(error)
       return {
         stepId: step.stepId,
         status,
-        result: resultBlocked(step, reason, status, adapter.version, graph.recipeId),
+        result: resultBlocked(
+          step,
+          reason,
+          status,
+          adapter.version,
+          graph.recipeId,
+        ),
         blockedReason: reason,
         reads,
       }
@@ -259,30 +369,60 @@ export async function executeCompositeVerificationPlan(input: {
 
   try {
     const pending = new Set(graph.steps.map((step) => step.stepId))
-  while (pending.size > 0) {
-    const ready = graph.steps.filter((step) =>
-      pending.has(step.stepId) &&
-      (step.dependsOnStepIds ?? []).every((dependency) => completed.has(dependency)),
-    )
-    if (ready.length === 0) throw new Error('Validated composite graph failed to produce a ready node.')
-    const cohort = ready.slice(0, parallel)
-    const settled = await Promise.all(cohort.map((step) => {
-      const previousFailures = (step.dependsOnStepIds ?? []).map((id) => completed.get(id)!).filter((result) => result.status !== 'pass')
-      if (previousFailures.length === 0) return executeStep(step)
-      const adapter = input.adapters[step.adapterId]
-      const reason = `Blocked by upstream artifact dependency: ${previousFailures.map((failure) => failure.stepId).join(', ')}.`
-      const result = resultBlocked(step, reason, 'skip', adapter?.version ?? adapterVersions[step.adapterId]!, graph.recipeId)
-      return Promise.resolve({ stepId: step.stepId, status: 'skip' as const, result, blockedReason: reason, reads: [] })
-    }))
-    for (const outcome of settled) {
-      completed.set(outcome.stepId, outcome)
-      pending.delete(outcome.stepId)
+    while (pending.size > 0) {
+      const ready = graph.steps.filter(
+        (step) =>
+          pending.has(step.stepId) &&
+          (step.dependsOnStepIds ?? []).every((dependency) =>
+            completed.has(dependency),
+          ),
+      )
+      if (ready.length === 0)
+        throw new Error(
+          'Validated composite graph failed to produce a ready node.',
+        )
+      const cohort = ready.slice(0, parallel)
+      const settled = await Promise.all(
+        cohort.map((step) => {
+          const previousFailures = (step.dependsOnStepIds ?? [])
+            .map((id) => completed.get(id)!)
+            .filter((result) => result.status !== 'pass')
+          if (previousFailures.length === 0) return executeStep(step)
+          const adapter = input.adapters[step.adapterId]
+          const reason = `Blocked by upstream artifact dependency: ${previousFailures.map((failure) => failure.stepId).join(', ')}.`
+          const result = resultBlocked(
+            step,
+            reason,
+            'skip',
+            adapter?.version ?? adapterVersions[step.adapterId]!,
+            graph.recipeId,
+          )
+          return Promise.resolve({
+            stepId: step.stepId,
+            status: 'skip' as const,
+            result,
+            blockedReason: reason,
+            reads: [],
+          })
+        }),
+      )
+      for (const outcome of settled) {
+        completed.set(outcome.stepId, outcome)
+        pending.delete(outcome.stepId)
+      }
+      if (
+        settled.some(
+          (outcome) =>
+            outcome.status === 'cancelled' || outcome.status === 'timeout',
+        )
+      ) {
+        ownController.abort(
+          new Error(
+            'Composite verification stopped after cancellation or deadline exhaustion.',
+          ),
+        )
+      }
     }
-    if (settled.some((outcome) => outcome.status === 'cancelled' || outcome.status === 'timeout')) {
-      ownController.abort(new Error('Composite verification stopped after cancellation or deadline exhaustion.'))
-    }
-  }
-
   } finally {
     clearTimeout(deadline)
   }
@@ -291,7 +431,9 @@ export async function executeCompositeVerificationPlan(input: {
   return Object.freeze({
     schemaVersion: 1 as const,
     recipeId: graph.recipeId,
-    outcome: steps.every((step) => step.status === 'pass') ? 'pass' as const : 'incomplete' as const,
+    outcome: steps.every((step) => step.status === 'pass')
+      ? ('pass' as const)
+      : ('incomplete' as const),
     steps: Object.freeze(steps),
   })
 }

@@ -283,8 +283,7 @@ export type NativeCalibrationRefusal = Refusal &
     cleanupAuthority: 'original-host-setup-owner'
   }>
 export type NativeCalibrationResult =
-  | Result<NativeClockMapping>
-  | NativeCalibrationRefusal
+  Result<NativeClockMapping> | NativeCalibrationRefusal
 
 /** Called under a separately owned host-setup budget, never a new action limit. */
 export async function calibrateNativeClock(
@@ -498,18 +497,39 @@ export function captureNativeMountPolicy(
     allowedPaths: readonly string[]
     policy: PolicyProfile
     runtimePaths: readonly string[]
+    verification?: 'read-only-input-private-scratch'
   }>,
 ): Result<NativeMountPolicy> {
   try {
     const writable = !['read-only', 'librarian-read-only'].includes(
       options.policy,
     )
+    if (options.verification) {
+      if (
+        options.policy !== 'workspace-write' ||
+        options.allowedPaths.length !== 1
+      )
+        throw new Error(
+          'Qualified execution requires a workspace-write profile and exactly one private scratch grant',
+        )
+      const input = path.resolve(options.projectRoot)
+      const scratch = path.resolve(options.allowedPaths[0]!)
+      if (input === scratch || path.dirname(input) !== path.dirname(scratch))
+        throw new Error(
+          'Qualified input and scratch must be separate siblings in the private attempt root',
+        )
+    }
     const entries = new Map<string, NativeMount>()
     const symlinks: (readonly [string, string])[] = []
     for (const [candidate, write, runtime] of [
       ...options.runtimePaths.map((p) => [p, false, true] as const),
       ...[options.projectRoot, ...options.allowedPaths].map(
-        (p) => [p, writable, false] as const,
+        (p) =>
+          [
+            p,
+            options.verification ? p === options.allowedPaths[0] : writable,
+            false,
+          ] as const,
       ),
     ]) {
       if (
@@ -748,6 +768,10 @@ export type NativeDispatchOptions = Readonly<{
   network: 'deny' | 'inherit'
   landlock: 'disabled' | 'optional' | 'required'
   output?: () => ScopeOutput
+  /** Qualified one-shot scope cancellation only; not inherited or schema input. */
+  scopeCancellation?: Readonly<{ signal: AbortSignal; deadline: () => boolean }>
+  /** Explicit bounded native target streams; absent keeps legacy unavailable output. */
+  captureTargetOutput?: boolean
   spawn?: CodebuffSpawn
 }>
 type NativeCleanup = Readonly<{
@@ -836,6 +860,63 @@ function parseTargetIdentity(
   })
 }
 /** Host-private, never serialize plain plan/environment digests in public results. */
+export type NativeToolOutput = Readonly<{
+  stream: 'stdout' | 'stderr'
+  bytes: Buffer
+  retainedBytes: number
+  seenBytes: number
+  sha256: string
+  complete: boolean
+  truncated: boolean
+}>
+
+function parseNativeToolOutput(
+  frame: Record<string, unknown>,
+  expectedScope: string,
+): NativeToolOutput {
+  if (
+    (frame.stream !== 'stdout' && frame.stream !== 'stderr') ||
+    frame.scopeId !== expectedScope ||
+    frame.encoding !== 'hex' ||
+    typeof frame.data !== 'string' ||
+    typeof frame.sha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(frame.sha256) ||
+    ![frame.retainedBytes, frame.seenBytes].every(
+      (value) => Number.isSafeInteger(value) && (value as number) >= 0,
+    )
+  ) {
+    throw new Error('Native output scope or type mismatch')
+  }
+  const retainedBytes = frame.retainedBytes as number
+  const seenBytes = frame.seenBytes as number
+  if (
+    retainedBytes > 16 * 1024 ||
+    seenBytes < retainedBytes ||
+    typeof frame.complete !== 'boolean' ||
+    typeof frame.truncated !== 'boolean' ||
+    frame.truncated === frame.complete
+  ) {
+    throw new Error('Native output count or completeness mismatch')
+  }
+  if (
+    !/^(?:[a-f0-9]{2})*$/.test(frame.data) ||
+    Buffer.from(frame.data, 'hex').length !== retainedBytes
+  )
+    throw new Error('Native output encoding or retained length mismatch')
+  const bytes = Buffer.from(frame.data, 'hex')
+  if (frame.complete && digest(bytes) !== frame.sha256)
+    throw new Error('Native complete output hash mismatch')
+  return Object.freeze({
+    stream: frame.stream,
+    bytes,
+    retainedBytes,
+    seenBytes,
+    sha256: frame.sha256,
+    complete: frame.complete,
+    truncated: frame.truncated,
+  })
+}
+
 export type NativeFinalResult = Readonly<{
   targetEntry: 'entered' | 'not-entered' | 'unknown'
   targetPid: number | null
@@ -864,6 +945,8 @@ export type NativeFinalResult = Readonly<{
     scope: string
   }> | null
   cleanup: NativeCleanup
+  outputs?: readonly NativeToolOutput[]
+  outputAuthority?: 'host-spool' | 'unavailable'
 }>
 export type NativeDispatchHandle = NodeDispatchHandle &
   Readonly<{ nativeResult: Promise<Result<NativeFinalResult>> }>
@@ -1292,7 +1375,10 @@ export function dispatchNativeLaunch(
           filterDigest,
           cleanupLimits: CLEANUP_LIMITS,
           outputLimits: {
-            authority: options.output ? 'host-spool' : 'unavailable',
+            authority:
+              options.captureTargetOutput === true
+                ? 'host-spool'
+                : 'unavailable',
             maxRetainedBytes: outputBytes,
             controlFrameBytes: FRAME_LIMIT,
             prepareFrameBytes: PLAN_LIMIT,
@@ -1333,6 +1419,7 @@ export function dispatchNativeLaunch(
           | 'entered'
           | 'final' = 'spawn'
         let final: NativeFinalResult | undefined,
+          toolOutputs: NativeToolOutput[] = [],
           failure: Refusal | undefined,
           finalSettled = false,
           protocolInvalidated = false,
@@ -1345,7 +1432,8 @@ export function dispatchNativeLaunch(
           stdoutDrained = false,
           stderrDrained = false,
           stdoutSeenBytes = 0,
-          stderrSeenBytes = 0
+          stderrSeenBytes = 0,
+          deferredScopeStop: StopReason | undefined
         let resolveClose!: () => void
         const close = new Promise<void>((resolve) => {
           resolveClose = resolve
@@ -1414,11 +1502,9 @@ export function dispatchNativeLaunch(
             stderrDrained = true
           })
           const controlInput = child.stdio[3] as
-            | import('node:stream').Writable
-            | null
+            import('node:stream').Writable | null
           const controlOutput = child.stdio[4] as
-            | import('node:stream').Readable
-            | null
+            import('node:stream').Readable | null
           let stopAt: number | undefined,
             cleanup: CleanupResult | undefined,
             cleanupPromise: Promise<CleanupResult> | undefined,
@@ -1623,6 +1709,31 @@ export function dispatchNativeLaunch(
           input.resourceSignal.addEventListener('abort', onAbort, {
             once: true,
           })
+          const onScopeCancellation = () => {
+            const reason: StopReason =
+              options.scopeCancellation?.deadline() === true
+                ? 'deadline'
+                : 'owner-cancel'
+            if (phase !== 'entered' && !failure && !protocolInvalidated) {
+              deferredScopeStop = reason
+              return
+            }
+            failure ??= refuse(
+              reason === 'deadline' ? 'deadline-exhausted' : 'cancelled',
+              reason === 'deadline'
+                ? 'Qualified execution deadline exhausted'
+                : 'Qualified owner cancellation requested',
+            )
+            // Cancellation is intentional scope control, not a forged target
+            // protocol message. Keep the native frames for actual cleanup.
+            stop(reason)
+          }
+          options.scopeCancellation?.signal.addEventListener(
+            'abort',
+            onScopeCancellation,
+            { once: true },
+          )
+          if (options.scopeCancellation?.signal.aborted) onScopeCancellation()
           child.stdout?.on('data', (bytes: Buffer) => {
             stdoutSeenBytes += bytes.length
           })
@@ -1672,8 +1783,7 @@ export function dispatchNativeLaunch(
               for (const frame of decoder.push(bytes)) {
                 if (frame.type === 'initialized' && phase === 'initialize') {
                   const filters = frame.filterDigests as
-                    | Record<string, unknown>
-                    | undefined
+                    Record<string, unknown> | undefined
                   if (
                     frame.execProtocol !== EXEC_PROTOCOL ||
                     frame.workspaceProtocol !==
@@ -1696,8 +1806,37 @@ export function dispatchNativeLaunch(
                   frame.artifactSha256 !== identity.artifactSha256
                 )
                   throw new Error('Native report plan identity mismatch')
-                if (entryRejected && frame.type !== 'final')
+                if (
+                  entryRejected &&
+                  frame.type !== 'final' &&
+                  frame.type !== 'tool-output'
+                )
                   throw new Error('Native frame follows rejected target entry')
+                if (frame.type === 'tool-output') {
+                  if (!options.captureTargetOutput || phase === 'final') {
+                    throw new Error('Unsolicited native target output frame')
+                  }
+                  const expectedOutputScope =
+                    phase === 'prepare' &&
+                    child.pid !== undefined &&
+                    frame.scopeId === `native-scope-${child.pid}`
+                      ? frame.scopeId
+                      : scopeId
+                  const output = parseNativeToolOutput(
+                    frame,
+                    expectedOutputScope,
+                  )
+                  if (
+                    toolOutputs.length >= 2 ||
+                    toolOutputs.some((entry) => entry.stream === output.stream)
+                  ) {
+                    throw new Error(
+                      'Native duplicate or excessive target output',
+                    )
+                  }
+                  toolOutputs.push(output)
+                  continue
+                }
                 if (frame.type === 'prepared' && phase === 'prepare') {
                   if (
                     typeof frame.scopeId !== 'string' ||
@@ -1809,6 +1948,7 @@ export function dispatchNativeLaunch(
                     ok: true,
                     value: Object.freeze({ pid: frame.pid }),
                   })
+                  if (deferredScopeStop) onScopeCancellation()
                   continue
                 }
                 if (frame.type === 'final' && phase !== 'final') {
@@ -1862,7 +2002,37 @@ export function dispatchNativeLaunch(
                     throw new Error(
                       'Native final cleanup tier contradicts selected scope',
                     )
-                  final = candidate
+                  if (
+                    options.captureTargetOutput &&
+                    toolOutputs.length !== 2 &&
+                    candidate.targetEntry === 'entered'
+                  ) {
+                    throw new Error(
+                      'Native target output observation is incomplete',
+                    )
+                  }
+                  if (
+                    !options.captureTargetOutput &&
+                    toolOutputs.length !== 0
+                  ) {
+                    throw new Error(
+                      'Unexpected target output for an unavailable sink',
+                    )
+                  }
+                  final = Object.freeze({
+                    ...candidate,
+                    ...(options.captureTargetOutput
+                      ? {
+                          outputAuthority:
+                            toolOutputs.length === 2
+                              ? ('host-spool' as const)
+                              : ('unavailable' as const),
+                        }
+                      : {}),
+                    ...(options.captureTargetOutput
+                      ? { outputs: Object.freeze(toolOutputs) }
+                      : {}),
+                  })
                   phase = 'final'
                   controlInput?.end()
                   if (final.cause)
@@ -1895,6 +2065,10 @@ export function dispatchNativeLaunch(
           child.once('close', () => {
             closed = true
             input.resourceSignal.removeEventListener('abort', onAbort)
+            options.scopeCancellation?.signal.removeEventListener(
+              'abort',
+              onScopeCancellation,
+            )
             if (!startSettled)
               finishStart(
                 failure ??
