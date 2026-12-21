@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -9,11 +8,25 @@ import {
 } from '@codebuff/common/types/toolchain-verification'
 import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
 
+import type {
+  QualifiedNativeExecutionHost,
+  QualifiedWasmSelection,
+} from './qualified-types'
+
 import { type createVerificationAdapterRegistry } from './adapter-registry'
+import { createCompositeToolRunner } from './composite-tool-runner'
 import { createVerificationArtifactStore } from './artifact-store'
-import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
+import {
+  executeCompositeVerificationPlan,
+  type CompositeAdapter,
+  type CompositeAdapterContext,
+  type CompositeRunOutcome,
+} from './composite-executor'
 import { createEvidenceDecisionService } from './evidence-decision'
-import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
+import {
+  discoverVerificationTarget,
+  type VerificationInventoryFile,
+} from './target-discovery'
 import {
   applyVerifiedCandidate,
   captureInputManifest,
@@ -31,6 +44,7 @@ import {
   executeQualifiedVerification,
   type IsolationProfileKind,
 } from './qualified-executor'
+import { executeQualifiedWasmVerification } from './qualified-wasm'
 
 export type WorkspaceVerificationProjection = Readonly<{
   resultId: string
@@ -48,6 +62,8 @@ export type VerificationServiceOptions = Readonly<{
   evidenceDir: string
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
+  /** An actual host-registered execution profile, never a profile-name flag. */
+  qualifiedHost?: QualifiedNativeExecutionHost
   evidenceAuthority?: AuthorityVerifier
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
@@ -58,9 +74,15 @@ export type VerificationServiceOptions = Readonly<{
  * Single host-owned entrypoint backing `verify_project`, `read_verification_result`,
  * `openbuff verify --json`, and `/verify` comparison views across TV-01 through TV-04.
  */
-export function createToolchainVerificationService(options: VerificationServiceOptions) {
-  const evidenceDecisions = createEvidenceDecisionService({ authority: options.evidenceAuthority })
+export function createToolchainVerificationService(
+  options: VerificationServiceOptions,
+) {
+  const evidenceDecisions = createEvidenceDecisionService({
+    authority: options.evidenceAuthority,
+  })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
+  fs.mkdirSync(options.scratchRoot, { recursive: true, mode: 0o700 })
+  const scratchRoot = fs.realpathSync(options.scratchRoot)
 
   const verifyCandidates = async (input: {
     plan: VerificationPlan
@@ -68,16 +90,22 @@ export function createToolchainVerificationService(options: VerificationServiceO
     sessionId: string
     declaredInputs: readonly string[]
     protectedPaths?: readonly string[]
-    executable: string
-    args: readonly string[]
+    executable?: string
+    args?: readonly string[]
+    wasm?: QualifiedWasmSelection
     requiredProfile: IsolationProfileKind
-    candidates: readonly { candidateId: string; patches: readonly CandidatePatchFile[] }[]
+    candidates: readonly {
+      candidateId: string
+      patches: readonly CandidatePatchFile[]
+    }[]
   }): Promise<
     | {
         ok: true
         manifestHash: string
         ranking: RankedCandidatesResult
-        applyWinner: (approval: CandidateApplyApproval) => ReturnType<typeof applyVerifiedCandidate>
+        applyWinner: (
+          approval: CandidateApplyApproval,
+        ) => ReturnType<typeof applyVerifiedCandidate>
       }
     | { ok: false; reason: string }
   > => {
@@ -86,17 +114,29 @@ export function createToolchainVerificationService(options: VerificationServiceO
 
     const adapter = options.registry.get(input.plan.adapterId)
     if (!adapter) {
-      return { ok: false, reason: `Verification adapter "${input.plan.adapterId}" is not registered.` }
+      return {
+        ok: false,
+        reason: `Verification adapter "${input.plan.adapterId}" is not registered.`,
+      }
     }
 
-    const captured = captureInputManifest(input.plan.projectRoot, input.declaredInputs)
+    const captured = captureInputManifest(
+      input.plan.projectRoot,
+      input.declaredInputs,
+    )
     if (!captured.ok) return { ok: false, reason: captured.reason }
 
+    const startedAt = performance.now()
     const evaluations: CandidateEvaluation[] = []
-    const materializedById = new Map<string, ReturnType<typeof materializeCandidate>>()
+    const stagingRoot = fs.mkdtempSync(path.join(scratchRoot, 'candidates-'))
+    const executionRoot = fs.mkdtempSync(path.join(scratchRoot, 'execution-'))
+    const materializedById = new Map<
+      string,
+      ReturnType<typeof materializeCandidate>
+    >()
 
     for (const cand of input.candidates) {
-      const scratchDir = path.join(options.scratchRoot, `${input.plan.planId}-${cand.candidateId}-${randomUUID()}`)
+      const scratchDir = fs.mkdtempSync(path.join(stagingRoot, 'candidate-'))
       const staged = materializeCandidate({
         candidateId: cand.candidateId,
         manifest: captured.manifest,
@@ -109,20 +149,63 @@ export function createToolchainVerificationService(options: VerificationServiceO
         continue
       }
 
-      const execRes = await executeQualifiedVerification({
-        executable: input.executable,
-        args: input.args,
+      const commonExecution = {
         cwd: scratchDir,
-        scratchDir,
+        inputRoot: scratchDir,
+        scratchDir: executionRoot,
+        includeFiles: input.declaredInputs,
+        host: options.qualifiedHost,
         effectClass: input.plan.effectClass,
-        requiredProfile: input.requiredProfile,
         supportedProfiles: options.supportedProfiles,
-        timeoutMs: input.plan.budgets.wallClockMs,
+        timeoutMs: Math.max(
+          1,
+          input.plan.budgets.wallClockMs -
+            Math.floor(performance.now() - startedAt),
+        ),
         maxOutputBytes: input.plan.budgets.maxOutputBytes,
-      })
+      } as const
+      let execRes
+      if (input.requiredProfile === 'wasm-sandbox') {
+        if (!input.wasm)
+          return {
+            ok: false,
+            reason:
+              'Qualified Wasm requires a selected module, its hash, and finite fuel/memory limits.',
+          }
+        execRes = await executeQualifiedWasmVerification({
+          ...commonExecution,
+          requiredProfile: 'wasm-sandbox',
+          host: options.qualifiedHost!,
+          wasm: input.wasm,
+        })
+      } else {
+        if (!input.executable || !input.args)
+          return {
+            ok: false,
+            reason:
+              'Native verification requires an explicitly selected executable and literal arguments.',
+          }
+        execRes = await executeQualifiedVerification({
+          ...commonExecution,
+          requiredProfile: input.requiredProfile,
+          executable: input.executable,
+          args: input.args,
+        })
+      }
 
       if (execRes.status === 'refused') {
         return { ok: false, reason: execRes.reason }
+      }
+      if (
+        execRes.status !== 'completed' ||
+        !execRes.eligibleForPropertyAnalysis
+      ) {
+        return {
+          ok: false,
+          reason:
+            execRes.notice ??
+            `Execution ${execRes.status} is not eligible for property analysis`,
+        }
       }
 
       const decoded = adapter.decodeOutput({
@@ -141,7 +224,10 @@ export function createToolchainVerificationService(options: VerificationServiceO
         result: decoded,
       })
 
-      const changedBytes = staged.candidate.patches.reduce((sum, p) => sum + p.bytes.length, 0)
+      const changedBytes = staged.candidate.patches.reduce(
+        (sum, p) => sum + p.bytes.length,
+        0,
+      )
       evaluations.push({
         candidateId: cand.candidateId,
         result: decoded,
@@ -176,7 +262,9 @@ export function createToolchainVerificationService(options: VerificationServiceO
     }
   }
 
-  const discoverTarget = (input: Omit<Parameters<typeof discoverVerificationTarget>[0], 'inventory'>) => {
+  const discoverTarget = (
+    input: Omit<Parameters<typeof discoverVerificationTarget>[0], 'inventory'>,
+  ) => {
     return discoverVerificationTarget({
       ...input,
       inventory: options.inventory ?? [],
@@ -191,24 +279,51 @@ export function createToolchainVerificationService(options: VerificationServiceO
     maxProcesses?: number
     maxFanout?: number
     signal?: AbortSignal
-    runTool: CompositeAdapterContext['runTool']
+    runTool?: CompositeAdapterContext['runTool']
   }): Promise<CompositeRunOutcome> => {
-    if (!options.compositeAdapters) throw new Error('No reviewed composite adapters are registered by this SDK host.')
+    if (!options.compositeAdapters)
+      throw new Error(
+        'No reviewed composite adapters are registered by this SDK host.',
+      )
     fs.mkdirSync(options.scratchRoot, { recursive: true })
-    return executeCompositeVerificationPlan({
-      steps: input.steps,
-      adapters: options.compositeAdapters,
-      artifactStore: createVerificationArtifactStore(options.scratchRoot),
-      budgets: {
-        wallClockMs: input.wallClockMs ?? 120_000,
-        maxOutputBytes: input.maxOutputBytes ?? 64 * 1024,
-        ...(input.maxConcurrentChecks ? { maxConcurrentChecks: input.maxConcurrentChecks } : {}),
-        ...(input.maxProcesses ? { maxProcesses: input.maxProcesses } : {}),
-        ...(input.maxFanout ? { maxFanout: input.maxFanout } : {}),
-      },
-      signal: input.signal,
-      runTool: input.runTool,
-    })
+    const qualifiedScratch =
+      !options.qualifiedHost || input.runTool
+        ? undefined
+        : fs.mkdtempSync(path.join(scratchRoot, 'composite-host-'))
+    const qualifiedRunner =
+      qualifiedScratch && options.qualifiedHost
+        ? createCompositeToolRunner(options.qualifiedHost.context, {
+            qualifiedHost: options.qualifiedHost,
+            scratchDir: qualifiedScratch,
+            supportedProfiles: options.supportedProfiles.flatMap((profile) =>
+              profile === 'native-sandbox' || profile === 'wasm-sandbox'
+                ? [profile]
+                : [],
+            ),
+          })
+        : undefined
+    try {
+      return await executeCompositeVerificationPlan({
+        steps: input.steps,
+        adapters: options.compositeAdapters,
+        artifactStore: createVerificationArtifactStore(options.scratchRoot),
+        budgets: {
+          wallClockMs: input.wallClockMs ?? 120_000,
+          maxOutputBytes: input.maxOutputBytes ?? 64 * 1024,
+          ...(input.maxConcurrentChecks
+            ? { maxConcurrentChecks: input.maxConcurrentChecks }
+            : {}),
+          ...(input.maxProcesses ? { maxProcesses: input.maxProcesses } : {}),
+          ...(input.maxFanout ? { maxFanout: input.maxFanout } : {}),
+        },
+        signal: input.signal,
+        runTool: input.runTool ?? qualifiedRunner,
+      })
+    } finally {
+      if (qualifiedScratch) {
+        fs.rmSync(qualifiedScratch, { recursive: true, force: true })
+      }
+    }
   }
 
   const readVerificationResult = (input: {
@@ -250,7 +365,8 @@ export function projectVerificationToWorkspaceSummary(
     errorCount = result.payload.breakingChanges.length
   }
 
-  const needsAttention = result.outcome !== 'pass' || result.freshness !== 'fresh' || errorCount > 0
+  const needsAttention =
+    result.outcome !== 'pass' || result.freshness !== 'fresh' || errorCount > 0
   return Object.freeze({
     resultId: result.resultId,
     adapterId: result.adapterId,

@@ -1,25 +1,40 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { TOOLCHAIN_VERIFICATION_SCHEMA_VERSION } from '@codebuff/common/types/toolchain-verification'
 
-import { createVerificationAdapterRegistry, type VerificationAdapter } from '../adapter-registry'
+import {
+  createVerificationAdapterRegistry,
+  type VerificationAdapter,
+} from '../adapter-registry'
 import { buildStructuredRepairHandoff } from '../repair-handoff'
+import {
+  createQualifiedRealHost,
+  qualifiedFixtureBinaries,
+} from './fixtures/qualified-real-host'
 import {
   createToolchainVerificationService,
   projectVerificationToWorkspaceSummary,
 } from '../verification-service'
 
 const tempDirs: string[] = []
+const hostCleanups: (() => Promise<void>)[] = []
 const makeTempDir = (prefix: string) => {
   const dir = mkdtempSync(path.join(tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
 }
 
-afterEach(() => {
+afterEach(async () => {
+  for (const dispose of hostCleanups.splice(0)) await dispose()
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
   }
@@ -33,7 +48,14 @@ describe('TV-05 structured repair handoff and unified verification service', () 
       snapshotId: 'snap-1',
       expectedSnapshotId: 'snap-1',
       structuredDiagnostics: [
-        { file: 'src/app.ts', line: 42, column: 7, code: 'TS2322', severity: 'error', message: 'Type mismatch' },
+        {
+          file: 'src/app.ts',
+          line: 42,
+          column: 7,
+          code: 'TS2322',
+          severity: 'error',
+          message: 'Type mismatch',
+        },
       ],
       rawLog: 'clipped output without file path...',
     })
@@ -88,7 +110,10 @@ describe('TV-05 structured repair handoff and unified verification service', () 
 
   test('runs end-to-end TV-01..TV-05 candidate verification, ranking, authorized read, projection, and guarded apply', async () => {
     const repo = makeTempDir('openbuff-tv05-repo-')
-    writeFileSync(path.join(repo, 'check.js'), 'const fs = require("node:fs"); process.exit(fs.readFileSync("val.txt","utf8").trim() === "42" ? 0 : 1);\n')
+    writeFileSync(
+      path.join(repo, 'check.js'),
+      'const fs = require("node:fs"); process.exit(fs.readFileSync("val.txt","utf8").trim() === "42" ? 0 : 1);\n',
+    )
     writeFileSync(path.join(repo, 'val.txt'), '41\n')
 
     const registry = createVerificationAdapterRegistry()
@@ -99,8 +124,18 @@ describe('TV-05 structured repair handoff and unified verification service', () 
       supportedOperations: ['rank-candidates'],
       effectClass: 'isolated-local',
       ownsTarget: (rel) => rel.endsWith('.txt') || rel.endsWith('.js'),
-      checkPrerequisites: () => ({ available: true, toolchainVersion: 'bun 1.4.4', missing: [] }),
-      decodeOutput: ({ planId, projectRoot, scope, inputManifestHash, exitCode }) => ({
+      checkPrerequisites: () => ({
+        available: true,
+        toolchainVersion: 'bun 1.4.4',
+        missing: [],
+      }),
+      decodeOutput: ({
+        planId,
+        projectRoot,
+        scope,
+        inputManifestHash,
+        exitCode,
+      }) => ({
         schemaVersion: TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
         resultId: `res-${exitCode}-${Math.random().toString(16).slice(2, 8)}`,
         planId,
@@ -117,18 +152,40 @@ describe('TV-05 structured repair handoff and unified verification service', () 
         payload: {
           kind: 'diagnostics',
           truncated: false,
-          items: exitCode === 0 ? [] : [{ file: 'val.txt', line: 1, severity: 'error', message: 'Expected 42' }],
+          items:
+            exitCode === 0
+              ? []
+              : [
+                  {
+                    file: 'val.txt',
+                    line: 1,
+                    severity: 'error',
+                    message: 'Expected 42',
+                  },
+                ],
         },
         evidenceRefs: [],
       }),
     }
     registry.register(simpleAdapter)
 
+    const native =
+      process.env.OPENBUFF_TEST_QUALIFIED_NATIVE === '1'
+        ? await createQualifiedRealHost({
+            artifact: qualifiedFixtureBinaries.native,
+            bwrap: '/usr/bin/bwrap',
+            projectRoot: repo,
+            runtimePaths: [realpathSync(process.execPath)],
+          })
+        : undefined
+    if (native) hostCleanups.push(native.dispose)
+
     const service = createToolchainVerificationService({
       registry,
       evidenceDir: makeTempDir('openbuff-tv05-ev-'),
       scratchRoot: makeTempDir('openbuff-tv05-scratch-'),
       supportedProfiles: ['native-sandbox'],
+      ...(native ? { qualifiedHost: native.host } : {}),
     })
 
     const run = await service.verifyCandidates({
@@ -152,12 +209,25 @@ describe('TV-05 structured repair handoff and unified verification service', () 
       args: ['check.js'],
       requiredProfile: 'native-sandbox',
       candidates: [
-        { candidateId: 'cand-bad', patches: [{ relativePath: 'val.txt', content: '99\n' }] },
-        { candidateId: 'cand-good', patches: [{ relativePath: 'val.txt', content: '42\n' }] },
+        {
+          candidateId: 'cand-bad',
+          patches: [{ relativePath: 'val.txt', content: '99\n' }],
+        },
+        {
+          candidateId: 'cand-good',
+          patches: [{ relativePath: 'val.txt', content: '42\n' }],
+        },
       ],
     })
 
-    expect(run.ok).toBe(true)
+    if (!native) {
+      expect(run.ok).toBe(false)
+      if (!run.ok) expect(run.reason).toContain('registered native host')
+      expect(readFileSync(path.join(repo, 'val.txt'), 'utf8')).toBe('41\n')
+      return
+    }
+
+    expect(run).toMatchObject({ ok: true })
     if (!run.ok) return
     expect(run.ranking.winner?.candidateId).toBe('cand-good')
     expect(run.ranking.rejected).toHaveLength(1)
@@ -175,7 +245,9 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     })
     expect(readRes.ok).toBe(true)
     if (readRes.ok) {
-      const projection = projectVerificationToWorkspaceSummary(readRes.record.result)
+      const projection = projectVerificationToWorkspaceSummary(
+        readRes.record.result,
+      )
       expect(projection.outcome).toBe('pass')
       expect(projection.needsAttention).toBe(false)
     }

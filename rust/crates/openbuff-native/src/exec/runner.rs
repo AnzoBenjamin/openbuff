@@ -4,6 +4,7 @@ mod native {
     use super::super::{
         control::{self, Channel, Input, NativePlan},
         linux_sandbox,
+        output::{self, HostOutputCapture},
     };
     use std::{
         collections::BTreeSet,
@@ -394,11 +395,20 @@ mod native {
         let mut cpu_us = 0u64;
         let mut rss = 0i64;
         let mut enforced = serde_json::json!([]);
+        let mut output: Option<HostOutputCapture> = None;
         let scope_id = format!("native-scope-{}", process::id());
         let mut final_sent = false;
         let mut report_until = u64::MAX;
         loop {
             let now = control::monotonic_ns();
+            if !final_sent
+                && output
+                    .as_ref()
+                    .is_some_and(|capture| capture.limit_exceeded())
+            {
+                cause.get_or_insert("native tool output retention bound exceeded".into());
+                stop.get_or_insert(now);
+            }
             if entry != "entered" && now >= setup_until {
                 cause.get_or_insert("native setup deadline exhausted".into());
                 stop.get_or_insert(setup_until);
@@ -469,6 +479,7 @@ mod native {
                                         {
                                             return Err("prepare artifact drift".into());
                                         }
+                                        output = output::HostOutputCapture::create(&p)?;
                                         let dir = std::env::temp_dir()
                                             .join(format!(".openbuff-native-{}", process::id()));
                                         fs::create_dir(&dir).map_err(|e| e.to_string())?;
@@ -483,15 +494,23 @@ mod native {
                                         l.set_nonblocking(true).map_err(|e| e.to_string())?;
                                         directory = Some(dir.to_string_lossy().into_owned());
                                         let launched = if p.mode == "full-access" {
-                                            direct(socket.to_str().ok_or("socket path")?, expires)
-                                                .map_err(|e| e.to_string())?
-                                                .spawn()
-                                                .map_err(|e| e.to_string())?
+                                            let mut direct = direct(
+                                                socket.to_str().ok_or("socket path")?,
+                                                expires,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            if let Some(capture) = output.as_mut() {
+                                                capture.attach(&mut direct);
+                                            }
+                                            direct.spawn().map_err(|e| e.to_string())?
                                         } else {
                                             let mut sandbox = linux_sandbox::build(
                                                 &p,
                                                 dir.to_str().ok_or("setup path")?,
                                             )?;
+                                            if let Some(capture) = output.as_mut() {
+                                                capture.attach(&mut sandbox.command);
+                                            }
                                             sandbox.command.spawn().map_err(|e| e.to_string())?
                                         };
                                         child = Some(launched.id() as i32);
@@ -531,7 +550,7 @@ mod native {
                                         stop.get_or_insert(now);
                                     }
                                     _ => {
-                                        return Err("control phase/repeated message refused".into())
+                                        return Err("control phase/repeated message refused".into());
                                     }
                                 }
                                 Ok(())
@@ -1049,6 +1068,13 @@ mod native {
                             }
                             .into(),
                         );
+                    }
+                    if let Some(capture) = output.take() {
+                        for observation in capture.finish(&nonce, &digest, &sha, &scope_id) {
+                            if host.enqueue(&observation).is_err() {
+                                process::exit(125);
+                            }
+                        }
                     }
                     let final_report = serde_json::json!({"type":"final","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"scopeId":scope_id,"waiterPid":waiter.as_ref().map(|v|v.0),"waiterStartTime":waiter.as_ref().map(|v|&v.1),"targetEntry":entry,"targetPid":target.as_ref().map(|v|v.0),"targetLocalPid":target_local,"targetStartTime":target.as_ref().map(|v|&v.1),"pidNamespace":ns,"namespaceDepth":ns_depth,"exitCode":code,"signal":signal,"waitStatusSource":wait_source,"wrapperExitCode":wrapper_code,"wrapperSignal":wrapper_signal,"targetUsage":if genuine.is_some(){target_usage.as_ref()}else{None},"cause":cause,"enforced":enforced,"usage":{"cpuMicros":cpu_us,"maxRssKiB":rss,"scope":"direct-and-adopted-wait4; maxrss is not aggregate tree memory"},"cleanup":{"complete":complete,"scopeTier":if ns.is_some(){"linux-pid-namespace"}else{"direct-child"},"pidNamespace":ns,"namespaceAbsent":ns_absent,"initAbsent":init_absent,"outerChildReaped":child.is_none()||wait_status.is_some(),"reapedPids":reaped,"allChildrenReaped":all_reaped,"reapCount":reap_count,"observationsTruncated":reap_count>reaped.len()||signals.len()>=128,"stopAtNs":stop.map(|s|s.to_string()),"observedAtNs":observed_at.to_string(),"originalExpiryNs":expires.map(|s|s.to_string()),"signals":signals}});
                     if host.enqueue(&final_report).is_err() {

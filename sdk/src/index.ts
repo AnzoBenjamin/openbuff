@@ -5,10 +5,15 @@ import type { TmuxPlaybackApproval } from './tools/tmux-playback'
 
 /** Local host composition only. Does not register a provider/model tool or
  * supply an approval; the caller must explicitly decide on each launch. */
-export function createLocalTmuxPlaybackTool(options: Readonly<{
-  executable: string
-  approve(launch: TmuxPlaybackApproval, signal: AbortSignal): boolean | Promise<boolean>
-}>): CustomToolDefinition {
+export function createLocalTmuxPlaybackTool(
+  options: Readonly<{
+    executable: string
+    approve(
+      launch: TmuxPlaybackApproval,
+      signal: AbortSignal,
+    ): boolean | Promise<boolean>
+  }>,
+): CustomToolDefinition {
   return createOwnedTmuxPlaybackTool(options)
 }
 
@@ -16,7 +21,10 @@ export type * from '@codebuff/common/types/json'
 export type * from '@codebuff/common/types/messages/codebuff-message'
 export type * from '@codebuff/common/types/messages/data-content'
 export type * from '@codebuff/common/types/print-mode'
-export type { ContextPlannerMode, ContextPlanReceipt } from '@codebuff/common/types/context-planner'
+export type {
+  ContextPlannerMode,
+  ContextPlanReceipt,
+} from '@codebuff/common/types/context-planner'
 export type * from '@codebuff/common/types/run-outcome'
 export type {
   TextPart,
@@ -29,23 +37,53 @@ export type {
 export { captureRunDeadline, collectWorkspaceMoves, run } from './run'
 /** @internal Explicit local host composition; never a model or terminal grant. */
 export { createStagedDependencyRunner } from './services/staged-dependency-runner'
-export type { ScopedAuditRequest, ScopedAuditResult } from './services/scoped-audit'
+export type {
+  ScopedAuditRequest,
+  ScopedAuditResult,
+} from './services/scoped-audit'
 export { openLocalWorkspaceJobs } from './services/workspace-jobs'
-export { openWorktreeJobDirectory, worktreeScope } from './services/worktree-job-directory'
-export { connectWorktreeJobsViewer, connectWorktreeJobsOwner } from './services/worktree-jobs-relay'
+export {
+  openWorktreeJobDirectory,
+  worktreeScope,
+} from './services/worktree-job-directory'
+export {
+  connectWorktreeJobsViewer,
+  connectWorktreeJobsOwner,
+} from './services/worktree-jobs-relay'
 export { publishWorkspaceJobs } from './services/worktree-jobs-publisher'
 export { ensureWorkspaceService } from './services/ensure-workspace-service'
-export { openWorkspaceWorkerAuthority, captureWorkspaceWorkerWorktree, workspaceWorkerWorktreeMatches, exactWorkspaceWorkerWorktree } from './services/workspace-worker-authority'
+export {
+  openWorkspaceWorkerAuthority,
+  captureWorkspaceWorkerWorktree,
+  workspaceWorkerWorktreeMatches,
+  exactWorkspaceWorkerWorktree,
+} from './services/workspace-worker-authority'
 export { createWorkspaceWorkerHost } from './services/workspace-worker-host'
 export { readWorkspaceWorkerObservation } from './services/workspace-worker-observation'
-export { readWorkspaceWorkerAllocations, readWorkspaceWorkerAllocationReceipt } from './services/workspace-worker-allocation-observation'
+export {
+  readWorkspaceWorkerAllocations,
+  readWorkspaceWorkerAllocationReceipt,
+} from './services/workspace-worker-allocation-observation'
 export type { WorkspaceWorkerAllocationIntent } from './services/workspace-worker-allocation-observation'
-export type { WorkspaceWorkerObservation, WorkspaceWorkerReadScope } from './services/workspace-worker-observation'
+export type {
+  WorkspaceWorkerObservation,
+  WorkspaceWorkerReadScope,
+} from './services/workspace-worker-observation'
 export type { WorkspaceWorkerProgressEvent } from './services/workspace-worker-progress'
-export type { WorkspaceWorkerLeadDispatchPort, WorkspaceWorkerLeadSource } from './services/workspace-worker-run-policy'
+export type {
+  WorkspaceWorkerLeadDispatchPort,
+  WorkspaceWorkerLeadSource,
+} from './services/workspace-worker-run-policy'
 /** @internal Local interactive operator host only; never part of model or relay dispatch. */
 export { openWorktreeAllocationAuthority } from './services/worktree-allocation-authority'
-export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview, WorkspaceWorkerDelegation, WorkspaceWorkerWait } from './services/workspace-worker-host'
+export type {
+  WorkspaceWorkerHost,
+  WorkspaceWorkerHostOptions,
+  WorkspaceWorkerView,
+  WorkspaceWorkerEditReview,
+  WorkspaceWorkerDelegation,
+  WorkspaceWorkerWait,
+} from './services/workspace-worker-host'
 export type {
   WorkspaceWorkerAuthority,
   WorkspaceWorkerApproval,
@@ -57,19 +95,52 @@ export type {
   WorkspaceWorkerLaunchResult,
   WorkspaceWorkerWorktree,
 } from './services/workspace-worker-authority'
-export type { ApprovedWorkspaceService, WorkspaceServiceLease, EnsureWorkspaceServiceResult } from './services/ensure-workspace-service'
+export type {
+  ApprovedWorkspaceService,
+  WorkspaceServiceLease,
+  EnsureWorkspaceServiceResult,
+} from './services/ensure-workspace-service'
 export type { WorktreeJobsOwnerIdentity } from './services/worktree-jobs-publisher'
-export type { WorktreeJobsEndpoint, WorktreeJobsViewer, WorktreeJobsPublisherPort } from './services/worktree-jobs-relay'
-export type { LocalWorkspaceJobs, WorkspaceJobsSnapshot, WorkspaceJobSummary, WorkspaceJobStop } from './services/workspace-jobs'
+export type {
+  WorktreeJobsEndpoint,
+  WorktreeJobsViewer,
+  WorktreeJobsPublisherPort,
+} from './services/worktree-jobs-relay'
+export type {
+  LocalWorkspaceJobs,
+  WorkspaceJobsSnapshot,
+  WorkspaceJobSummary,
+  WorkspaceJobStop,
+} from './services/workspace-jobs'
 export type * from '@codebuff/common/types/served-jobs'
 export type * from '@codebuff/common/types/worktree-services'
 export type { WorkspaceJobsAuthority } from './serve/workspace-jobs'
-export { createRunSteering, readDetachedWorkers, watchRunSteering } from './run-steering'
-export type { DetachedWorkerActivity, RunSteering, RunSteeringReceipt } from './run-steering'
-export { CoordinationHost, readLegacyLocalInbox } from './services/coordination-session'
-export { connectCoordinationRelay, deriveCoordinationRelayDigest, installCoordinationMailboxes, serveCoordinationRelay } from './services/coordination-relay'
+export {
+  createRunSteering,
+  readDetachedWorkers,
+  watchRunSteering,
+} from './run-steering'
+export type {
+  DetachedWorkerActivity,
+  RunSteering,
+  RunSteeringReceipt,
+} from './run-steering'
+export {
+  CoordinationHost,
+  readLegacyLocalInbox,
+} from './services/coordination-session'
+export {
+  connectCoordinationRelay,
+  deriveCoordinationRelayDigest,
+  installCoordinationMailboxes,
+  serveCoordinationRelay,
+} from './services/coordination-relay'
 export type { RelayCoordinationSession } from './services/coordination-relay'
-export type { CoordinationMailboxTransfer, CoordinationPort, CoordinationSession } from './services/coordination-session'
+export type {
+  CoordinationMailboxTransfer,
+  CoordinationPort,
+  CoordinationSession,
+} from './services/coordination-session'
 export type * from '@codebuff/common/types/agent-coordination'
 export type { WorkspaceAgentJobsAccess } from './services/agent-workspace-jobs'
 export type * from '@codebuff/common/types/coordination-tasks'
@@ -86,9 +157,21 @@ export type {
   RunHostServices,
 } from './host-execution'
 export { createConfiguredDirectHostExecution } from './services/direct-host-execution'
-export { NativeRepositoryWriter, withNativeRepositoryAction } from './services/native-repository-writer'
-export { createEditorLanguageService, createVersionedEditorLanguageAdapter } from './services/editor-language'
-export type { EditorLanguageService, EditorLanguageServiceOptions, EditorLanguageRequest, EditorLanguageReply, EditorLanguageMultiplexer } from './services/editor-language'
+export {
+  NativeRepositoryWriter,
+  withNativeRepositoryAction,
+} from './services/native-repository-writer'
+export {
+  createEditorLanguageService,
+  createVersionedEditorLanguageAdapter,
+} from './services/editor-language'
+export type {
+  EditorLanguageService,
+  EditorLanguageServiceOptions,
+  EditorLanguageRequest,
+  EditorLanguageReply,
+  EditorLanguageMultiplexer,
+} from './services/editor-language'
 export type {
   TerminalTimeoutPolicy,
   TerminalTimeoutResolution,
@@ -410,7 +493,10 @@ export { probeProviderRoute } from './provider-probe'
 export type { ProviderProbeResult } from './provider-probe'
 export { getUserInfoFromApiKey } from './impl/database'
 export * from './credentials'
-export { saveProviderCredential, removeProviderCredential } from './provider-credential-store'
+export {
+  saveProviderCredential,
+  removeProviderCredential,
+} from './provider-credential-store'
 export type { ProviderCredentialBinding } from './provider-credential-store'
 export { loadLocalAgents } from './agents/load-agents'
 export { buildTrustedBundle } from './agents/trusted-bundle-builder'
@@ -432,7 +518,10 @@ export type {
 } from './extensions/manager'
 export type { LoadedExtensionsSettings } from './extensions/load-settings'
 export { formatAvailableSkillsXml } from '@codebuff/common/util/skills'
-export type { LoadSkillsOptions, SkillsRegistrySnapshot } from './skills/load-skills'
+export type {
+  LoadSkillsOptions,
+  SkillsRegistrySnapshot,
+} from './skills/load-skills'
 export type { SkillDefinition, SkillsMap } from '@codebuff/common/types/skill'
 export type {
   LoadedAgents,
@@ -637,6 +726,32 @@ export { migrateRepositoryAuthority } from './services/repository-authority-migr
 export { parseWorktreeValidationContract } from './services/worktree-lane-validation'
 
 export { createEvidenceAuthority } from './services/verification/evidence-authority'
+export {
+  executeQualifiedVerification,
+  createVerifiedNativeExecutionHost,
+  detectHostIsolationProfiles,
+} from './services/verification/qualified-executor'
+export {
+  executeQualifiedWasmVerification,
+  createVerifiedWasmExecutionHost,
+} from './services/verification/qualified-wasm'
+export type { NativeHostExecutionOptions } from './services/verification/qualified-native'
+export type {
+  IsolationProfileKind,
+  QualifiedExecutionCapability,
+  QualifiedExecutionIdentity,
+  QualifiedExecutionOutcome,
+  QualifiedExecutionRefusal,
+  QualifiedExecutionRequest,
+  QualifiedNativeExecutionHost,
+  QualifiedWasmEngine,
+  QualifiedWasmExecutionRequest,
+  QualifiedWasmSelection,
+  QualifiedGuestObservation,
+} from './services/verification/qualified-types'
+export { createCompositeToolRunner } from './services/verification/composite-tool-runner'
+export type { QualifiedCompositeRunnerOptions } from './services/verification/composite-tool-runner'
+export type { ToolchainExecutionContext } from './services/toolchain-execution'
 export { createToolchainVerificationService } from './services/verification/verification-service'
 export {
   createEvidenceDecisionService,
@@ -651,4 +766,7 @@ export type {
   EvidenceKind,
   EvidencePurpose,
 } from '@codebuff/common/types/evidence-graph'
-export type { EvidenceDecision, DeclinedDecision } from '@codebuff/common/util/evidence-reducer'
+export type {
+  EvidenceDecision,
+  DeclinedDecision,
+} from '@codebuff/common/util/evidence-reducer'

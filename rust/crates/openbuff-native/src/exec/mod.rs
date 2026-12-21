@@ -8,6 +8,8 @@ mod landlock_fs;
 #[cfg(target_os = "linux")]
 pub mod linux_sandbox;
 #[cfg(target_os = "linux")]
+pub mod output;
+#[cfg(target_os = "linux")]
 pub mod plan;
 #[cfg(target_os = "linux")]
 mod runner;

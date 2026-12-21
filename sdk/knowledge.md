@@ -1,5 +1,12 @@
 # SDK Package Knowledge
 
+## Qualified execution (TV-02)
+
+- `verification/qualified-executor.ts` and `qualified-types.ts` accept only registered host objects; a profile label cannot select execution. Inputs use bounded, credential-excluding immutable snapshots, a sibling private scratch, content-hashed read-only caches, and host-scoped environment/executable/argv/deadline identities. Incomplete output, drift, unsupported profiles, cancellation, missing enforcement, or uncertain cleanup cannot produce a property pass.
+- `native-exec.ts` keeps ordinary native stdout/stderr unavailable. The qualified opt-in uses its bounded native spooler with separately hashed stream bytes, target wait/cleanup observations, and one-shot owner cancellation through `scopeCancellation`. Cancellation awaits native entry when needed; it does not cut off initialized/proc reconciliation. No aggregate native memory-limit capability is advertised.
+- `qualified-wasm.ts` registers an independent Wasmtime 40.0.0 native executable by digest. The no-WASI core-v1 CLI verifies exact module/input bytes and import signatures before invocation; guest fuel/memory limits, typed JSON outcomes, no-guest-value-as-process-status handling, and native containment are explicit. It never substitutes an ordinary JS WebAssembly instance or an model-supplied engine path.
+- `verification-service.ts` and `composite-tool-runner.ts` expose only explicit host-composed qualified execution. `toolchain-execution.ts` refuses a required native-exec policy on the ordinary Node/spawnSync runner rather than bypassing confinement. Linux x64 has actual child/canary and cache-parity fixtures; current macOS/Windows execution remains explicitly unqualified, and external-preview/attach profiles lack admission. See [documentation](../docs/toolchain-qualified-execution.md).
+
 ## Verification recipes and evidence host (TV-01 and TV-21)
 
 - `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. Real host-qualified native graphs exercise Rust/C, Rust/Wasm, PyO3/Python and schema/client profiles. Tool availability is reported per attempt; descriptor counts are not verified-language counts.
