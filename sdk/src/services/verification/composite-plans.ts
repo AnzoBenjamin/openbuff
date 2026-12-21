@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { VerificationCompositeStep } from '@codebuff/common/types/toolchain-verification'
 
+const EFFECTS = new Set(['artifact-read', 'isolated-local', 'external-preview', 'live-inspection', 'live-mutation'])
+
 export type CompositePlanOrder = Readonly<{
   steps: readonly VerificationCompositeStep[]
   byId: ReadonlyMap<string, VerificationCompositeStep>
@@ -16,9 +18,33 @@ function safePart(value: string | undefined, label: string): string {
 }
 
 function safeSlot(value: string): string {
-  const normalized = value.replace(/\\/g, '/')
-  if (!ID.test(normalized)) throw new Error('Invalid artifact slot, output key, or adapter ID.')
-  return normalized
+  const part = safePart(value, 'artifact slot or output key')
+  if (part.endsWith('.') || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)) {
+    throw new Error('Artifact paths may not use aliased or reserved names.')
+  }
+  return part
+}
+
+function text(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && !/[\u0000-\u001f\u007f]/.test(value)
+}
+
+function frozenStep(step: VerificationCompositeStep): VerificationCompositeStep {
+  return Object.freeze({
+    stepId: step.stepId, adapterId: step.adapterId, targetRoot: step.targetRoot,
+    ...(step.producerRevision !== undefined ? { producerRevision: step.producerRevision } : {}),
+    ...(step.dependsOnStepIds !== undefined ? { dependsOnStepIds: Object.freeze([...step.dependsOnStepIds]) } : {}),
+    ...(step.inputBindings !== undefined ? { inputBindings: Object.freeze(step.inputBindings.map((binding) => Object.freeze({
+      slot: binding.slot, producerStepId: binding.producerStepId, outputKey: binding.outputKey, format: binding.format,
+    }))) } : {}),
+    ...(step.outputs !== undefined ? { outputs: Object.freeze(step.outputs.map((output) => Object.freeze({
+      outputKey: output.outputKey, format: output.format,
+      ...(output.schemaId !== undefined ? { schemaId: output.schemaId } : {}),
+      ...(output.required !== undefined ? { required: output.required } : {}),
+    }))) } : {}),
+    ...(step.expectedConsumerStepIds !== undefined ? { expectedConsumerStepIds: Object.freeze([...step.expectedConsumerStepIds]) } : {}),
+    ...(step.permittedEffects !== undefined ? { permittedEffects: Object.freeze([...step.permittedEffects]) } : {}),
+  })
 }
 
 function sortedEdges(steps: readonly VerificationCompositeStep[]): Map<string, readonly string[]> {
@@ -32,7 +58,10 @@ function sortedEdges(steps: readonly VerificationCompositeStep[]): Map<string, r
 
 function canonical(step: VerificationCompositeStep) {
   return {
-    ...step,
+    stepId: step.stepId,
+    adapterId: step.adapterId,
+    targetRoot: step.targetRoot,
+    producerRevision: step.producerRevision,
     dependsOnStepIds: [...(step.dependsOnStepIds ?? [])].sort(),
     inputBindings: [...(step.inputBindings ?? [])].sort((a, b) => a.slot.localeCompare(b.slot)),
     outputs: [...(step.outputs ?? [])].sort((a, b) => a.outputKey.localeCompare(b.outputKey)),
@@ -51,6 +80,7 @@ export function validateCompositeVerificationSteps(input: {
   try {
     const byId = new Map<string, VerificationCompositeStep>()
     const outputs = new Map<string, string>()
+    const stepPaths = new Set<string>()
     const maxNodes = input.maxNodes ?? 64
     const maxFanout = input.maxFanout ?? 32
     if (!Number.isSafeInteger(maxNodes) || maxNodes <= 0 || !Number.isSafeInteger(maxFanout) || maxFanout <= 0) {
@@ -58,26 +88,33 @@ export function validateCompositeVerificationSteps(input: {
     }
     if (input.steps.length === 0 || input.steps.length > maxNodes) return { ok: false, reason: `Composite graph must contain between 1 and ${maxNodes} nodes.` }
     let edgeCount = 0
-    for (const step of input.steps) {
-      safePart(step.stepId, 'verification step ID')
+    const steps = input.steps.map((step) => {
+      for (const field of ['dependsOnStepIds', 'inputBindings', 'outputs', 'expectedConsumerStepIds', 'permittedEffects'] as const) {
+        if (step[field] !== undefined && !Array.isArray(step[field])) throw new Error(`Invalid composite ${field}.`)
+      }
+      return frozenStep(step)
+    })
+    for (const step of steps) {
+      const stepPath = safeSlot(step.stepId).toLowerCase()
       safePart(step.adapterId, 'verification adapter ID')
-      if (byId.has(step.stepId)) return { ok: false, reason: `Duplicate verification step "${step.stepId}".` }
-      if (typeof input.adapterVersions[step.adapterId] !== 'string' || !input.adapterVersions[step.adapterId]) {
+      if (stepPaths.has(stepPath)) return { ok: false, reason: `Duplicate or aliased verification step "${step.stepId}".` }
+      stepPaths.add(stepPath)
+      if (!Object.hasOwn(input.adapterVersions, step.adapterId) || !text(input.adapterVersions[step.adapterId])) {
         return { ok: false, reason: `No registered adapter version is available for "${step.adapterId}".` }
       }
-      if (step.producerRevision !== undefined && !safePart(step.producerRevision, 'producer revision')) {
-        return { ok: false, reason: `Invalid producer revision for "${step.stepId}".` }
-      }
-      if (!step.targetRoot || /[\u0000-\u001f\u007f]/.test(step.targetRoot)) {
-        return { ok: false, reason: `Invalid target root for "${step.stepId}".` }
+      if (step.producerRevision !== undefined) safePart(step.producerRevision, 'producer revision')
+      if (!text(step.targetRoot)) return { ok: false, reason: `Invalid target root for "${step.stepId}".` }
+      if (step.permittedEffects?.some((effect) => !EFFECTS.has(effect))) {
+        return { ok: false, reason: `Invalid permitted effect for "${step.stepId}".` }
       }
       if (!step.outputs || step.outputs.length === 0) {
         return { ok: false, reason: `Verification step "${step.stepId}" declares no typed artifact output.` }
       }
       const localOutputs = new Set<string>()
       for (const output of step.outputs) {
-        const key = safeSlot(output.outputKey)
-        if (!output.format || typeof output.schemaId === 'string' && !output.schemaId.trim()) {
+        const key = safeSlot(output.outputKey).toLowerCase()
+        if (!text(output.format) || (output.schemaId !== undefined && !text(output.schemaId)) ||
+          (output.required !== undefined && typeof output.required !== 'boolean')) {
           return { ok: false, reason: `Invalid output format or schema for "${key}".` }
         }
         if (localOutputs.has(key)) return { ok: false, reason: `Duplicate output "${key}" for "${step.stepId}".` }
@@ -89,15 +126,18 @@ export function validateCompositeVerificationSteps(input: {
       byId.set(step.stepId, step)
     }
 
-    for (const step of input.steps) {
+    for (const step of steps) {
       const bindings = step.inputBindings ?? []
       const slots = new Set<string>()
-      const dependencies = new Set<string>(step.dependsOnStepIds ?? [])
-      if (dependencies.has(step.stepId)) return { ok: false, reason: `Step "${step.stepId}" depends on itself.` }
+      const dependencies = new Set(step.dependsOnStepIds ?? [])
+      if (dependencies.size !== (step.dependsOnStepIds?.length ?? 0) || dependencies.has(step.stepId)) {
+        return { ok: false, reason: `Step "${step.stepId}" has duplicate dependencies or depends on itself.` }
+      }
+      const boundDependencies = new Set<string>()
       for (const binding of bindings) {
-        if (slots.has(binding.slot)) return { ok: false, reason: `Duplicate input slot "${binding.slot}" for "${step.stepId}".` }
-        slots.add(binding.slot)
-        safeSlot(binding.slot)
+        const slot = safeSlot(binding.slot).toLowerCase()
+        if (slots.has(slot)) return { ok: false, reason: `Duplicate or aliased input slot "${binding.slot}" for "${step.stepId}".` }
+        slots.add(slot)
         const producer = byId.get(binding.producerStepId)
         if (!producer) return { ok: false, reason: `Artifact "${binding.slot}" references unknown producer "${binding.producerStepId}".` }
         if (!dependencies.has(binding.producerStepId)) {
@@ -108,10 +148,13 @@ export function validateCompositeVerificationSteps(input: {
           return { ok: false, reason: `Artifact "${binding.slot}" has an incompatible declared format for "${binding.producerStepId}/${binding.outputKey}".` }
         }
         if (binding.producerStepId === step.stepId) return { ok: false, reason: `Step "${step.stepId}" consumes its own artifact "${binding.slot}".` }
-        dependencies.add(binding.producerStepId)
+        boundDependencies.add(binding.producerStepId)
         edgeCount++
       }
       const requiredConsumers = step.expectedConsumerStepIds ?? []
+      if (new Set(requiredConsumers).size !== requiredConsumers.length) {
+        return { ok: false, reason: `Step "${step.stepId}" has duplicate expected consumers.` }
+      }
       for (const consumerId of requiredConsumers) {
         const consumer = byId.get(consumerId)
         if (!consumer) return { ok: false, reason: `Step "${step.stepId}" expects unknown consumer "${consumerId}".` }
@@ -124,6 +167,7 @@ export function validateCompositeVerificationSteps(input: {
       for (const dependent of step.dependsOnStepIds ?? []) {
         const producer = byId.get(dependent)
         if (!producer) return { ok: false, reason: `Step "${step.stepId}" depends on unknown step "${dependent}".` }
+        if (!boundDependencies.has(dependent)) edgeCount++
       }
     }
     if (edgeCount > maxFanout) return { ok: false, reason: `Composite graph fan-out ${edgeCount} exceeds its ${maxFanout} budget.` }
@@ -140,13 +184,14 @@ export function validateCompositeVerificationSteps(input: {
       visited.add(stepId)
       ordered.push(byId.get(stepId)!)
     }
-    for (const step of input.steps) visit(step.stepId)
-    const edges = sortedEdges(input.steps)
-    const identityInput = ordered.map(canonical)
+    for (const step of steps) visit(step.stepId)
+    const edges = sortedEdges(steps)
+    const identityInput = [...steps].sort((a, b) => a.stepId.localeCompare(b.stepId)).map(canonical)
+    const usedAdapters = [...new Set(identityInput.map((step) => step.adapterId))].sort()
     const recipeId = createHash('sha256').update(JSON.stringify({
       schemaVersion: 1,
       steps: identityInput,
-      adapterVersions: Object.fromEntries(Object.entries(input.adapterVersions).sort(([left], [right]) => left.localeCompare(right))),
+      adapterVersions: usedAdapters.map((id) => [id, input.adapterVersions[id]]),
     })).digest('hex')
     return { ok: true, value: Object.freeze({ steps: Object.freeze(ordered), byId, edges, recipeId }) }
   } catch (error) {

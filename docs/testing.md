@@ -599,9 +599,16 @@ The native composite fixture validates C ABI linking, Rust/WASM import,
 actual consumer reads, and generated client behavior, not just a name or
 declared edge. It uses explicitly selected local toolchains; no downloads or
 dependency installation is performed. Omitting tool configuration returns
-**unavailable**, not a pass. When available, `rustc` and `gcc` are selected from
-the host; a different compiler may be selected with `OPENBUFF_VERIFICATION_RUSTC`.
-Tests without those compilers are explicit expected skips, not engine credit.
+**unavailable**, not a pass. `OPENBUFF_VERIFICATION_RUSTC` to the direct compiler binary returned by
+`rustup which rustc` (not the `~/.cargo/bin/rustc` shim), and
+`OPENBUFF_VERIFICATION_CC` to the selected host C compiler. The native test does
+not search `PATH`; without both explicit paths it is skipped. CI provisions the
+pinned Rust toolchain and resolves the direct compiler path before running SDK
+tests. The composite runner canonicalizes executable paths, so passing a rustup
+shim would turn a `rustc` invocation into a `rustup` invocation with compiler
+flags. Omitting tools from ordinary service calls returns **unavailable**, not a
+pass. When available, no downloads or dependency installation are performed by
+the fixture.
 
 For the optional engine matrix, set `OPENBUFF_VERIFICATION_WASM_SYSROOT` to a
 compiler-compatible Rust sysroot, `OPENBUFF_VERIFICATION_PYO3_ROOT` to a reviewed

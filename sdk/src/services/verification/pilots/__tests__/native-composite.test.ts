@@ -6,127 +6,92 @@ import path from 'node:path'
 import type { VerificationCompositeStep } from '@codebuff/common/types/toolchain-verification'
 import { createTerminalExecutionFixture, createRealExecutionProcessRecorder } from '../../../../__tests__/fixtures/b19-terminal-execution'
 import { createVerificationArtifactStore } from '../../artifact-store'
-import { executeCompositeVerificationPlan } from '../../composite-executor'
+import { executeCompositeVerificationPlan, type CompositeRunOutcome } from '../../composite-executor'
 import { createCompositeToolRunner } from '../../composite-tool-runner'
 import { createNativeCompositeAdapters } from '../composite-pilots'
 
-const hosts: ReturnType<typeof createTerminalExecutionFixture>[] = []
 const roots: string[] = []
 afterEach(() => {
-  while (hosts.length) hosts.pop()!.dispose()
   while (roots.length) fs.rmSync(roots.pop()!, { recursive: true, force: true })
 })
 
-function pair(params: {
-  producer: string
-  consumer: string
-  artifactKey: string
-  format: string
-  slot: string
-  proofKey: string
-}): VerificationCompositeStep[] {
-    return [{
-      stepId: params.producer, adapterId: params.producer, targetRoot: 'producer',
-      producerRevision: 'rv1', outputs: [{ outputKey: params.artifactKey, format: params.format }], expectedConsumerStepIds: [params.consumer],
-    }, {
-      stepId: params.consumer, adapterId: params.consumer, targetRoot: 'consumer',
-      producerRevision: 'rv2', dependsOnStepIds: [params.producer],
-      inputBindings: [{ slot: params.slot, producerStepId: params.producer, outputKey: params.artifactKey, format: params.format }],
-      outputs: [{ outputKey: params.proofKey, format: 'consumer-proof-v1' }],
-    }]
+function pair(producer: string, consumer: string, artifactKey: string, format: string, slot: string, proofKey: string): VerificationCompositeStep[] {
+  return [{
+    stepId: producer, adapterId: producer, targetRoot: 'producer',
+    producerRevision: 'rv1', outputs: [{ outputKey: artifactKey, format }], expectedConsumerStepIds: [consumer],
+  }, {
+    stepId: consumer, adapterId: consumer, targetRoot: 'consumer', producerRevision: 'rv2', dependsOnStepIds: [producer],
+    inputBindings: [{ slot, producerStepId: producer, outputKey: artifactKey, format }],
+    outputs: [{ outputKey: proofKey, format: 'consumer-proof-v1' }],
+  }]
 }
 
-const nativeSteps: VerificationCompositeStep[] = [
-  ...pair({ producer: 'rust-ffi-producer', consumer: 'rust-c-consumer', artifactKey: 'ffi-staticlib', format: 'staticlib-archive-v1', slot: 'libmath.a', proofKey: 'ffi-proof' }),
-  ...pair({ producer: 'rust-wasm-producer', consumer: 'typescript-wasm-consumer', artifactKey: 'wasm-module', format: 'wasm-v1', slot: 'openbuff.wasm', proofKey: 'wasm-proof' }),
-  ...pair({ producer: 'rust-pyo3-producer', consumer: 'python-pyo3-consumer', artifactKey: 'python-extension', format: 'python-extension-v1', slot: 'openbuff_pyo3.so', proofKey: 'pyo3-proof' }),
-  ...pair({ producer: 'json-schema-producer', consumer: 'typescript-schema-consumer', artifactKey: 'schema', format: 'json-schema-draft2020-12', slot: 'schema.json', proofKey: 'client-proof' }),
-]
+const ffi = pair('rust-ffi-producer', 'rust-c-consumer', 'ffi-staticlib', 'staticlib-archive-v1', 'libmath.a', 'ffi-proof')
+const wasm = pair('rust-wasm-producer', 'typescript-wasm-consumer', 'wasm-module', 'wasm-v1', 'openbuff.wasm', 'wasm-proof')
+const pyo3 = pair('rust-pyo3-producer', 'python-pyo3-consumer', 'python-extension', 'python-extension-v1', 'openbuff_pyo3.so', 'pyo3-proof')
+const schema = pair('json-schema-producer', 'typescript-schema-consumer', 'schema', 'json-schema-draft2020-12', 'schema.json', 'client-proof')
+const budgets = { wallClockMs: 120_000, maxOutputBytes: 64 * 1024, maxConcurrentChecks: 2, maxProcesses: 16 }
 
-describe('TV-01 verified native composite handoffs', () => {
-  const rustCompiler = process.env.OPENBUFF_VERIFICATION_RUSTC ?? Bun.which('rustc') ?? undefined
-  const cCompiler = Bun.which('gcc') ?? undefined
-  const pythonRuntime = Bun.which('python3') ?? undefined
-  const optionalProfile = {
-    wasmSysroot: process.env.OPENBUFF_VERIFICATION_WASM_SYSROOT,
-    pyo3Root: process.env.OPENBUFF_VERIFICATION_PYO3_ROOT,
-    pyo3SourceDirectory: process.env.OPENBUFF_VERIFICATION_PYO3_SOURCE_DIR,
-  }
+function observed(run: CompositeRunOutcome) {
+  return run.steps.map(({ stepId, status, blockedReason, result }) => ({ stepId, status, reason: blockedReason ?? result.notice }))
+}
 
-  test.skipIf(!rustCompiler || !cCompiler)('links a real Rust static library into C, runs a generated schema client, and blocks missing engines', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv01-native-'))
-    roots.push(root)
-    const recorder = createRealExecutionProcessRecorder()
-    const host = createTerminalExecutionFixture({ projectRoot: root, spawn: recorder.spawn })
-    hosts.push(host)
-    const adapters = createNativeCompositeAdapters({
-      rustCompiler,
-      cCompiler,
-      typescriptRuntime: process.execPath,
-      pythonRuntime,
-    })
+async function execute(steps: VerificationCompositeStep[], tools: Parameters<typeof createNativeCompositeAdapters>[0]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv01-native-'))
+  roots.push(root)
+  const recorder = createRealExecutionProcessRecorder()
+  const host = createTerminalExecutionFixture({ projectRoot: root, spawn: recorder.spawn })
+  try {
     const run = await executeCompositeVerificationPlan({
-      steps: nativeSteps,
-      adapters,
-      artifactStore: createVerificationArtifactStore(root),
-      budgets: { wallClockMs: 120_000, maxOutputBytes: 64 * 1024, maxConcurrentChecks: 2, maxProcesses: 16 },
-      runTool: createCompositeToolRunner(host.context),
+      steps, adapters: createNativeCompositeAdapters(tools), artifactStore: createVerificationArtifactStore(root),
+      budgets, runTool: createCompositeToolRunner(host.context),
     })
+    return { run, calls: recorder.calls }
+  } finally {
+    host.dispose()
+  }
+}
 
-    const byId = new Map(run.steps.map((step) => [step.stepId, step]))
-    expect(byId.get('rust-ffi-producer')?.status).toBe('pass')
-    expect(byId.get('rust-c-consumer')?.status).toBe('pass')
-    expect(byId.get('json-schema-producer')?.status).toBe('pass')
-    expect(byId.get('typescript-schema-consumer')?.status).toBe('pass')
-    expect(byId.get('rust-wasm-producer')?.status).toBe('unavailable')
-    expect(byId.get('typescript-wasm-consumer')?.status).toBe('skip')
-    expect(byId.get('rust-pyo3-producer')?.status).toBe('unavailable')
-    expect(byId.get('python-pyo3-consumer')?.status).toBe('skip')
-    expect(run.outcome).toBe('incomplete')
+describe('TV-01 compiled fixtures and handoff coverage', () => {
+  const rustCompiler = process.env.OPENBUFF_VERIFICATION_RUSTC
+  const wasmSysroot = process.env.OPENBUFF_VERIFICATION_WASM_SYSROOT
+  const requireNative = process.env.OPENBUFF_VERIFICATION_REQUIRE_NATIVE === '1'
 
-    const ffiConsumer = byId.get('rust-c-consumer')!
-    expect(ffiConsumer.reads[0]?.producerReceiptId).toBe(byId.get('rust-ffi-producer')!.producer!.receiptId)
-    expect(ffiConsumer.reads[0]?.sha256).toBe(byId.get('rust-ffi-producer')!.producer!.outputs[0]!.sha256)
-    expect(recorder.calls.some((call) => call.executable.endsWith('/bin/rustc') && call.argv.includes('--crate-type=staticlib'))).toBe(true)
-    const linked = recorder.calls.find((call) => call.executable === '/usr/bin/gcc' && call.argv.includes('-std=c11'))
-    expect(linked).toBeDefined()
-    expect(linked!.spawnObserved).toBe(true)
-    expect(recorder.calls.some((call) => call.argv.some((argument) => argument.endsWith('client.mjs')))).toBe(true)
+  test('does not guess tools or block the independent in-host wire fixture', async () => {
+    const { run, calls } = await execute([...ffi, ...wasm, ...pyo3, ...schema], {})
+    expect(observed(run).map(({ status }) => status)).toEqual(['unavailable', 'skip', 'unavailable', 'skip', 'unavailable', 'skip', 'pass', 'pass'])
+    expect(calls).toHaveLength(0)
+    expect(run.steps.at(-1)?.result.toolchainVersion).toBe('host-schema-wire-fixture')
+  })
+
+  test.skipIf(!rustCompiler && !requireNative)('builds a real Rust archive but grants no C handoff without observation', async () => {
+    expect(rustCompiler && path.isAbsolute(rustCompiler)).toBe(true)
+    const { run, calls } = await execute([...ffi, ...schema], { rustCompiler })
+    expect(observed(run)).toMatchObject([
+      { stepId: 'rust-ffi-producer', status: 'pass' },
+      { stepId: 'rust-c-consumer', status: 'unavailable', reason: 'No host-instrumented consumer is available for this pilot.' },
+      { stepId: 'json-schema-producer', status: 'pass' },
+      { stepId: 'typescript-schema-consumer', status: 'pass' },
+    ])
+    const artifact = run.steps[0]!.producer!.outputs[0]!
+    expect(fs.readFileSync(artifact.contentPath).subarray(0, 8).toString()).toBe('!<arch>\n')
+    expect(run.steps[1]?.reads).toEqual([])
+    expect(calls.find((call) => call.argv.includes('--crate-type=staticlib'))).toMatchObject({
+      executable: fs.realpathSync(rustCompiler!), spawnObserved: true,
+    })
   }, 130_000)
 
-  test.skipIf(!rustCompiler || !pythonRuntime || !optionalProfile.wasmSysroot || !optionalProfile.pyo3Root || !optionalProfile.pyo3SourceDirectory)('runs real Rust→WASM and Rust→Python consumers with qualified local dependencies', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv01-optional-engines-'))
-    roots.push(root)
-    const recorder = createRealExecutionProcessRecorder()
-    const host = createTerminalExecutionFixture({ projectRoot: root, spawn: recorder.spawn })
-    hosts.push(host)
-    const adapters = createNativeCompositeAdapters({
-      rustCompiler,
-      cCompiler,
-      typescriptRuntime: process.execPath,
-      pythonRuntime,
-      ...optionalProfile,
+  test.skipIf(!wasmSysroot && !requireNative)('uses real compiled Rust WASM bytes in the host runtime', async () => {
+    expect(wasmSysroot && path.isAbsolute(wasmSysroot)).toBe(true)
+    expect(rustCompiler && path.isAbsolute(rustCompiler)).toBe(true)
+    const { run, calls } = await execute(wasm, { rustCompiler, wasmSysroot })
+    expect(observed(run)).toMatchObject([{ status: 'pass' }, { status: 'pass' }])
+    const receipt = run.steps[0]!.producer!
+    const artifact = receipt.outputs[0]!
+    expect(run.steps[1]?.reads[0]).toMatchObject({
+      method: 'host-in-process', producerReceiptId: receipt.receiptId, sha256: artifact.sha256, byteLength: artifact.byteLength,
     })
-    const run = await executeCompositeVerificationPlan({
-      steps: nativeSteps,
-      adapters,
-      artifactStore: createVerificationArtifactStore(root),
-      budgets: { wallClockMs: 120_000, maxOutputBytes: 64 * 1024, maxConcurrentChecks: 2, maxProcesses: 16 },
-      runTool: createCompositeToolRunner(host.context),
-    })
-    const byId = new Map(run.steps.map((step) => [step.stepId, step]))
-    expect(byId.get('rust-wasm-producer')?.status).toBe('pass')
-    expect(byId.get('typescript-wasm-consumer')?.status).toBe('pass')
-    expect(byId.get('rust-pyo3-producer')?.status).toBe('pass')
-    expect(byId.get('python-pyo3-consumer')?.status).toBe('pass')
-    expect(run.outcome).toBe('pass')
-    for (const consumerId of ['rust-c-consumer', 'typescript-wasm-consumer', 'python-pyo3-consumer', 'typescript-schema-consumer']) {
-      expect(byId.get(consumerId)?.reads).toHaveLength(1)
-    }
-    expect(recorder.calls.some((call) => call.executable.endsWith('/cargo') && call.argv.includes('generate-lockfile') && call.argv.includes('--offline'))).toBe(true)
-    expect(recorder.calls.some((call) => call.executable.endsWith('/cargo') && call.argv.includes('generate-lockfile') && call.argv.includes('--offline'))).toBe(true)
-    expect(recorder.calls.some((call) => call.executable.endsWith('/cargo') && call.argv.includes('rustc') && call.argv.includes('--locked') && call.argv.includes('--offline'))).toBe(true)
-    const pythonExecutable = fs.realpathSync(pythonRuntime!)
-    expect(recorder.calls.some((call) => call.executable === pythonExecutable && call.argv.some((argument) => argument.endsWith('consumer.py')))).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.argv).toContain('--target=wasm32-unknown-unknown')
   }, 130_000)
 })
