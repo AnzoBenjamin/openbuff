@@ -1229,7 +1229,9 @@ describe('runFileChangeHooks', () => {
           diagnostics: [{ file: 'src/lib.rs' }],
           ...(validationRoot ? { validationRoot } : {}),
         })
-        expect(hook?.diagnostics?.[0]?.pathProvenance).toBeUndefined()
+        const diagnostics = hook?.diagnostics
+        expect(Array.isArray(diagnostics) && diagnostics.length === 1).toBe(true)
+        if (Array.isArray(diagnostics)) expect(diagnostics[0]?.pathProvenance).toBeUndefined()
         expect(paramsList).toHaveLength(1)
       })
     },
