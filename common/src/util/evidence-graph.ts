@@ -615,6 +615,19 @@ function validateRecord(
     }
     if (record.data.runtime) {
       const cases = record.data.runtime.cases
+      const coverageObserved = new Set(record.data.coverage.observed)
+      const executed = new Set(cases.executed)
+      const skipped = new Set(cases.skipped)
+      if (
+        coverageObserved.size !== executed.size ||
+        cases.executed.some((id) => !coverageObserved.has(id))
+      ) {
+        issue(
+          issues,
+          'runtime-coverage-mismatch',
+          `${record.id} must observe exactly the cases that executed.`,
+        )
+      }
       const declared = (values: readonly string[]) =>
         values.every((value) => record.data.coverage.required.includes(value))
       if (
@@ -653,11 +666,14 @@ function validateRecord(
           `${record.id} contains a skip without an explicit scoped exclusion.`,
         )
       }
-      if (cases.skipped.some((id) => cases.executed.includes(id))) {
+      if (
+        cases.skipped.some((id) => executed.has(id)) ||
+        cases.discarded.some((id) => executed.has(id) || skipped.has(id))
+      ) {
         issue(
           issues,
           'duplicate-case-classification',
-          `${record.id} counts a case as both executed and skipped.`,
+          `${record.id} classifies a case as more than one of executed, skipped or discarded.`,
         )
       }
       if (

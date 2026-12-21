@@ -6,7 +6,10 @@ import type {
 } from '@codebuff/common/types/evidence-graph'
 import { reduceEvidenceDecision } from '@codebuff/common/util/evidence-reducer'
 import { createEvidenceAuthority } from '../evidence-authority'
-import { createEvidenceDecisionFixture } from './fixtures/evidence-graph'
+import {
+  createEvidenceDecisionFixture,
+  createUnvalidatedRuntimeFixture,
+} from './fixtures/evidence-graph'
 
 function mutableGraph<T>(value: T): MutableGraph<T> {
   return JSON.parse(JSON.stringify(value)) as MutableGraph<T>
@@ -83,6 +86,68 @@ describe('TV-21 canonical eligibility reducer', () => {
     )
     expect(result.node?.data.eligibility).toBe('ineligible')
     expect(result.node?.data.reasons).toContain('zero-cases')
+  })
+
+  test('observed and executed cases can be listed in different orders', () => {
+    const result = decide(
+      createEvidenceDecisionFixture('runtime', {
+        requiredCases: ['case-1', 'case-2'],
+        runtimeCases: { executed: ['case-2', 'case-1'] },
+      }),
+    )
+    expect(result.node?.data.eligibility).toBe('admissible')
+  })
+
+  test.each([
+    [
+      'full coverage with one executed case missing',
+      {
+        requiredCases: ['case-1', 'case-2'],
+        runtimeCases: { executed: ['case-1'] },
+      },
+      'runtime-coverage-mismatch',
+    ],
+    [
+      'equal counts with different observed and executed IDs',
+      {
+        skippedCases: ['platform-case'],
+        runtimeCases: { executed: ['platform-case'], skipped: [] },
+      },
+      'runtime-coverage-mismatch',
+    ],
+    [
+      'an executed case absent from observed coverage',
+      {
+        skippedCases: ['platform-case'],
+        runtimeCases: { executed: ['case-1', 'platform-case'], skipped: [] },
+      },
+      'runtime-coverage-mismatch',
+    ],
+    [
+      'a case both executed and discarded',
+      { runtimeCases: { discarded: ['case-1'] } },
+      'duplicate-case-classification',
+    ],
+    [
+      'a case both skipped and discarded',
+      {
+        skippedCases: ['platform-case'],
+        runtimeCases: { discarded: ['platform-case'] },
+      },
+      'duplicate-case-classification',
+    ],
+  ] as const)('rejects runtime evidence reporting %s', (_label, options, reason) => {
+    const result = reduceEvidenceDecision({
+      ...createUnvalidatedRuntimeFixture(options),
+      purpose: 'verify',
+      evaluatedAtMs: 100,
+    })
+    expect(result).toMatchObject({
+      node: undefined,
+      eligibility: 'ineligible',
+      propertyVerdict: 'inconclusive',
+      reasons: [{ code: reason }],
+    })
   })
 
   test('detected failures do not become a failed engine run, but still force an inconclusive claim', () => {
