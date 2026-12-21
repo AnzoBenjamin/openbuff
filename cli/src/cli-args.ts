@@ -1,4 +1,6 @@
 import { Command, InvalidArgumentError, Option } from 'commander'
+import { VERIFICATION_TARGET_LIST } from '@codebuff/common/util/verification-targets'
+import type { VerifyDiscoverArgs } from './commands/verify-discover-command'
 import { parseExtArgs } from './commands/ext-command-args'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
@@ -91,6 +93,7 @@ export type ParsedArgs = {
     json: boolean
   }
   /** Operator-selected check; there is no provider or renderer on this path. */
+  verifyDiscover?: VerifyDiscoverArgs
   reviewRuntime?: { cwd?: string; command: string; timeoutSeconds: number; expectedSnapshotId?: string }
   /**
    * Populated ONLY when the `dash` subcommand ran (undefined otherwise).
@@ -137,6 +140,7 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.ext &&
     !args.run &&
     !args.reviewRuntime &&
+    !args.verifyDiscover &&
     !args.replay &&
     !args.dash
   )
@@ -162,7 +166,7 @@ export function getCliUserArgs(argv: string[]): string[] {
 
 /** Early diagnostic routing must agree with the parser before SDK imports run. */
 export function isNonRendererCommandArgv(argv: string[]): boolean {
-  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'ext', 'replay', 'dash', 'jobs', 'service', 'workspace-session'].includes(
+  return ['init', 'provider', 'run', 'review-runtime', 'verify', 'serve', 'mcp', 'ext', 'replay', 'dash', 'jobs', 'service', 'workspace-session'].includes(
     getCliUserArgs(argv)[0],
   )
 }
@@ -400,6 +404,29 @@ export function parseCliArgs(
       trustProjectAgents: false,
       mcp: { mutations: mcpProgram.opts().mutations === true },
     }
+  }
+
+  if (userArgs[0] === 'verify') {
+    const program = new Command().name('openbuff verify')
+      .description('Discover verification targets without executing project commands')
+      .allowExcessArguments(false)
+    if (options.exitOverride) program.exitOverride()
+    let verifyDiscover: VerifyDiscoverArgs | undefined
+    program.command('discover')
+      .description('Inspect a target’s registered owner and toolchain requirements')
+      .argument('<relative-path>')
+      .addOption(new Option('--operation <operation>', 'Registered target operation')
+        .choices([...new Set(VERIFICATION_TARGET_LIST.flatMap(target => target.operations))].sort()).makeOptionMandatory())
+      .option('--cwd <root>', 'Project root (default: current directory)')
+      .option('--json', 'Print one structured discovery result')
+      .allowExcessArguments(false)
+      .action((targetPath: string, opts: { operation: VerifyDiscoverArgs['operation']; cwd?: string; json?: boolean }) => {
+        if (opts.cwd !== undefined && (!opts.cwd.trim() || opts.cwd.includes('\0'))) program.error('--cwd requires a non-empty project root.')
+        verifyDiscover = { targetPath, operation: opts.operation, cwd: opts.cwd, json: opts.json === true }
+      })
+    program.parse([argv[0], argv[1], ...userArgs.slice(1)])
+    if (!verifyDiscover) program.error('Expected `verify discover <relative-path> --operation <operation>`.')
+    return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyDiscover }
   }
 
   if (userArgs[0] === 'review-runtime') {
@@ -804,7 +831,7 @@ export function parseCliArgs(
     )
     .addHelpText(
       'after',
-      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  workspace-session    Persistent local and SSH workspaces: openbuff workspace-session --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
+      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  verify               Discover verification targets: openbuff verify discover --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  workspace-session    Persistent local and SSH workspaces: openbuff workspace-session --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
     )
     .helpOption('-h, --help', 'Show this help message')
     .argument('[prompt...]', 'Initial prompt to send to the agent')

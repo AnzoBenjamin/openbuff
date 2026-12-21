@@ -52,6 +52,24 @@ describe('dynamic review CLI admission', () => {
   })
 })
 
+describe('model-free verification discovery', () => {
+  test('dispatches the registered discovery operation without invoking the renderer', () => {
+    const argv = ['verify', 'discover', 'src/lib.rs', '--operation', 'build', '--json']
+    const args = parse(argv)
+    expect(args.verifyDiscover).toMatchObject({ targetPath: 'src/lib.rs', operation: 'build', json: true })
+    expect(isRendererCommand(args)).toBe(false)
+    expect(isNonRendererCommandArgv(['node', 'openbuff', ...argv])).toBe(true)
+  })
+
+  test.each([
+    { argv: ['verify', 'discover', 'src/lib.rs'] },
+    { argv: ['verify', 'discover', 'src/lib.rs', '--operation', 'execute'] },
+    { argv: ['verify', 'discover', 'src/lib.rs', '--operation', 'build', '--command', 'cargo check'] },
+  ])('refuses an invalid or effectful invocation ($argv)', ({ argv }) => {
+    expect(() => parse([...argv])).toThrow()
+  })
+})
+
 describe('production CLI argument parser', () => {
   test.each(['balanced', 'strict', 'allow-all'])(
     'accepts --approval-mode %s for TUI, headless, and server invocations',

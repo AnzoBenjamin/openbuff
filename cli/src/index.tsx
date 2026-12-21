@@ -517,13 +517,14 @@ async function main(): Promise<void> {
     mcp,
     ext,
     run,
+    verifyDiscover,
     reviewRuntime,
     replay,
     dash,
     attach,
   } = parsedArgs
 
-  // Non-renderer command paths (serve/mcp/run/replay/dash) run OUTSIDE any
+  // Non-renderer command paths (serve/mcp/run/verify/replay/dash) run OUTSIDE any
   // top-level error boundary, so install process-level unhandledRejection /
   // uncaughtException handlers BEFORE the command dispatch: an unhandled
   // rejection prints one clean error line and sets exitCode 1 instead of
@@ -627,6 +628,12 @@ async function main(): Promise<void> {
       })
       if (savedAttachChatId) setCurrentChatId(savedAttachChatId)
     }
+  }
+
+  if (verifyDiscover) {
+    const { runVerifyDiscoverCommand } = await import('./commands/verify-discover-command')
+    process.exitCode = await runVerifyDiscoverCommand(verifyDiscover)
+    return
   }
 
   if (reviewRuntime) {

@@ -1,6 +1,10 @@
 # CLI Package Knowledge
 
 
+## Model-free verification discovery
+
+- `verify discover` is routed before SDK session/renderer setup and accepts only a path plus a registered operation. It performs no command execution, model request, tool probing, or mutation. The JSON projection excludes manifest text and recipe commands; it reports discovery-only coverage and stable exit classes.
+
 ## Structured verification evidence (TV-21)
 
 - Host projections are refreshed against current authority and basis state.

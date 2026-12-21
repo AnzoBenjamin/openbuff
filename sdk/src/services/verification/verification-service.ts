@@ -9,6 +9,8 @@ import {
 } from '@codebuff/common/types/toolchain-verification'
 import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
 
+import { captureAuthorizedVerificationAdvisory } from './verification-advisory'
+import type { VerificationAdvisoryReference } from './verification-advisory'
 import type {
   QualifiedNativeExecutionHost,
   QualifiedWasmSelection,
@@ -118,6 +120,14 @@ export type VerificationServiceOptions = Readonly<{
   qualifiedHost?: QualifiedNativeExecutionHost
   /** Explicit host-owned opt-in for a named, pinned compiler recipe. */
   candidateCompilerRecipe?: CandidateCompilerRecipe
+  /** Host-resolved reader scope. Model and CLI input never supplies this tuple. */
+  resolveAdvisoryScope?: (resultId: string) => {
+    worktreeScope: string
+    sessionId: string
+    currentManifestHash: string
+    currentToolchainVersion: string
+    projectRoot: string
+  } | undefined
   evidenceAuthority?: AuthorityVerifier
   evidenceClock?: () => number
   observeCurrentEvidenceBases?: NonNullable<Parameters<typeof createEvidenceDecisionService>[0]['observeCurrentBasisIds']>
@@ -476,8 +486,23 @@ export function createToolchainVerificationService(
     currentToolchainVersion?: string
   }) => evidenceStore.readAuthorized(input)
 
+  const captureRunAdvisory = (resultId: string): VerificationAdvisoryReference | undefined => {
+    const scope = options.resolveAdvisoryScope?.(resultId)
+    if (!scope || typeof scope.worktreeScope !== 'string' || !scope.worktreeScope ||
+        typeof scope.sessionId !== 'string' || !scope.sessionId ||
+        !/^[a-f0-9]{64}$/.test(scope.currentManifestHash ?? '') ||
+        typeof scope.currentToolchainVersion !== 'string' || !scope.currentToolchainVersion || scope.currentToolchainVersion.length > 512 ||
+        typeof scope.projectRoot !== 'string' || !path.isAbsolute(scope.projectRoot)) return undefined
+    const read = evidenceStore.readAuthorized({ resultId, ...scope })
+    return read.ok && read.effectiveFreshness === 'fresh' && read.record.result.freshness === 'fresh' &&
+      read.record.result.projectRoot === scope.projectRoot
+      ? captureAuthorizedVerificationAdvisory(read.record)
+      : undefined
+  }
+
   return {
     verifyCandidates,
+    captureRunAdvisory,
     readVerificationResult,
     discoverTarget,
     verifyComposite,

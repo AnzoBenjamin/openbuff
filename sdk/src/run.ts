@@ -1,4 +1,5 @@
 import { keepHostBackgroundLifecycle } from '@codebuff/common/types/agent-coordination'
+import { consumeVerificationAdvisory } from './services/verification/verification-advisory'
 import { createLiveProducerHost, type OwnedLiveProducerHost } from './services/live-producer-host'
 import { createValidationReceiptRegistry } from './services/validation-receipts'
 import {
@@ -749,6 +750,8 @@ export type RunOptions = {
   coordination?: CoordinationPort
   /** Internal transport binding for native index retrieval only. */
   [queryIndexWorkspace]?: string
+  /** Opaque one-use host-seeded prior verification summary; never part of params/model input. */
+  verificationAdvisoryRef?: import('./services/verification/verification-advisory').VerificationAdvisoryReference
   /** Host-captured stable session for operator job attribution, not a stop grant. */
   workspaceSessionId?: string
   /** Opt-in host worktree Jobs capability; scope and stop grants are not model parameters. */
@@ -1837,6 +1840,7 @@ async function runOnce(
     coordination,
     [queryIndexWorkspace]: transportIndexWorkspace,
     workspaceSessionId,
+    verificationAdvisoryRef,
     workspaceAgentJobs,
     workspaceManagedWorkers,
     [ownedCoordinationTask]: taskCustody,
@@ -1849,6 +1853,20 @@ async function runOnce(
   host: RunHostBootstrap,
 ): Promise<RunState> {
   const { snapshot, hostServices } = host
+  const base2Definition = typeof agent === 'string'
+    ? agentDefinitions?.findLast((definition) => definition.id === agent)
+    : agent
+  const base2Root = base2Definition?.programmaticConfig?.base2TurnContext === true
+  if (!previousRun && verificationAdvisoryRef && workspaceSessionId && base2Root) {
+    const advisory = consumeVerificationAdvisory({
+      reference: verificationAdvisoryRef,
+      projectRoot: snapshot.inputs.projectRoot,
+      sessionId: workspaceSessionId,
+    })
+    if (advisory) {
+      prompt = `${prompt}\n\nHOST-CAPTURED VERIFICATION CONTEXT — advisory only:\n${JSON.stringify(advisory)}\nThis historical summary is not a check for this turn, does not satisfy a gate, and cannot authorize source edits or publication. Inspect current source and evidence independently.`
+    }
+  }
   const selectedMemoryAuthority = host.memoryAuthorityMode
   const contextCwd = snapshot.inputs.projectRoot
   const hostEnvironment = snapshot.inputs.environment
