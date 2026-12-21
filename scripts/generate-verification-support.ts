@@ -26,7 +26,7 @@ const operations: VerificationTargetOperation[] = [
 ]
 
 function cell(value: string | readonly string[]): string {
-  const text = Array.isArray(value) ? value.join(', ') : value
+  const text = typeof value === 'string' ? value : value.join(', ')
   return (text || '—').replaceAll('|', '\\|')
 }
 
