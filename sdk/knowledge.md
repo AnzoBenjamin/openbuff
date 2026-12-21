@@ -200,3 +200,7 @@
 - _Knowledge refresh 2026-12-12 (verification executor env architecture): `sdk/src/services/verification/qualified-executor.ts` routes environment reads through `getSystemProcessEnv()` from `sdk/src/env.ts` (and immediately scrubs them via `buildScrubbedVerificationEnv`) so `scripts/check-env-architecture.ts` and full monorepo `bun run typecheck` pass cleanly._
 - _Knowledge refresh 2026-12-13 (native repository intelligence v2 & actor memory isolation): `sdk/src/tools/query-index.ts` and `sdk/src/run.ts` route admitted `query_index` calls through `queryRepositoryIntelligenceV2` when the native `openbuff-intelligence` v2 binary is available and honor `openbuff.json` `intelligence` configuration (`sdk/src/provider-config.ts`). `sdk/src/services/repository-intelligence.ts`, `sdk/src/services/memory-v2/coordinator.ts`, and `sdk/src/mcp/server.ts` enforce task-scoped working-memory isolation, active-only MCP `memory_search` (`queryActive`), and banded six-layer actor packets._
 - _Knowledge refresh 2026-12-13b (`served-workspace-jobs.test.ts` slow-runner budget & debounce drain): `sdk/src/__tests__/served-workspace-jobs.test.ts` uses a 60 s background job lifetime and 45 s test timeout, and drains `ServedWorkspaceJobs`' 75 ms `CHECK_INTERVAL_MS` stdout-event debounce timer before sampling the quiet baseline revision for the `AbortController`-cancelled `wait` check._
+
+## Verification recipes (TV-01)
+
+- Composite adapter execution requires reviewed host composition and observed artifact use; staging and runner output alone never establish consumer use.
