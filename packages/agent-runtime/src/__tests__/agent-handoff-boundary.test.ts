@@ -44,6 +44,18 @@ describe('versioned shipped-agent handoff boundary', () => {
               text: 'Fix the bug.',
               files: ['src/a.ts'],
               snapshotFingerprint: 'v3:test',
+              diagnostic: {
+                version: 1,
+                hook: 'cargo-check',
+                code: 'E0308',
+                range: {
+                  start: { line: 7, column: 5 },
+                  end: { line: 7, column: 8 },
+                },
+                source: 'cargo',
+                validationRoot: 'crates/nested',
+                sourceVersion: `sha256:${'a'.repeat(64)}:32`,
+              },
             },
           ],
           permissions: {
