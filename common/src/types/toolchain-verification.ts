@@ -214,7 +214,9 @@ function validateResultPayload(result: VerificationResult): string | undefined {
     (coverage as { satisfiedClaims: number }).satisfiedClaims < 0 ||
     (coverage as { satisfiedClaims: number }).satisfiedClaims > (coverage as { requiredClaims: number }).requiredClaims ||
     !Array.isArray((coverage as { blockedReasons?: unknown }).blockedReasons) ||
-    !Array.isArray((coverage as { incompleteBranches?: unknown }).incompleteBranches))) {
+    !(coverage as { blockedReasons: unknown[] }).blockedReasons.every((reason) => typeof reason === 'string' && reason.length > 0) ||
+    !Array.isArray((coverage as { incompleteBranches?: unknown }).incompleteBranches) ||
+    !(coverage as { incompleteBranches: unknown[] }).incompleteBranches.every((branch) => typeof branch === 'string' && branch.length > 0))) {
     return 'Verification coverage requires counts and branch reason lists.'
   }
   const payload = result.payload as unknown as Record<string, unknown>
@@ -277,7 +279,8 @@ function validateResultPayload(result: VerificationResult): string | undefined {
       payload.changes.some((change) => !change || typeof change !== 'object' ||
         typeof (change as { resource?: unknown }).resource !== 'string' ||
         !['create', 'update', 'replace', 'delete'].includes(String((change as { action?: unknown }).action))) ||
-      payload.destructiveCount !== payload.changes.length) return 'Preview counts or changes are invalid.'
+      payload.destructiveCount !== payload.changes.filter((change) =>
+        change.action === 'replace' || change.action === 'delete').length) return 'Preview counts or changes are invalid.'
     return undefined
   }
   if (payload.kind === 'proof-obligations') {
@@ -344,7 +347,7 @@ export function validateVerificationPlan(input: unknown): ValidationCheckResult 
  * Enforces TV-01/Rule 2 invariants:
  * - Unknown schema versions are rejected.
  * - An incomplete parse (`parserComplete: false`) cannot claim `outcome: 'pass'`.
- * - An `executed-cases` payload with `requiredCases > 0` and `executedCases === 0` cannot claim `outcome: 'pass'`.
+ * - A pass requires complete declared branch and claim coverage and, for a suite, a positive count of passing required cases.
  */
 export function validateVerificationResult(input: unknown): ValidationCheckResult {
   if (!input || typeof input !== 'object') {
@@ -412,12 +415,22 @@ export function validateVerificationResult(input: unknown): ValidationCheckResul
   if (
     res.outcome === 'pass' &&
     res.payload.kind === 'executed-cases' &&
-    (res.payload.requiredCases === 0 || res.payload.executedCases === 0)
+    (res.payload.requiredCases === 0 || res.payload.passedCases < res.payload.requiredCases || res.payload.skippedCases > 0)
   ) {
     return {
       ok: false,
       code: 'ILLEGAL_PASS_CLAIM',
-      reason: 'Zero executed cases cannot report outcome "pass" when required cases exist.',
+      reason: 'A passing suite requires positive, complete case coverage without skips.',
+    }
+  }
+  if (res.outcome === 'pass' && res.coverage && (
+    res.coverage.satisfiedClaims !== res.coverage.requiredClaims ||
+    res.coverage.blockedReasons.length > 0 || res.coverage.incompleteBranches.length > 0
+  )) {
+    return {
+      ok: false,
+      code: 'ILLEGAL_PASS_CLAIM',
+      reason: 'Blocked branches, incomplete branches, and unsatisfied claims cannot report outcome "pass".',
     }
   }
   return { ok: true }
