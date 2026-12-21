@@ -1218,6 +1218,34 @@ export interface SpawnAgentsParams {
             dimension?: string
             evidence?: string[]
             correction?: string
+            diagnostic?: {
+              version: 1
+              hook: string
+              code: string | null
+              range: {
+                start: {
+                  line: number
+                  column: number
+                }
+                end: {
+                  line: number
+                  column: number
+                }
+              }
+              source: string
+              validationRoot?: string
+              configuredCommand?: string
+              pathProvenance?: {
+                version: 1
+                basis: 'absolute-project'
+                sourceRoot: ''
+                rootIdentity: {
+                  dev: string
+                  ino: string
+                }
+              }
+              sourceVersion: string
+            }
           }[]
           permissions: {
             readablePaths: string[]

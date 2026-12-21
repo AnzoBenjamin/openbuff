@@ -1,3 +1,6 @@
+import { normalizeGateFilePath } from './gate-paths'
+import { hashGateSnapshotDetails, isAttestableSnapshotFingerprint } from './gate-fingerprint'
+
 /**
  * Pure validation-failure parsing helpers extracted from `base2.ts`.
  *
@@ -23,6 +26,269 @@ export type ParsedValidationFailure = {
   message: string
   /** Hook name extracted from the `- {name} failed (exit N):` prefix, or 'unknown'. */
   source: string
+  /** Stable content-derived identity for structured findings; legacy rows keep VF-N. */
+  id?: string
+  code?: string | null
+  range?: ValidationDiagnosticRange
+  sourceVersion?: string
+  validationRoot?: string
+  diagnosticSource?: string
+  pathProvenance?: ValidationDiagnosticPathProvenance
+  configuredCommand?: string
+}
+
+export type ValidationDiagnosticRootIdentity = {
+  dev: string
+  ino: string
+}
+
+export type ValidationDiagnosticPathProvenance = {
+  version: 1
+  basis: 'absolute-project'
+  sourceRoot: string
+  rootIdentity: ValidationDiagnosticRootIdentity
+}
+
+export type ValidationDiagnosticPosition = {
+  line: number
+  column: number
+}
+
+export type ValidationDiagnosticRange = {
+  start: ValidationDiagnosticPosition
+  end: ValidationDiagnosticPosition
+}
+
+/**
+ * The failed-hook projection retained by inspectHookEvidence. `diagnostics`
+ * is deliberately unknown: the producer schema is not an authority boundary,
+ * and direct/legacy tool-result callers can supply malformed values.
+ */
+export type StructuredValidationHookFailure = {
+  hookName: string
+  command: string
+  hasStructuredDiagnostics: boolean
+  diagnostics?: unknown
+  validationRoot?: unknown
+  configuredCommand?: unknown
+  failureText: string
+}
+
+export type StructuredValidationFailure = ParsedValidationFailure & {
+  id: string
+  code: string | null
+  range: ValidationDiagnosticRange
+  sourceVersion: string
+  diagnosticSource: string
+  pathProvenance: ValidationDiagnosticPathProvenance
+  configuredCommand?: string
+}
+
+export type ResolvedValidationDiagnosticSource = {
+  file: string
+  sourceVersion: string
+  validationRoot?: string
+  pathProvenance: ValidationDiagnosticPathProvenance
+}
+
+function validDiagnosticPosition(value: unknown): value is ValidationDiagnosticPosition {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const position = value as Record<string, unknown>
+  return [position.line, position.column].every(
+    (part) => typeof part === 'number' && Number.isSafeInteger(part) && part > 0,
+  )
+}
+
+function validDiagnosticRange(value: unknown): value is ValidationDiagnosticRange {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const range = value as Record<string, unknown>
+  if (!validDiagnosticPosition(range.start) || !validDiagnosticPosition(range.end)) return false
+  return range.end.line > range.start.line ||
+    (range.end.line === range.start.line && range.end.column >= range.start.column)
+}
+
+function boundedDiagnosticText(value: unknown, maximum = 2_000): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maximum &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
+}
+
+function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagnosticPathProvenance {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const provenance = value as Record<string, unknown>
+  const identity = provenance.rootIdentity
+  if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
+  const rootIdentity = identity as Record<string, unknown>
+  return provenance.version === 1 &&
+    provenance.basis === 'absolute-project' &&
+    typeof provenance.sourceRoot === 'string' && provenance.sourceRoot.length <= 1_024 &&
+    !/[\\:\u0000-\u001f\u007f]/.test(provenance.sourceRoot) &&
+    provenance.sourceRoot.split('/').every(part => part !== '.' && part !== '..') &&
+    typeof rootIdentity.dev === 'string' && /^\d{1,32}$/.test(rootIdentity.dev) &&
+    typeof rootIdentity.ino === 'string' && /^\d{1,32}$/.test(rootIdentity.ino)
+}
+
+/**
+ * Accept only an explicitly project-relative path derived from an absolute
+ * diagnostic. A configured hook's launch directory is not a source-path base.
+ * The observer both rejects unsafe/symlink escapes and binds the finding to
+ * the currently admitted source bytes.
+ */
+export function resolveValidationDiagnosticSource(params: {
+  file: unknown
+  validationRoot?: unknown
+  pathProvenance?: unknown
+  observeSourceVersion: (file: string) => string
+}): ResolvedValidationDiagnosticSource | undefined {
+  const { file, validationRoot, pathProvenance, observeSourceVersion } = params
+  if (!boundedDiagnosticText(file, 1_024) || !validDiagnosticPathProvenance(pathProvenance)) return undefined
+  let root: string | undefined
+  if (validationRoot !== undefined) {
+    if (!boundedDiagnosticText(validationRoot, 1_024) ||
+      /[\\:\u0000-\u001f\u007f]/.test(validationRoot) ||
+      validationRoot.split('/').some((part) => !part || part === '.' || part === '..')) return undefined
+    root = validationRoot
+  }
+  const provenance = pathProvenance
+  if (provenance.sourceRoot !== '') return undefined
+  const normalized = normalizeGateFilePath(file)
+  if (!normalized || normalized.length > 1_024 ||
+    /[\u0000-\u001f:\\]/.test(normalized) ||
+    normalized.split('/').some((part) => !part || part === '.' || part === '..')) return undefined
+  if (file !== normalized) return undefined
+  let sourceVersion: string
+  try {
+    sourceVersion = observeSourceVersion(normalized)
+  } catch {
+    return undefined
+  }
+  if (!/^sha256:[a-f0-9]{64}:\d+$/.test(sourceVersion)) return undefined
+  return { file: normalized, sourceVersion, validationRoot: root, pathProvenance: provenance }
+}
+
+function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): string | undefined {
+  const identity = JSON.stringify([
+    'validation-finding-v2',
+    finding.source,
+    finding.configuredCommand ?? '',
+    finding.validationRoot ?? '',
+    finding.pathProvenance,
+    finding.file,
+    finding.range,
+    finding.code,
+    finding.message,
+    finding.diagnosticSource,
+  ])
+  const digest = hashGateSnapshotDetails(identity)
+  return isAttestableSnapshotFingerprint(digest) ? `VF-${digest.slice(3, 19)}` : undefined
+}
+
+/**
+ * Convert only confirmed, error-severity structured records. Text parsing is
+ * reserved for hooks with NO diagnostics property; malformed structured
+ * payloads never fall back to clipped stdout/stderr.
+ */
+export function collectStructuredValidationFailures(
+  hookFailures: readonly StructuredValidationHookFailure[],
+  resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown) => ResolvedValidationDiagnosticSource | undefined,
+): {
+  findings: StructuredValidationFailure[]
+  legacyFailures: string[]
+  blockers: string[]
+} {
+  const findings: StructuredValidationFailure[] = []
+  const legacyFailures: string[] = []
+  const blockers: string[] = []
+  for (const hook of hookFailures) {
+    if (!hook.hasStructuredDiagnostics) {
+      legacyFailures.push(hook.failureText)
+      continue
+    }
+    if (!Array.isArray(hook.diagnostics) || hook.diagnostics.length > 200 ||
+      !boundedDiagnosticText(hook.hookName, 256) || !boundedDiagnosticText(hook.command, 4_000) ||
+      (hook.configuredCommand !== undefined && (typeof hook.configuredCommand !== 'string' || !/^[a-f0-9]{64}$/.test(hook.configuredCommand)))) {
+      blockers.push(`Validation hook "${hook.hookName.slice(0, 256)}" supplied malformed structured diagnostics.`)
+      continue
+    }
+    type Candidate = Omit<StructuredValidationFailure, 'id'> & { locationKey: string }
+    const candidates = new Map<string, Candidate>()
+    const conflictingKeys = new Set<string>()
+    let malformed = 0
+    let unusable = 0
+    for (const value of hook.diagnostics) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        malformed++
+        continue
+      }
+      const diagnostic = value as Record<string, unknown>
+      const severity = diagnostic.severity
+      if (!['error', 'warning', 'info', 'hint'].includes(String(severity)) ||
+        typeof diagnostic.command !== 'string' || diagnostic.command !== hook.command ||
+        !boundedDiagnosticText(diagnostic.message) || !boundedDiagnosticText(diagnostic.source, 256) ||
+        !(diagnostic.code === null || boundedDiagnosticText(diagnostic.code, 256)) ||
+        !(diagnostic.range === null || validDiagnosticRange(diagnostic.range))) {
+        malformed++
+        continue
+      }
+      if (severity !== 'error') continue
+      if (diagnostic.range === null) {
+        malformed++
+        continue
+      }
+      const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance)
+      if (!resolved) {
+        unusable++
+        continue
+      }
+      const candidate: Candidate = {
+        file: resolved.file,
+        line: diagnostic.range.start.line,
+        column: diagnostic.range.start.column,
+        message: diagnostic.message,
+        source: hook.hookName,
+        code: diagnostic.code as string | null,
+        range: diagnostic.range,
+        sourceVersion: resolved.sourceVersion,
+        diagnosticSource: diagnostic.source,
+        pathProvenance: resolved.pathProvenance,
+        ...(hook.configuredCommand ? { configuredCommand: hook.configuredCommand } : {}),
+        ...(resolved.validationRoot ? { validationRoot: resolved.validationRoot } : {}),
+        locationKey: JSON.stringify([
+          hook.hookName, hook.configuredCommand ?? hook.command, resolved.validationRoot ?? '', resolved.file, diagnostic.range,
+          diagnostic.code, diagnostic.source,
+        ]),
+      }
+      if (conflictingKeys.has(candidate.locationKey)) continue
+      const previous = candidates.get(candidate.locationKey)
+      if (!previous) {
+        candidates.set(candidate.locationKey, candidate)
+        continue
+      }
+      const previousIdentity = JSON.stringify({ ...previous, locationKey: undefined })
+      const candidateIdentity = JSON.stringify({ ...candidate, locationKey: undefined })
+      if (previousIdentity !== candidateIdentity) {
+        conflictingKeys.add(candidate.locationKey)
+        candidates.delete(candidate.locationKey)
+        unusable++
+      }
+    }
+    if (malformed > 0) {
+      blockers.push(`Validation hook "${hook.hookName}" supplied ${malformed} malformed structured diagnostic record(s).`)
+    }
+    if (unusable > 0 || conflictingKeys.size > 0) {
+      blockers.push(`Validation hook "${hook.hookName}" supplied unusable or conflicting diagnostic locations.`)
+    }
+    for (const candidate of candidates.values()) {
+      if (conflictingKeys.has(candidate.locationKey)) continue
+      const { locationKey: _locationKey, ...finding } = candidate
+      const id = structuredFindingId(finding)
+      if (!id) {
+        blockers.push(`Validation hook "${hook.hookName}" could not establish stable diagnostic identities.`)
+        continue
+      }
+      if (!findings.some((existing) => existing.id === id)) findings.push({ ...finding, id })
+    }
+  }
+  return { findings, legacyFailures, blockers: Array.from(new Set(blockers)).slice(0, 20) }
 }
 
 /**

@@ -38,6 +38,18 @@ ${$getNativeToolCallExampleString({
 })}
 `.trim()
 
+const diagnosticRootIdentitySchema = z.object({
+  dev: z.string().regex(/^\d{1,32}$/),
+  ino: z.string().regex(/^\d{1,32}$/),
+}).strict()
+
+const diagnosticPathProvenanceSchema = z.object({
+  version: z.literal(1),
+  basis: z.literal('absolute-project'),
+  sourceRoot: z.string().max(1024),
+  rootIdentity: diagnosticRootIdentitySchema,
+}).strict()
+
 const diagnosticSchema = z.object({
   file: z.string().nullable(),
   range: z
@@ -57,6 +69,7 @@ const diagnosticSchema = z.object({
   message: z.string(),
   command: z.string(),
   source: z.string(),
+  pathProvenance: diagnosticPathProvenanceSchema.optional(),
 })
 
 const diagnosticCoverageStatusSchema = z.enum(['complete', 'incomplete', 'unavailable', 'unknown'])
@@ -119,15 +132,21 @@ export const runFileChangeHooksParams = {
         terminalCommandOutputSchema.and(
           z.object({
             hookName: z.string(),
+            configuredCommandHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
             diagnostics: z.array(diagnosticSchema).optional(),
+            projectRootIdentity: diagnosticRootIdentitySchema.optional(),
             validationRoot: z.string().optional(),
+            validationRootIdentity: diagnosticRootIdentitySchema.optional(),
             contractGroup: z.string().optional(),
           }),
         ),
         z.object({
           errorMessage: z.string(),
           hookName: z.string().optional(),
+          configuredCommandHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+          projectRootIdentity: diagnosticRootIdentitySchema.optional(),
           validationRoot: z.string().optional(),
+          validationRootIdentity: diagnosticRootIdentitySchema.optional(),
           contractGroup: z.string().optional(),
           executionRefusal: executionRefusalSchema.optional(),
           validationStatus: z.literal('hooks_unavailable').optional(),

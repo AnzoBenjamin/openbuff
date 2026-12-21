@@ -6503,6 +6503,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             : yield {
                 toolName: 'run_file_change_hooks',
                 input: { files: gateScopeFiles },
+                includeToolCall: false,
               } as any
           const hookEvidence = sameSkippedCheck ?? inspectHookEvidence((verify as any)?.toolResult)
           if (!reusedEvidence) rememberSkippedHookCheck(preValidationScopeFingerprint, hookEvidence)
@@ -6525,24 +6526,71 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             markActiveWorkStateChanged()
           } else {
             const repairRound = activeWorkState.repairRoundCount ?? 0
-            const parsed = parseValidationFailures(failures).flatMap((failure) => {
+            const approvedRepairPaths = new Set(gateScopeFiles)
+            const structuredRepair = collectStructuredValidationFailures(
+              hookEvidence.structuredFailures,
+              (file, validationRoot, pathProvenance) => resolveValidationDiagnosticSource({
+                file,
+                validationRoot,
+                pathProvenance,
+                observeSourceVersion: (resolved) => approvedRepairPaths.has(resolved) &&
+                  validationDiagnosticRootIsCurrent(pathProvenance)
+                    ? readGateFileContentMarker(resolved)
+                    : '',
+              }),
+            )
+            // Preserve malformed/path/conflict blockers independently of any
+            // valid compiler findings. They never fall back to clipped text.
+            failures.push(...structuredRepair.blockers)
+            const legacyParsed = parseValidationFailures(structuredRepair.legacyFailures).flatMap((failure) => {
               const file = normalizeGateFilePath(failure.file)
-              return file && file.split('/').every((part) => part && part !== '.' && part !== '..') &&
+              return file && approvedRepairPaths.has(file) &&
+                /^error(?:\b|:)/i.test(failure.message) &&
+                file.split('/').every((part) => part && part !== '.' && part !== '..') &&
                 !/[\u0000-\u001f:\\]/.test(file) ? [{ ...failure, file }] : []
             })
-            const diagnosticFindings = parsed.map((item, index) => ({
-              id: `VF-${index + 1}`,
-              text: `${item.file}:${item.line}${item.column === undefined ? '' : `:${item.column}`}: ${item.message}`,
-              file: item.file,
-            }))
+            const parsed: ParsedValidationFailure[] = [...structuredRepair.findings, ...legacyParsed]
+            let legacyFindingIndex = 0
+            const diagnosticFindings = parsed.map((item) => {
+              const id = item.id ?? `VF-${++legacyFindingIndex}`
+              const structured = item.id !== undefined
+              return {
+                id,
+                text: `${item.file}:${item.line}${item.column === undefined ? '' : `:${item.column}`}: ${item.message}`,
+                file: item.file,
+                ...(structured && {
+                  diagnostic: {
+                    version: 1 as const,
+                    hook: item.source,
+                    code: item.code ?? null,
+                    range: item.range!,
+                    source: item.diagnosticSource!,
+                    ...(item.validationRoot ? { validationRoot: item.validationRoot } : {}),
+                    ...(item.configuredCommand ? { configuredCommand: item.configuredCommand } : {}),
+                    pathProvenance: item.pathProvenance!,
+                    sourceVersion: item.sourceVersion!,
+                  },
+                }),
+              }
+            })
+            const structuredSourcesAreCurrent = () =>
+              structuredRepair.findings.length === 0 || (
+                isAttestableSnapshotFingerprint(reviewSnapshotFingerprint) &&
+                buildGateFingerprint(gateScopeFiles, '') === preValidationScopeFingerprint &&
+                structuredRepair.findings.every(
+                  (finding) => validationDiagnosticRootIsCurrent(finding.pathProvenance) &&
+                    readGateFileContentMarker(finding.file) === finding.sourceVersion,
+                )
+              )
             const hasParseableFailures = diagnosticFindings.length > 0
             const hasInfrastructureFailures = hookEvidence.infrastructureOnly
             // Default unlimited: repair whenever failures are parseable.
             // Optional finite MAX_REPAIR_ROUNDS (createBase2/env) still caps.
-            // Incomplete receipts / remaining failures / infrastructure path
-            // remain fail-closed as before (no budget-only escalation).
+            // Incomplete, stale, or source-unconfirmed structured evidence
+            // remains fail-closed and cannot mint a scoped write instruction.
             const canRepair =
               hasParseableFailures &&
+              structuredSourcesAreCurrent() &&
               (!Number.isFinite(MAX_REPAIR_ROUNDS) ||
                 repairRound < MAX_REPAIR_ROUNDS)
             if (canRepair) {
@@ -6593,6 +6641,16 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   debuggerContext = 'Debugger output was not serializable.'
                 }
               }
+              // The optional debugger may have taken time or observed external
+              // changes. Re-check source versions immediately before granting
+              // the existing repair-editor its exact diagnostic write scope.
+              if (!structuredSourcesAreCurrent()) {
+                activeWorkState.currentPhase = 'blocked'
+                activeWorkState.nextRequiredAction = 'Refresh stale validation diagnostics before authorizing a repair.'
+                activeWorkState.latestWorkSummary = 'Validation diagnostics no longer match the admitted source snapshot.'
+                markActiveWorkStateChanged()
+                break
+              }
               const repair = yield {
                 toolName: 'spawn_agents',
                 input: {
@@ -6627,8 +6685,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           'Stale validation diagnostics or overlapping user edits.',
                         ],
                         unknowns: [],
-                        findings: diagnosticFindings.map(({ id, text, file }) => ({
+                        findings: diagnosticFindings.map(({ id, text, file, diagnostic }) => ({
                           id, text, files: [file], snapshotFingerprint: reviewSnapshotFingerprint,
+                          ...(diagnostic ? { diagnostic } : {}),
                         })),
                         permissions: {
                           readablePaths: repairEditorReadablePaths(
@@ -6676,7 +6735,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               if (!addressesDiagnostic) {
                 activeWorkState.currentPhase = 'blocked'
                 activeWorkState.nextRequiredAction = 'Obtain a confirmed mutation on a diagnosed path before rerunning validation.'
-                activeWorkState.latestWorkSummary = 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
+                activeWorkState.latestWorkSummary = repairChangedFiles.length === 0
+                  ? `Validation repair returned no confirmed mutation; unresolved finding(s): ${diagnosticFindings.map(({ id }) => id).slice(0, 8).join(', ')}`
+                  : 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
                 markActiveWorkStateChanged()
                 break
               }
@@ -6692,9 +6753,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               const reVerify = yield {
                 toolName: 'run_file_change_hooks',
                 input: { files: recheckedFiles },
+                includeToolCall: false,
               } as any
               const rechecked = inspectHookEvidence((reVerify as any)?.toolResult)
-              const reFailures = rechecked.failures
+              const reFailures = rechecked.failures.slice()
+              let missingHookCoverage = false
+              if (rechecked.status === 'passed') {
+                for (const [key, name] of hookEvidence.blockingHooks) {
+                  if (!rechecked.passingHooks.has(key)) {
+                    missingHookCoverage = true
+                    reFailures.push(`Validation hook "${name}" did not confirm a fresh pass after repair.`)
+                  }
+                }
+              }
               if (reFailures.length === 0 && rechecked.status === 'passed') {
                 if (buildGateFingerprint(recheckedFiles, '') !== repairedGateId) {
                   if (!requestStableValidationSnapshot('A repair recheck changed the repaired snapshot.')) {
@@ -6761,6 +6832,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   },
                   includeToolCall: false,
                 } as any
+                if (missingHookCoverage) break
                 continue
               }
             } else {
@@ -12697,7 +12769,283 @@ type ParsedValidationFailure = {
     message: string;
     /** Hook name extracted from the `- {name} failed (exit N):` prefix, or 'unknown'. */
     source: string;
+    /** Stable content-derived identity for structured findings; legacy rows keep VF-N. */
+    id?: string;
+    code?: string | null;
+    range?: ValidationDiagnosticRange;
+    sourceVersion?: string;
+    validationRoot?: string;
+    diagnosticSource?: string;
+    pathProvenance?: ValidationDiagnosticPathProvenance;
+    configuredCommand?: string;
 };
+
+type ValidationDiagnosticRootIdentity = {
+    dev: string;
+    ino: string;
+};
+
+type ValidationDiagnosticPathProvenance = {
+    version: 1;
+    basis: 'absolute-project';
+    sourceRoot: string;
+    rootIdentity: ValidationDiagnosticRootIdentity;
+};
+
+type ValidationDiagnosticPosition = {
+    line: number;
+    column: number;
+};
+
+type ValidationDiagnosticRange = {
+    start: ValidationDiagnosticPosition;
+    end: ValidationDiagnosticPosition;
+};
+
+/**
+ * The failed-hook projection retained by inspectHookEvidence. `diagnostics`
+ * is deliberately unknown: the producer schema is not an authority boundary,
+ * and direct/legacy tool-result callers can supply malformed values.
+ */
+type StructuredValidationHookFailure = {
+    hookName: string;
+    command: string;
+    hasStructuredDiagnostics: boolean;
+    diagnostics?: unknown;
+    validationRoot?: unknown;
+    configuredCommand?: unknown;
+    failureText: string;
+};
+
+type StructuredValidationFailure = ParsedValidationFailure & {
+    id: string;
+    code: string | null;
+    range: ValidationDiagnosticRange;
+    sourceVersion: string;
+    diagnosticSource: string;
+    pathProvenance: ValidationDiagnosticPathProvenance;
+    configuredCommand?: string;
+};
+
+type ResolvedValidationDiagnosticSource = {
+    file: string;
+    sourceVersion: string;
+    validationRoot?: string;
+    pathProvenance: ValidationDiagnosticPathProvenance;
+};
+
+function validDiagnosticPosition(value: unknown): value is ValidationDiagnosticPosition {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const position = value as Record<string, unknown>;
+    return [position.line, position.column].every((part) => typeof part === 'number' && Number.isSafeInteger(part) && part > 0);
+}
+
+function validDiagnosticRange(value: unknown): value is ValidationDiagnosticRange {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const range = value as Record<string, unknown>;
+    if (!validDiagnosticPosition(range.start) || !validDiagnosticPosition(range.end))
+        return false;
+    return range.end.line > range.start.line ||
+        (range.end.line === range.start.line && range.end.column >= range.start.column);
+}
+
+function boundedDiagnosticText(value: unknown, maximum = 2000): value is string {
+    return typeof value === 'string' && value.length > 0 && value.length <= maximum &&
+        !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
+}
+
+function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagnosticPathProvenance {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const provenance = value as Record<string, unknown>;
+    const identity = provenance.rootIdentity;
+    if (!identity || typeof identity !== 'object' || Array.isArray(identity))
+        return false;
+    const rootIdentity = identity as Record<string, unknown>;
+    return provenance.version === 1 &&
+        provenance.basis === 'absolute-project' &&
+        typeof provenance.sourceRoot === 'string' && provenance.sourceRoot.length <= 1024 &&
+        !/[\\:\u0000-\u001f\u007f]/.test(provenance.sourceRoot) &&
+        provenance.sourceRoot.split('/').every(part => part !== '.' && part !== '..') &&
+        typeof rootIdentity.dev === 'string' && /^\d{1,32}$/.test(rootIdentity.dev) &&
+        typeof rootIdentity.ino === 'string' && /^\d{1,32}$/.test(rootIdentity.ino);
+}
+
+/**
+ * Accept only an explicitly project-relative path derived from an absolute
+ * diagnostic. A configured hook's launch directory is not a source-path base.
+ * The observer both rejects unsafe/symlink escapes and binds the finding to
+ * the currently admitted source bytes.
+ */
+function resolveValidationDiagnosticSource(params: {
+    file: unknown;
+    validationRoot?: unknown;
+    pathProvenance?: unknown;
+    observeSourceVersion: (file: string) => string;
+}): ResolvedValidationDiagnosticSource | undefined {
+    const { file, validationRoot, pathProvenance, observeSourceVersion } = params;
+    if (!boundedDiagnosticText(file, 1024) || !validDiagnosticPathProvenance(pathProvenance))
+        return undefined;
+    let root: string | undefined;
+    if (validationRoot !== undefined) {
+        if (!boundedDiagnosticText(validationRoot, 1024) ||
+            /[\\:\u0000-\u001f\u007f]/.test(validationRoot) ||
+            validationRoot.split('/').some((part) => !part || part === '.' || part === '..'))
+            return undefined;
+        root = validationRoot;
+    }
+    const provenance = pathProvenance;
+    if (provenance.sourceRoot !== '')
+        return undefined;
+    const normalized = normalizeGateFilePath(file);
+    if (!normalized || normalized.length > 1024 ||
+        /[\u0000-\u001f:\\]/.test(normalized) ||
+        normalized.split('/').some((part) => !part || part === '.' || part === '..'))
+        return undefined;
+    if (file !== normalized)
+        return undefined;
+    let sourceVersion: string;
+    try {
+        sourceVersion = observeSourceVersion(normalized);
+    }
+    catch {
+        return undefined;
+    }
+    if (!/^sha256:[a-f0-9]{64}:\d+$/.test(sourceVersion))
+        return undefined;
+    return { file: normalized, sourceVersion, validationRoot: root, pathProvenance: provenance };
+}
+
+function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): string | undefined {
+    const identity = JSON.stringify([
+        'validation-finding-v2',
+        finding.source,
+        finding.configuredCommand ?? '',
+        finding.validationRoot ?? '',
+        finding.pathProvenance,
+        finding.file,
+        finding.range,
+        finding.code,
+        finding.message,
+        finding.diagnosticSource,
+    ]);
+    const digest = hashGateSnapshotDetails(identity);
+    return isAttestableSnapshotFingerprint(digest) ? `VF-${digest.slice(3, 19)}` : undefined;
+}
+
+/**
+ * Convert only confirmed, error-severity structured records. Text parsing is
+ * reserved for hooks with NO diagnostics property; malformed structured
+ * payloads never fall back to clipped stdout/stderr.
+ */
+function collectStructuredValidationFailures(hookFailures: readonly StructuredValidationHookFailure[], resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown) => ResolvedValidationDiagnosticSource | undefined): {
+    findings: StructuredValidationFailure[];
+    legacyFailures: string[];
+    blockers: string[];
+} {
+    const findings: StructuredValidationFailure[] = [];
+    const legacyFailures: string[] = [];
+    const blockers: string[] = [];
+    for (const hook of hookFailures) {
+        if (!hook.hasStructuredDiagnostics) {
+            legacyFailures.push(hook.failureText);
+            continue;
+        }
+        if (!Array.isArray(hook.diagnostics) || hook.diagnostics.length > 200 ||
+            !boundedDiagnosticText(hook.hookName, 256) || !boundedDiagnosticText(hook.command, 4000) ||
+            (hook.configuredCommand !== undefined && (typeof hook.configuredCommand !== 'string' || !/^[a-f0-9]{64}$/.test(hook.configuredCommand)))) {
+            blockers.push(`Validation hook "${hook.hookName.slice(0, 256)}" supplied malformed structured diagnostics.`);
+            continue;
+        }
+        type Candidate = Omit<StructuredValidationFailure, 'id'> & {
+            locationKey: string;
+        };
+        const candidates = new Map<string, Candidate>();
+        const conflictingKeys = new Set<string>();
+        let malformed = 0;
+        let unusable = 0;
+        for (const value of hook.diagnostics) {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                malformed++;
+                continue;
+            }
+            const diagnostic = value as Record<string, unknown>;
+            const severity = diagnostic.severity;
+            if (!['error', 'warning', 'info', 'hint'].includes(String(severity)) ||
+                typeof diagnostic.command !== 'string' || diagnostic.command !== hook.command ||
+                !boundedDiagnosticText(diagnostic.message) || !boundedDiagnosticText(diagnostic.source, 256) ||
+                !(diagnostic.code === null || boundedDiagnosticText(diagnostic.code, 256)) ||
+                !(diagnostic.range === null || validDiagnosticRange(diagnostic.range))) {
+                malformed++;
+                continue;
+            }
+            if (severity !== 'error')
+                continue;
+            if (diagnostic.range === null) {
+                malformed++;
+                continue;
+            }
+            const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance);
+            if (!resolved) {
+                unusable++;
+                continue;
+            }
+            const candidate: Candidate = {
+                file: resolved.file,
+                line: diagnostic.range.start.line,
+                column: diagnostic.range.start.column,
+                message: diagnostic.message,
+                source: hook.hookName,
+                code: diagnostic.code as string | null,
+                range: diagnostic.range,
+                sourceVersion: resolved.sourceVersion,
+                diagnosticSource: diagnostic.source,
+                pathProvenance: resolved.pathProvenance,
+                ...(hook.configuredCommand ? { configuredCommand: hook.configuredCommand } : {}),
+                ...(resolved.validationRoot ? { validationRoot: resolved.validationRoot } : {}),
+                locationKey: JSON.stringify([
+                    hook.hookName, hook.configuredCommand ?? hook.command, resolved.validationRoot ?? '', resolved.file, diagnostic.range,
+                    diagnostic.code, diagnostic.source,
+                ]),
+            };
+            if (conflictingKeys.has(candidate.locationKey))
+                continue;
+            const previous = candidates.get(candidate.locationKey);
+            if (!previous) {
+                candidates.set(candidate.locationKey, candidate);
+                continue;
+            }
+            const previousIdentity = JSON.stringify({ ...previous, locationKey: undefined });
+            const candidateIdentity = JSON.stringify({ ...candidate, locationKey: undefined });
+            if (previousIdentity !== candidateIdentity) {
+                conflictingKeys.add(candidate.locationKey);
+                candidates.delete(candidate.locationKey);
+                unusable++;
+            }
+        }
+        if (malformed > 0) {
+            blockers.push(`Validation hook "${hook.hookName}" supplied ${malformed} malformed structured diagnostic record(s).`);
+        }
+        if (unusable > 0 || conflictingKeys.size > 0) {
+            blockers.push(`Validation hook "${hook.hookName}" supplied unusable or conflicting diagnostic locations.`);
+        }
+        for (const candidate of candidates.values()) {
+            if (conflictingKeys.has(candidate.locationKey))
+                continue;
+            const { locationKey: _locationKey, ...finding } = candidate;
+            const id = structuredFindingId(finding);
+            if (!id) {
+                blockers.push(`Validation hook "${hook.hookName}" could not establish stable diagnostic identities.`);
+                continue;
+            }
+            if (!findings.some((existing) => existing.id === id))
+                findings.push({ ...finding, id });
+        }
+    }
+    return { findings, legacyFailures, blockers: Array.from(new Set(blockers)).slice(0, 20) };
+}
 
 /**
  * Parses raw hook-failure strings into structured file:line:column records.
@@ -16499,6 +16847,21 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return marker
       }
 
+      function validationDiagnosticRootIsCurrent(provenance: unknown): boolean {
+        if (!validDiagnosticPathProvenance(provenance) || typeof gateProjectRoot !== 'string') return false
+        try {
+          const fs = readGateMarkerBuiltinFs()
+          if (!fs) return false
+          const root = fs.realpathSync(gateProjectRoot)
+          if (gateWorkspace && !gateWorkspace.matchesCheckout(root)) return false
+          const stat = fs.lstatSync(root, { bigint: true })
+          return stat.isDirectory() && String(stat.dev) === provenance.rootIdentity.dev &&
+            String(stat.ino) === provenance.rootIdentity.ino
+        } catch {
+          return false
+        }
+      }
+
       function readGateMarkerBuiltinFs(): typeof import('node:fs') | undefined {
         const getBuiltinModule =
           typeof process === 'object' &&
@@ -17273,9 +17636,15 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         confirmedNoHooksRan: boolean
         failures: string[]
         infrastructureOnly: boolean
+        structuredFailures: StructuredValidationHookFailure[]
+        blockingHooks: ReadonlyMap<string, string>
+        passingHooks: ReadonlySet<string>
       } {
         const hooks = extractHookResults(toolResult)
         const failures: string[] = []
+        const structuredFailures: StructuredValidationHookFailure[] = []
+        const blockingHooks = new Map<string, string>()
+        const passingHooks = new Set<string>()
         const passed: string[] = []
         let infrastructureFailures = 0
         let hooksRan = false
@@ -17283,6 +17652,16 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         for (const hook of hooks) {
           const name = typeof hook.hookName === 'string' ? hook.hookName : 'hook'
           const status = hook.validationStatus
+          const configuredCommand = typeof hook.configuredCommandHash === 'string'
+            ? hook.configuredCommandHash
+            : typeof hook.command === 'string' ? hook.command : ''
+          const key = JSON.stringify([name, hook.validationRoot ?? null, hook.contractGroup ?? null, configuredCommand])
+          // A later check must account for every failed hook, not just the
+          // hook whose diagnostic was actionable. Skip/diagnostic-delta rows
+          // are not confirmations that a configured hook executed.
+          if (status !== 'hooks_skipped' && status !== 'no_hooks_configured') {
+            blockingHooks.set(key, name)
+          }
           const failureText = typeof hook.errorMessage === 'string' ? hook.errorMessage : ''
           // Test or compiler stderr is not evidence of an infrastructure failure.
           const executionRefused = hook.executionRefusal != null ||
@@ -17315,11 +17694,24 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           if (typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode >= 0) {
             hooksRan = true
             if (exitCode !== 0) {
-              const detail = [hook.stdout, hook.stderr]
-                .filter((text): text is string => typeof text === 'string' && text !== '')
-                .join('\n')
-                .slice(0, 2_000)
-              failures.push(`- ${name} failed (exit ${exitCode}):\n${detail}`)
+              const hasStructuredDiagnostics = Object.prototype.hasOwnProperty.call(hook, 'diagnostics')
+              const detail = hasStructuredDiagnostics
+                ? 'Structured diagnostics supplied; raw output is withheld from the repair handoff.'
+                : [hook.stdout, hook.stderr]
+                  .filter((text): text is string => typeof text === 'string' && text !== '')
+                  .join('\n')
+                  .slice(0, 2_000)
+              const failureText = `- ${name} failed (exit ${exitCode}):\n${detail}`
+              failures.push(failureText)
+              structuredFailures.push({
+                hookName: name,
+                command: typeof hook.command === 'string' ? hook.command : '',
+                hasStructuredDiagnostics,
+                diagnostics: hook.diagnostics,
+                validationRoot: hook.validationRoot,
+                configuredCommand: hook.configuredCommandHash,
+                failureText,
+              })
               continue
             }
           }
@@ -17331,11 +17723,13 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
               : 'No configured file-change hooks ran.'
           } else if (status === 'diagnostic_delta_passed' && hook.diagnosticStatus === 'passed') {
             // Additional diagnostic evidence does not imply that a hook ran.
+            blockingHooks.delete(key)
             continue
           } else if (typeof status === 'string') {
             failures.push(`Validation hook "${name}" did not report a passing result (${status}).`)
           } else if (exitCode === 0) {
             passed.push(name)
+            passingHooks.add(key)
           } else {
             failures.push(`Validation hook "${name}" did not return a confirmed result.`)
           }
@@ -17355,6 +17749,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             hook.executionStatus === undefined && hook.exitCode === undefined,
           ),
           infrastructureOnly: failures.length > 0 && infrastructureFailures === failures.length,
+          structuredFailures, blockingHooks, passingHooks,
         }
       }
 
