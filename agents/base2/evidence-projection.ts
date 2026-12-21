@@ -6,11 +6,13 @@ import { createEvidenceDecisionService } from '@openbuff/sdk'
  * existing validation receipts, approval epochs, child ownership or the gate.
  * An admissible claim is context for the host, not permission to apply a patch.
  */
-export function projectBase2EvidenceDecision(input: ClaimDecisionInput) {
-  const { authority, ...request } = input
-  const projection = createEvidenceDecisionService({ authority }).project(
-    request,
-  )
+export function projectBase2EvidenceDecision(input: ClaimDecisionInput, clock?: () => number) {
+  const { authority, currentBasisIds, ...request } = input
+  const projection = createEvidenceDecisionService({
+    authority,
+    clock,
+    observeCurrentBasisIds: () => currentBasisIds ?? [],
+  }).project(request)
   return Object.freeze({
     kind: 'base2-evidence-decision' as const,
     phase:

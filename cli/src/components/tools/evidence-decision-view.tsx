@@ -2,18 +2,21 @@ import type { ClaimDecisionInput } from '@codebuff/common/types/evidence-graph'
 import { createEvidenceDecisionService } from '@openbuff/sdk'
 import { useTheme } from '../../hooks/use-theme'
 
-export function projectEvidenceDecisionTui(input: ClaimDecisionInput) {
+export type EvidenceDecisionHostState = Readonly<{
+  clock?: () => number
+  observeCurrentBasisIds?: () => NonNullable<ClaimDecisionInput['currentBasisIds']>
+}>
+
+export function projectEvidenceDecisionTui(input: ClaimDecisionInput, host?: EvidenceDecisionHostState) {
   const { authority, ...request } = input
-  const projection = createEvidenceDecisionService({ authority }).project(
-    request,
-  )
+  const projection = createEvidenceDecisionService({ ...host, authority }).project(request)
   return Object.freeze(projection)
 }
 
 /** Read-only TUI. The verifier is supplied by the host, never by tool-result JSON. */
-export function EvidenceDecisionTui(input: ClaimDecisionInput) {
+export function EvidenceDecisionTui({ host, ...input }: ClaimDecisionInput & { host?: EvidenceDecisionHostState }) {
   const theme = useTheme()
-  const projection = projectEvidenceDecisionTui(input)
+  const projection = projectEvidenceDecisionTui(input, host)
   const node = projection.decision
   const count = projection.trail?.records.length ?? 0
   return (

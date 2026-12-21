@@ -2,7 +2,7 @@
 
 ## Structured verification evidence (TV-21)
 
-- `cli/src/components/tools/evidence-decision.ts` decodes only the V1 evidence-wire DTO, calls a host-supplied authority verifier, and recalculates the common claim decision before rendering it in `structured-result.tsx`. Adapter or model-supplied verdict text cannot manufacture that verification.
+- `cli/src/components/tools/evidence-decision.ts` reads the V1 evidence-wire DTO. The renderer recalculates current eligibility only against a host-supplied verifier, clock and independently observed basis. A timestamp or basis in wire data cannot make a historical observation current.
 - `evidence-decision-view.tsx` shows eligibility, property outcome, evidence kind, quantifier and source identity. Cover every supported descriptor in generated support guidance; read-only presentation is not an active verification workflow or artifact-read grant. The documented active workflow/TUI integration remains a separate delivery increment.
 
 ## Orchestration UX and reliability

@@ -10,10 +10,15 @@ import { StructuredResult } from '../structured-result'
 
 initializeThemeStore()
 
+const bases = (state: ReturnType<typeof createEvidenceDecisionFixture>) =>
+  state.graph.records.filter((record) => record.kind === 'basis').map((record) => record.id)
+
 function projection() {
   const state = createEvidenceDecisionFixture('runtime')
   return createEvidenceDecisionService({
     authority: state.authority!.verify,
+    clock: () => 100,
+    observeCurrentBasisIds: () => bases(state),
   }).project({
     graph: state.graph,
     claimId: state.claimId,
@@ -29,8 +34,9 @@ test('Base2 preserves the common eligibility and causal evidence records', () =>
     claimId: state.claimId,
     purpose: 'verify',
     evaluatedAtMs: 100,
+    currentBasisIds: bases(state),
     authority: state.authority!.verify,
-  })
+  }, () => 100)
   expect(result.phase).toBe('admissible')
   expect(result.eligibility).toBe('admissible')
   expect(result.executionStatus).toBe('completed')
@@ -46,6 +52,7 @@ test('the actual CLI TUI renders the same verified decision on host-provided aut
   const context = await testRender(
     <StructuredResult
       value={output}
+      evidenceHost={{ clock: () => 100, observeCurrentBasisIds: () => output.graph?.records.filter((record) => record.kind === 'basis').map((record) => record.id) ?? [] }}
       authority={
         (
           await import('../../../../../sdk/src/services/verification/evidence-authority')

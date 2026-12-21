@@ -49,6 +49,8 @@ export type VerificationServiceOptions = Readonly<{
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
   evidenceAuthority?: AuthorityVerifier
+  evidenceClock?: () => number
+  observeCurrentEvidenceBases?: NonNullable<Parameters<typeof createEvidenceDecisionService>[0]['observeCurrentBasisIds']>
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
@@ -59,7 +61,11 @@ export type VerificationServiceOptions = Readonly<{
  * `openbuff verify --json`, and `/verify` comparison views across TV-01 through TV-04.
  */
 export function createToolchainVerificationService(options: VerificationServiceOptions) {
-  const evidenceDecisions = createEvidenceDecisionService({ authority: options.evidenceAuthority })
+  const evidenceDecisions = createEvidenceDecisionService({
+    authority: options.evidenceAuthority,
+    clock: options.evidenceClock,
+    observeCurrentBasisIds: options.observeCurrentEvidenceBases,
+  })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
 
   const verifyCandidates = async (input: {

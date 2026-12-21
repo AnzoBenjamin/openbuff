@@ -156,6 +156,8 @@ describe('TV-21 obligation discharges', () => {
     const state = fixture(true)
     const projection = createEvidenceDecisionService({
       authority: state.authority.verify,
+      clock: () => 100,
+      observeCurrentBasisIds: () => state.graph.records.filter((record) => record.kind === 'basis').map((record) => record.id),
     }).project({
       graph: state.graph,
       claimId: state.claimId,

@@ -85,10 +85,19 @@ export function createEvidenceDecisionService(
   options: Readonly<{
     /** A host-provided verifier. No default verifier or ambient provider key is accepted. */
     authority?: AuthorityVerifier
+    clock?: () => number
+    observeCurrentBasisIds?: () => readonly EvidenceId<'basis'>[]
   }>,
 ): EvidenceDecisionService {
   const evaluate = (input: EvidenceDecisionRequest) =>
-    reduceEvidenceDecision({ ...input, authority: options.authority })
+    reduceEvidenceDecision({
+      ...input,
+      // Neither a recorded timestamp nor an ID listed in the imported graph
+      // is a live observation. Only services composed by the host can supply them.
+      evaluatedAtMs: (options.clock ?? Date.now)(),
+      currentBasisIds: options.observeCurrentBasisIds?.() ?? [],
+      authority: options.authority,
+    })
   const project = (input: EvidenceDecisionRequest) =>
     projectEvidenceDecision(evaluate(input))
   const json = (input: EvidenceDecisionRequest) => {

@@ -494,6 +494,8 @@ export type ClaimDecisionInput = Readonly<{
   claimId: EvidenceId<'claim'>
   purpose: EvidencePurpose
   evaluatedAtMs: number
+  /** Host-observed live basis. Omission is for isolated historical reducer use, not authorization. */
+  currentBasisIds?: readonly EvidenceId<'basis'>[]
   authority?: AuthorityVerifier
 }>
 
