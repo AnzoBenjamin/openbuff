@@ -3,6 +3,8 @@
 
 ## Verification evidence decisions and qualified execution (TV-01, TV-02 and TV-21)
 
+- Admission preserves deadline-specific refusals while a deferred host decision settles.
+
 - Current claim decisions use host-observed receipt and basis freshness.
 =======
 ## Structured validation handoffs (TV-05a)
