@@ -68,6 +68,19 @@ export function createVerificationAdapterRegistry() {
     if (adapters.has(adapter.id)) {
       return { ok: false, reason: `Verification adapter "${adapter.id}" is already registered.` }
     }
+    if (typeof adapter.version !== 'string' || !adapter.version.trim()) {
+      return { ok: false, reason: 'Verification adapters require a nonempty version.' }
+    }
+    if (!Array.isArray(adapter.supportedOperations) || adapter.supportedOperations.length === 0 ||
+      adapter.supportedOperations.some((operation) => !['check', 'compare', 'rank-candidates', 'inspect-artifact', 'investigate'].includes(operation))) {
+      return { ok: false, reason: 'Verification adapters must declare supported operations from the current operation contract.' }
+    }
+    if (adapter.tier !== 'tier-1' && adapter.tier !== 'tier-2') {
+      return { ok: false, reason: 'Verification adapters must declare a supported packaging tier.' }
+    }
+    if (!['artifact-read', 'isolated-local', 'external-preview', 'live-inspection', 'live-mutation'].includes(adapter.effectClass)) {
+      return { ok: false, reason: 'Verification adapters must declare their permitted effect class.' }
+    }
     adapters.set(adapter.id, adapter)
     return { ok: true }
   }
@@ -130,6 +143,8 @@ export function runAdapterConformanceCheck(
   fixtures: AdapterConformanceFixtures,
 ): AdapterConformanceReport {
   const failures: string[] = []
+  if (typeof adapter.version !== 'string' || !adapter.version.trim()) failures.push('Adapter has no declared version.')
+  if (!Array.isArray(adapter.supportedOperations) || adapter.supportedOperations.length === 0) failures.push('Adapter declares no supported operation.')
   const base = {
     planId: 'conformance-plan',
     projectRoot: '/conformance-repo',

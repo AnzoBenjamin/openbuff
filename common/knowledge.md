@@ -6,6 +6,10 @@
 - The reconstructable Base2 repair function must treat canonical structured-validation helpers as parity fixtures. Missing targets, missing usable evidence, incomplete/no claims and no-op proposals remain unresolved rather than minting fix or completion claims.
 - Synchronize every starter-agent tool mirror after a diagnostic handoff schema change. Those generated types describe only the handoff evidence; current editor ownership and kernel mutation admission remain separate checks.
 
+## Verification plans (TV-01)
+
+- `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. Passing results require complete declared coverage; a runtime suite must report a positive number of passing required cases without skips. `common/src/util/verification-targets.ts` provides metadata-only target descriptors and rechecks the operation on the selected owner; the recipe fingerprint records available metadata, not verified tool or input identity.
+
 ## Native repository intelligence completion
 
 - `common/src/types/contracts/repository-intelligence.ts` carries the shared v2 contracts used by the native Rust runtime, indexer, SDK, and CLI, including bounded query and evidence payloads. `query-index.ts` exposes the aligned retrieval modes and request bounds.
