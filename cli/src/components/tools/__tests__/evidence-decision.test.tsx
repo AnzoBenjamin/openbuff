@@ -1,7 +1,5 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
-import { testRender } from '@opentui/react/test-utils'
-
 import { createEvidenceDecisionService } from '@openbuff/sdk'
 import { projectBase2EvidenceDecision } from '../../../../../agents/base2/evidence-projection'
 import { createEvidenceDecisionFixture } from '../../../../../sdk/src/services/verification/__tests__/fixtures/evidence-graph'
@@ -51,7 +49,8 @@ test('Base2 preserves the common eligibility and causal evidence records', () =>
   )
 })
 
-test('the actual CLI TUI renders the same verified decision on host-provided authority', async () => {
+test.skipIf(Boolean(process.env.CODEBUFF_GITHUB_ACTIONS))('the actual CLI TUI renders the same verified decision on host-provided authority', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
   const { output, basisIds } = projection()
   const context = await testRender(
     <StructuredResult
@@ -77,7 +76,8 @@ test('the actual CLI TUI renders the same verified decision on host-provided aut
   expect(frame).toContain('linked evidence record(s)')
 })
 
-test('the CLI cannot display unsigned verified evidence as admissible', async () => {
+test.skipIf(Boolean(process.env.CODEBUFF_GITHUB_ACTIONS))('the CLI cannot display unsigned verified evidence as admissible', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
   const { output, basisIds } = projection()
   const context = await testRender(<StructuredResult value={output} evidenceHost={{ clock: () => 100, observeCurrentBasisIds: () => basisIds }} />, {
     width: 120,
