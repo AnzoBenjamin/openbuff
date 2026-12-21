@@ -259,6 +259,7 @@ const GUIDE_DRIFT_OVERRIDES: Partial<Record<GuidePath, GuideDriftOverride>> = {
 type DriftExemptGuide =
   | 'agents/guides/editor-writers-and-repair.md'
   | 'agents/guides/knowledge-files.md'
+  | 'agents/guides/verification-targets.md'
 
 const DRIFT_EXEMPT_GUIDES = new Set<DriftExemptGuide>([
   // Spawn-contract documentation referenced from specialist-routing.md; it
@@ -267,6 +268,9 @@ const DRIFT_EXEMPT_GUIDES = new Set<DriftExemptGuide>([
   // Knowledge-file conventions; the runtime injects knowledge files directly,
   // so no exported prompt-section constant mirrors this guide.
   'agents/guides/knowledge-files.md',
+  // Registry-backed verification guidance points at generated support docs
+  // and code owners; it does not duplicate a Base2 system-prompt section.
+  'agents/guides/verification-targets.md',
 ])
 
 /**

@@ -1,5 +1,9 @@
 # Common Package Knowledge
 
+## Verification plans (TV-01)
+
+- `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. `common/src/util/verification-targets.ts` provides metadata-only target descriptors, not invented language-server capabilities or a verified-language count.
+
 ## Native repository intelligence completion
 
 - `common/src/types/contracts/repository-intelligence.ts` carries the shared v2 contracts used by the native Rust runtime, indexer, SDK, and CLI, including bounded query and evidence payloads. `query-index.ts` exposes the aligned retrieval modes and request bounds.

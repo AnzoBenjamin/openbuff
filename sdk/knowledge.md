@@ -1,5 +1,9 @@
 # SDK Package Knowledge
 
+## Verification recipes (TV-01)
+
+- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. Native fixtures cover Rust/C, Rust/Wasm, PyO3/Python and schema/client profiles. Tool availability is reported per attempt; descriptor counts are not verified-language counts.
+
 ## Native repository intelligence completion
 
 - `sdk/src/tools/query-index.ts`, `services/repository-intelligence.ts`, and the MCP query adapter share the bounded native v2 index path. Installed SDK ESM and CommonJS consumers resolve and verify their packaged native assets rather than relying on repository-local Rust binaries.

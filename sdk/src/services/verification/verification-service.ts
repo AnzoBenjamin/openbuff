@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 
 import {
@@ -8,6 +9,9 @@ import {
 } from '@codebuff/common/types/toolchain-verification'
 
 import { type createVerificationAdapterRegistry } from './adapter-registry'
+import { createVerificationArtifactStore } from './artifact-store'
+import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
+import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
 import {
   applyVerifiedCandidate,
   captureInputManifest,
@@ -42,6 +46,8 @@ export type VerificationServiceOptions = Readonly<{
   evidenceDir: string
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
+  inventory?: readonly VerificationInventoryFile[]
+  compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
 
 /**
@@ -166,6 +172,41 @@ export function createToolchainVerificationService(options: VerificationServiceO
     }
   }
 
+  const discoverTarget = (input: Omit<Parameters<typeof discoverVerificationTarget>[0], 'inventory'>) => {
+    return discoverVerificationTarget({
+      ...input,
+      inventory: options.inventory ?? [],
+    })
+  }
+
+  const verifyComposite = async (input: {
+    steps: Parameters<typeof executeCompositeVerificationPlan>[0]['steps']
+    wallClockMs?: number
+    maxOutputBytes?: number
+    maxConcurrentChecks?: number
+    maxProcesses?: number
+    maxFanout?: number
+    signal?: AbortSignal
+    runTool: CompositeAdapterContext['runTool']
+  }): Promise<CompositeRunOutcome> => {
+    if (!options.compositeAdapters) throw new Error('No reviewed composite adapters are registered by this SDK host.')
+    fs.mkdirSync(options.scratchRoot, { recursive: true })
+    return executeCompositeVerificationPlan({
+      steps: input.steps,
+      adapters: options.compositeAdapters,
+      artifactStore: createVerificationArtifactStore(options.scratchRoot),
+      budgets: {
+        wallClockMs: input.wallClockMs ?? 120_000,
+        maxOutputBytes: input.maxOutputBytes ?? 64 * 1024,
+        ...(input.maxConcurrentChecks ? { maxConcurrentChecks: input.maxConcurrentChecks } : {}),
+        ...(input.maxProcesses ? { maxProcesses: input.maxProcesses } : {}),
+        ...(input.maxFanout ? { maxFanout: input.maxFanout } : {}),
+      },
+      signal: input.signal,
+      runTool: input.runTool,
+    })
+  }
+
   const readVerificationResult = (input: {
     resultId: string
     worktreeScope: string
@@ -174,7 +215,12 @@ export function createToolchainVerificationService(options: VerificationServiceO
     currentToolchainVersion?: string
   }) => evidenceStore.readAuthorized(input)
 
-  return { verifyCandidates, readVerificationResult }
+  return {
+    verifyCandidates,
+    readVerificationResult,
+    discoverTarget,
+    verifyComposite,
+  }
 }
 
 /**
