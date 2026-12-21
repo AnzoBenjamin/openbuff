@@ -124,8 +124,8 @@ export type VerificationServiceOptions = Readonly<{
   resolveAdvisoryScope?: (resultId: string) => {
     worktreeScope: string
     sessionId: string
-    currentManifestHash?: string
-    currentToolchainVersion?: string
+    currentManifestHash: string
+    currentToolchainVersion: string
     projectRoot: string
   } | undefined
   evidenceAuthority?: AuthorityVerifier
@@ -488,9 +488,14 @@ export function createToolchainVerificationService(
 
   const captureRunAdvisory = (resultId: string): VerificationAdvisoryReference | undefined => {
     const scope = options.resolveAdvisoryScope?.(resultId)
-    if (!scope) return undefined
+    if (!scope || typeof scope.worktreeScope !== 'string' || !scope.worktreeScope ||
+        typeof scope.sessionId !== 'string' || !scope.sessionId ||
+        !/^[a-f0-9]{64}$/.test(scope.currentManifestHash ?? '') ||
+        typeof scope.currentToolchainVersion !== 'string' || !scope.currentToolchainVersion || scope.currentToolchainVersion.length > 512 ||
+        typeof scope.projectRoot !== 'string' || !path.isAbsolute(scope.projectRoot)) return undefined
     const read = evidenceStore.readAuthorized({ resultId, ...scope })
-    return read.ok && read.effectiveFreshness !== 'stale' && read.record.result.projectRoot === scope.projectRoot
+    return read.ok && read.effectiveFreshness === 'fresh' && read.record.result.freshness === 'fresh' &&
+      read.record.result.projectRoot === scope.projectRoot
       ? captureAuthorizedVerificationAdvisory(read.record)
       : undefined
   }

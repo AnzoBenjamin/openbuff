@@ -1853,7 +1853,10 @@ async function runOnce(
   host: RunHostBootstrap,
 ): Promise<RunState> {
   const { snapshot, hostServices } = host
-  const base2Root = typeof agent === 'string' ? agent === 'base2' : agent.id === 'base2'
+  const base2Definition = typeof agent === 'string'
+    ? agentDefinitions?.findLast((definition) => definition.id === agent)
+    : agent
+  const base2Root = base2Definition?.programmaticConfig?.base2TurnContext === true
   if (!previousRun && verificationAdvisoryRef && workspaceSessionId && base2Root) {
     const advisory = consumeVerificationAdvisory({
       reference: verificationAdvisoryRef,

@@ -144,13 +144,15 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     const writer = publicationDaemon && await NativeRepositoryWriter.select(repo, publicationDaemon.socketPath)
     if (publicationDaemon && !writer) throw new Error('Expected the native publication writer')
     let approvalCalls = 0
+    let currentManifestHash = ''
     const service = createToolchainVerificationService({
       registry,
       evidenceDir: makeTempDir('openbuff-candidate-evidence-'),
       scratchRoot: makeTempDir('openbuff-candidate-scratch-'),
       supportedProfiles: ['native-sandbox'],
       qualifiedHost: native.host,
-      resolveAdvisoryScope: () => ({ worktreeScope: 'fixture', sessionId: 'compiler-test', projectRoot: repo }),
+      resolveAdvisoryScope: () => currentManifestHash ? ({ worktreeScope: 'fixture', sessionId: 'compiler-test', projectRoot: repo,
+        currentManifestHash, currentToolchainVersion: version }) : undefined,
       ...(writer && { candidatePublication: {
         writer,
         observeWorktree: () => ({ worktreeScope: 'fixture', sessionId: 'compiler-test', generation: 'fixture-v1', inputClosure: 'complete-disk' as const }),
@@ -183,6 +185,9 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     })
     expect(result).toMatchObject({ ok: true, ranking: { winner: { candidateId: 'good' }, rejected: [{ candidateId: 'bad' }] } })
     if (!result.ok || !result.ranking.winner) throw new Error('Expected a qualified scratch compiler claim')
+    currentManifestHash = 'b'.repeat(64)
+    expect(service.captureRunAdvisory(result.ranking.winner.resultId)).toBeUndefined()
+    currentManifestHash = result.manifestHash
     expect(result.claimDecisions[result.ranking.winner.resultId]).toMatchObject({ eligibility: 'admissible', propertyVerdict: 'pass' })
     const advisoryRef = service.captureRunAdvisory(result.ranking.winner.resultId)
     expect(advisoryRef).toBeDefined()
