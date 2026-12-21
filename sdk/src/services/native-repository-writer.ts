@@ -30,6 +30,8 @@ export const usesNativeRepositoryWriter = (fs: CodebuffFileSystem) => nativeFile
 export const markNativeRepositoryFileSystem = (fs: CodebuffFileSystem, writer: NativeRepositoryWriter) =>
   nativeFileSystems.set(fs, writer)
 
+export const MAX_NATIVE_PUBLICATION_GROUP_FILES = 16
+
 export type NativeTransactionFile = Omit<NativeTransactionChange, 'generation' | 'scope' | 'contentHex'> & {
   path: PathLike
   content: string | null
@@ -93,8 +95,15 @@ export class NativeRepositoryWriter {
       scope: this.scopeFor(filePath),
       contentHex: content === null ? null : Buffer.from(content).toString('hex'),
     }))
-    if (beforePublish && (changes.length !== 1 || !changes[0]?.expectedIdentity || changes[0].basis === null || changes[0].contentHex === null))
-      throw new RepositoryAuthorityRefusal('unsupported-publication-check', 'publication checks require one identity-bound existing-file replacement')
+    if (beforePublish) {
+      const limit = process.platform === 'linux' ? MAX_NATIVE_PUBLICATION_GROUP_FILES : 1
+      if (changes.length < 1 || changes.length > limit ||
+          new Set(changes.map(change => change.scope)).size !== changes.length ||
+          changes.some(change => !change.expectedIdentity || change.basis === null ||
+            change.contentHex === null || change.securityFrom !== undefined)) {
+        throw new RepositoryAuthorityRefusal('unsupported-publication-check', 'publication checks require a supported group of distinct identity-bound existing-file replacements')
+      }
+    }
     if (changes.reduce((total, row) => total + (row.contentHex?.length ?? 0), 0) > 8 * 1024 * 1024 ||
         Buffer.byteLength(JSON.stringify(changes)) > 8 * 1024 * 1024 + 50 * 1024) {
       throw new RepositoryAuthorityRefusal('content-too-large', 'a native file group is limited to 4 MiB of new content')

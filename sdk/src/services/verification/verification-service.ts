@@ -153,6 +153,7 @@ export function createToolchainVerificationService(
     writer: options.candidatePublication.writer,
     observeWorktree: options.candidatePublication.observeWorktree.bind(options.candidatePublication),
     requestApproval: options.candidatePublication.requestApproval.bind(options.candidatePublication),
+    requestGroupApproval: options.candidatePublication.requestGroupApproval?.bind(options.candidatePublication),
     signal: options.candidatePublication.signal,
   })
   const reduceCandidateClaim = createCandidateClaimReducer()
@@ -265,7 +266,7 @@ export function createToolchainVerificationService(
     )) return { ok: false, reason: 'Candidate request toolchain identity disagrees with the admitted recipe or baseline.' }
 
     const evaluations: CandidateEvaluation[] = []
-    const publicationPatches = new Map<string, MaterializedCandidate['patches'][number]>()
+    const publicationPatches = new Map<string, MaterializedCandidate['patches']>()
     const claimDecisions: Record<string, CandidateClaimDecision> = Object.create(null)
     const rejected: { candidateId: string; reason: string }[] = []
     const stagingRoot = fs.mkdtempSync(path.join(scratchRoot, 'candidates-'))
@@ -363,8 +364,8 @@ export function createToolchainVerificationService(
           continue
         }
         claimDecisions[result.resultId] = decision
-        if (sourceGuard && staged.candidate.patches.length === 1) {
-          publicationPatches.set(result.resultId, staged.candidate.patches[0]!)
+        if (sourceGuard && staged.candidate.patches.length > 0) {
+          publicationPatches.set(result.resultId, staged.candidate.patches)
         }
         evaluations.push({
           candidateId: cand.candidateId,
@@ -384,10 +385,10 @@ export function createToolchainVerificationService(
       requiredConfirmations: plan.budgets.repeatConfirmations,
     })
     const winner = ranking.winner
-    const patch = winner && publicationPatches.get(winner.resultId)
-    const publication = winner && patch && publicationHost && publicationWorkspace && sourceGuard
+    const patches = winner && publicationPatches.get(winner.resultId)
+    const publication = winner && patches && publicationHost && publicationWorkspace && sourceGuard
       ? createCandidatePublication({ host: publicationHost, projectRoot: manifest.projectRoot, workspace: publicationWorkspace,
-          baseline: sourceGuard, recipe: candidateRecipe, candidateId: winner.candidateId, resultId: winner.resultId, patch })
+          baseline: sourceGuard, recipe: candidateRecipe, candidateId: winner.candidateId, resultId: winner.resultId, patches })
       : undefined
     return {
       ok: true,
