@@ -2,6 +2,8 @@
 
 ## Verification recipes and evidence host (TV-01 and TV-21)
 
+- The SDK projection uses a host clock and current-basis observer.
+
 - `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery and typed composite execution. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
 - `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` uses the host clock and current basis observer, not an imported timestamp or an asserted basis, to reduce the same common graph for SDK and JSON callers. That read-only projection does not grant approvals.
 

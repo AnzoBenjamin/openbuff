@@ -2,6 +2,8 @@
 
 ## Structured verification evidence (TV-21)
 
+- Host projections are refreshed against current authority and basis state.
+
 - `cli/src/components/tools/evidence-decision.ts` reads the V1 evidence-wire DTO. The renderer recalculates current eligibility only against a host-supplied verifier, clock and independently observed basis. A timestamp or basis in wire data cannot make a historical observation current.
 - `evidence-decision-view.tsx` shows eligibility, property outcome and evidence kind. The mounted test supplies an independently held fixture basis rather than recovering authority from the view payload; its native renderer is skipped on hosted CI workers and remains a local TUI check. Read-only presentation is not an active verification workflow or artifact-read grant.
 
