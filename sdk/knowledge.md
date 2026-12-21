@@ -2,14 +2,16 @@
 
 
 ## Qualified execution (TV-02)
-=======
+
+- Qualified execution is host-authority bound. Linux verifies and seals the selected executable before `execveat`, binds an exact scrubbed environment and input closure, and refuses uncertain cleanup, pre-entry cancellation, output truncation or basis drift.
+- Candidate selection requires a host-reviewed compiler recipe and canonical evidence. Scratch claims never grant live write authority; publication requires a separate guarded native writer and fresh live validation.
+
 ## Structured file-change diagnostics (TV-05a)
 
 - `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. Only an absolute span under the checked project root is actionable; an unqualified relative span is retained without repair authority. Hook identity is hashed and the fixture carries it through the wire. No second Cargo command is run.
 - Host-captured execution and cleanup evidence remains authoritative. A structural-first diagnostic read accompanies, not replaces, the bounded raw-output evidence path.
 
-## Verification recipes (TV-01)
-
+## Qualified execution controls (TV-02)
 
 - `verification/qualified-executor.ts` and `qualified-types.ts` accept only registered host objects; a profile label cannot select execution. Inputs use bounded, credential-excluding immutable snapshots, a sibling private scratch, content-hashed read-only caches, and host-scoped environment/executable/argv/deadline identities. Incomplete output, drift, unsupported profiles, cancellation, missing enforcement, or uncertain cleanup cannot produce a property pass.
 - `native-exec.ts` keeps ordinary native stdout/stderr unavailable. The qualified opt-in binds a one-shot owner-scoped launch to the exact scrubbed environment and input snapshot. Linux verifies and seals the ELF image before `execveat`; a cancelled pre-entry attempt cannot start the target. Stream and cleanup observations are required for credit, and uncertain process cleanup retains ownership instead of reporting completion. No aggregate native memory-limit capability is advertised.
@@ -23,6 +25,11 @@
 
 - `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery and typed composite execution. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
 - `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` uses the host clock and current basis observer, not an imported timestamp or an asserted basis, to reduce the same common graph for SDK and JSON callers. That read-only projection does not grant approvals.
+
+## Guarded candidate publication (TV-03)
+
+- `createToolchainVerificationService` can offer a host-only publication action for a ranked Linux single-file winner. The host must select a native repository writer, observe a complete disk-only input closure and generation, and separately approve the exact before/after preview. An approval is short-lived and single-use. The writer rechecks declared dependencies, file identity and tool identity at its publication checkpoint. A successful write still requires independent live validation; unsupported or unconfirmed publication is never credited.
+- The real-daemon acceptance test requires `OPENBUFF_TEST_AUTHORITY_BINARY` and runs in the Linux Rust SDK boundary lane. The compiler-to-publication round trip additionally needs the existing opt-in qualified execution host. Neither case enables model-facing mutation authority.
 
 ## Native repository intelligence completion
 

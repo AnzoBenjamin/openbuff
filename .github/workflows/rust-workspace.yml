@@ -122,6 +122,10 @@ jobs:
           test -s "$evidence/fixture-a/receipt.json"
           test -s "$evidence/adverse/receipt.json"
           test -s "$evidence/plan-terminal/result.json"
+          OPENBUFF_TEST_AUTHORITY_BINARY="$native" \
+            bun --no-env-file --no-install test --isolate \
+              sdk/src/services/verification/__tests__/candidate-publication.integration.test.ts \
+              2>&1 | tee "$evidence/candidate-publication.log"
           test -x "$native" && test -x rust/target/release/openbuff-intelligence
           OPENBUFF_TEST_AUTHORITY_BINARY="$native" OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1 \
             bun --no-env-file --no-install test --isolate \

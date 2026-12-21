@@ -760,6 +760,15 @@ export {
 export type { VerificationServiceOptions } from './services/verification/verification-service'
 export type { CandidateCompilerRecipe, CandidateClaimDecision } from './services/verification/candidate-claim'
 export type {
+  CandidatePublication,
+  CandidatePublicationApproval,
+  CandidatePublicationHost,
+  CandidatePublicationOutcome,
+  CandidatePublicationPreview,
+  CandidatePublicationRefusal,
+  CandidatePublicationWorkspace,
+} from './services/verification/candidate-publication'
+export type {
   AuthorityVerifier,
   ClaimDecisionInput,
   EvidenceGraph,

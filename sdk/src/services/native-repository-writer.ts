@@ -61,6 +61,11 @@ export class NativeRepositoryWriter {
     private readonly selected: AuthorityRecord,
   ) {}
 
+  /** The writer pins the selected root, repository and epoch again at dispatch. */
+  isBoundToProjectRoot(root: string): boolean {
+    return root === this.root
+  }
+
   async commit(filePath: PathLike, data: CodebuffFileContent, basis: string | null): Promise<CodebuffConditionalCommitResult> {
     const scope = this.scopeFor(filePath)
     const content = typeof data === 'string'
@@ -103,9 +108,13 @@ export class NativeRepositoryWriter {
         }, beforePublish ? async () => {
           try { await beforePublish() }
           catch (error) { checkError = error; throw error }
-        } : undefined)
+        } : undefined).catch(error => {
+          if (checkError !== undefined && error instanceof RepositoryAuthorityRefusal &&
+              error.code === 'publication-check-refused') throw checkError
+          throw error
+        })
         // A verified committed result wins even if cancellation arrives later.
-        if (outcome.status !== 'committed' && checkError !== undefined) throw checkError
+        if (outcome.status === 'aborted' && checkError !== undefined) throw checkError
         return outcome
       } catch (error) {
         throw this.commitFailure(error)
@@ -151,9 +160,28 @@ export class NativeRepositoryWriter {
         }
         return await operation(client, record.epoch, ticket, generations)
       } finally {
-        // A failed release cannot undo an acknowledged commit. Leases expire.
-        await Promise.all([...generations].map(([scope, generation]) =>
-          client.leaseRelease(record.epoch, ticket, scope, generation).catch(() => {})))
+        // A refused publication challenge closes the original connection. Try
+        // releasing the same fenced leases on a fresh connection to the same
+        // authority. A failed release cannot undo a commit; leases expire.
+        const release = async (connection: RepositoryAuthorityClient) => {
+          await Promise.all([...generations].map(([scope, generation]) =>
+            connection.leaseRelease(record.epoch, ticket, scope, generation)))
+        }
+        try {
+          await release(client)
+        } catch {
+          if (generations.size > 0 && !client.connected) {
+            try {
+              const next = await RepositoryAuthorityClient.connect({ socketPath: this.socketPath })
+              try {
+                if (next.record.backend === 'native' && next.record.root === record.root &&
+                    next.record.repositoryId === record.repositoryId && next.record.epoch === record.epoch) {
+                  await release(next.client)
+                }
+              } finally { next.client.close() }
+            } catch { /* The original lease expires; never change the write outcome. */ }
+          }
+        }
       }
     } finally {
       client.close()

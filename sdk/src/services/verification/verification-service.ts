@@ -36,11 +36,18 @@ import {
   type CandidateCompilerRecipe,
 } from './candidate-claim'
 import {
+  captureCandidatePublicationWorkspace,
+  createCandidatePublication,
+  type CandidatePublication,
+  type CandidatePublicationHost,
+} from './candidate-publication'
+import {
   materializeCandidate,
   type CandidateApplyApproval,
   type CandidateApplyResult,
   type CandidatePatchFile,
   type InputManifest,
+  type MaterializedCandidate,
 } from './candidate-staging'
 import {
   createVerificationEvidenceStore,
@@ -54,15 +61,20 @@ import {
 } from './qualified-executor'
 import {
   assertQualifiedAllocation,
+  captureQualifiedSourceGuard,
   digestQualifiedInputFiles,
   prepareQualifiedInput,
+  type QualifiedSourceGuard,
 } from './qualified-inputs'
 
 const INPUT_LIMITS = Object.freeze({ maxFiles: 4096, maxBytesPerFile: 8 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024 })
 const digest = (value: Buffer | string) => createHash('sha256').update(value).digest('hex')
 
 /** Do not read arbitrary checkout paths through the legacy staging helper. */
-function captureCandidateInput(projectRoot: string, declaredInputs: readonly string[], scratchRoot: string): InputManifest {
+function captureCandidateInput(projectRoot: string, declaredInputs: readonly string[], scratchRoot: string, guardSource: boolean): {
+  manifest: InputManifest
+  sourceGuard?: QualifiedSourceGuard
+} {
   const pinned = prepareQualifiedInput({ sourceRoot: projectRoot, includeFiles: declaredInputs, scratchParent: scratchRoot, limits: INPUT_LIMITS })
   try {
     const files = declaredInputs.map((relativePath) => {
@@ -75,7 +87,12 @@ function captureCandidateInput(projectRoot: string, declaredInputs: readonly str
     if (digestQualifiedInputFiles(files.map((file) => ({ path: file.relativePath, bytes: file.bytes }))) !== pinned.ownershipDigest) {
       throw new Error('Candidate baseline snapshot differs from the admitted bytes.')
     }
-    return { projectRoot, manifestHash: pinned.ownershipDigest, files }
+    let sourceGuard: QualifiedSourceGuard | undefined
+    if (guardSource) {
+      try { sourceGuard = captureQualifiedSourceGuard(pinned) }
+      catch { /* A snapshot can be verified even when it cannot back live publication. */ }
+    }
+    return { manifest: { projectRoot, manifestHash: pinned.ownershipDigest, files }, sourceGuard }
   } finally {
     pinned.cleanupPrivateRoot()
   }
@@ -106,6 +123,8 @@ export type VerificationServiceOptions = Readonly<{
   observeCurrentEvidenceBases?: NonNullable<Parameters<typeof createEvidenceDecisionService>[0]['observeCurrentBasisIds']>
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
+  /** Default off. This trusted host must prove the disk closure and ask the operator separately. */
+  candidatePublication?: CandidatePublicationHost
 }>
 
 /**
@@ -129,6 +148,12 @@ export function createToolchainVerificationService(
     args: Object.freeze([...options.candidateCompilerRecipe.args]),
     inputs: Object.freeze([...options.candidateCompilerRecipe.inputs]),
     protectedInputs: Object.freeze({ ...options.candidateCompilerRecipe.protectedInputs }),
+  })
+  const publicationHost = options.candidatePublication && Object.freeze({
+    writer: options.candidatePublication.writer,
+    observeWorktree: options.candidatePublication.observeWorktree.bind(options.candidatePublication),
+    requestApproval: options.candidatePublication.requestApproval.bind(options.candidatePublication),
+    signal: options.candidatePublication.signal,
   })
   const reduceCandidateClaim = createCandidateClaimReducer()
 
@@ -154,6 +179,8 @@ export function createToolchainVerificationService(
         claimDecisions: Readonly<Record<string, CandidateClaimDecision>>
         /** Verification ranks a scratch candidate. It grants no live-write authority. */
         applyWinner: (approval: CandidateApplyApproval) => CandidateApplyResult
+        /** Separate host-only approval and publication for the exact ranked winner, when supported. */
+        publication?: CandidatePublication
       }
     | { ok: false; reason: string }
   > => {
@@ -215,9 +242,12 @@ export function createToolchainVerificationService(
       return { ok: false, reason: 'Candidates must be unique, bounded, and modify only declared inputs.' }
     }
     const startedAt = performance.now()
+    const workspace = publicationHost && captureCandidatePublicationWorkspace(publicationHost)
+    const publicationWorkspace = workspace?.worktreeScope === worktreeScope && workspace.sessionId === sessionId ? workspace : undefined
     let manifest: InputManifest
+    let sourceGuard: QualifiedSourceGuard | undefined
     try {
-      manifest = captureCandidateInput(plan.projectRoot, declaredInputs, scratchRoot)
+      ({ manifest, sourceGuard } = captureCandidateInput(plan.projectRoot, declaredInputs, scratchRoot, Boolean(publicationWorkspace)))
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : 'Candidate input capture failed.' }
     }
@@ -235,6 +265,7 @@ export function createToolchainVerificationService(
     )) return { ok: false, reason: 'Candidate request toolchain identity disagrees with the admitted recipe or baseline.' }
 
     const evaluations: CandidateEvaluation[] = []
+    const publicationPatches = new Map<string, MaterializedCandidate['patches'][number]>()
     const claimDecisions: Record<string, CandidateClaimDecision> = Object.create(null)
     const rejected: { candidateId: string; reason: string }[] = []
     const stagingRoot = fs.mkdtempSync(path.join(scratchRoot, 'candidates-'))
@@ -332,6 +363,9 @@ export function createToolchainVerificationService(
           continue
         }
         claimDecisions[result.resultId] = decision
+        if (sourceGuard && staged.candidate.patches.length === 1) {
+          publicationPatches.set(result.resultId, staged.candidate.patches[0]!)
+        }
         evaluations.push({
           candidateId: cand.candidateId,
           result,
@@ -349,9 +383,16 @@ export function createToolchainVerificationService(
       expectedManifestHash: manifest.manifestHash,
       requiredConfirmations: plan.budgets.repeatConfirmations,
     })
+    const winner = ranking.winner
+    const patch = winner && publicationPatches.get(winner.resultId)
+    const publication = winner && patch && publicationHost && publicationWorkspace && sourceGuard
+      ? createCandidatePublication({ host: publicationHost, projectRoot: manifest.projectRoot, workspace: publicationWorkspace,
+          baseline: sourceGuard, recipe: candidateRecipe, candidateId: winner.candidateId, resultId: winner.resultId, patch })
+      : undefined
     return {
       ok: true,
       manifestHash: manifest.manifestHash,
+      ...(publication && { publication }),
       ranking: Object.freeze({ ...ranking, rejected: Object.freeze([...rejected, ...ranking.rejected]) }),
       claimDecisions: Object.freeze(claimDecisions),
       applyWinner: () => ({
