@@ -2,6 +2,8 @@
 
 
 ## Verification evidence decisions and qualified execution (TV-01, TV-02 and TV-21)
+
+- Current claim decisions use host-observed receipt and basis freshness.
 =======
 ## Structured validation handoffs (TV-05a)
 
