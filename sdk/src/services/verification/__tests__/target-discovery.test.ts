@@ -102,6 +102,37 @@ describe('TV-01 metadata-only target discovery', () => {
     expect(launches).toBe(0)
   })
 
+  test('checks the operation on the discovered owner before probing', async () => {
+    let probes = 0
+    const result = await discoverVerificationTarget({
+      projectRoot: '/repo', targetPath: 'proof/Typed.v', operation: 'replay',
+      inventory: metadata([['proof/_CoqProject', 'file']]),
+      probe: async () => { probes++; return observation() },
+    })
+    expect(result).toMatchObject({ status: 'unsupported-operation', descriptor: { id: 'model.coq' } })
+    expect(result.recipeId).toBeUndefined()
+    expect(probes).toBe(0)
+  })
+
+  test('keys the discovery recipe on target, manifest, compiler config and captured locks', async () => {
+    const discover = (targetPath: string, config: string, lock: string, command: string) => discoverVerificationTarget({
+      projectRoot: '/repo', targetPath, operation: 'test',
+      inventory: metadata([
+        ['sdk/package.json', 'file', JSON.stringify({ scripts: { test: command } })],
+        ['sdk/tsconfig.json', 'file', JSON.stringify({ compilerOptions: { target: config } })],
+        ['bun.lock', 'file', lock],
+      ]),
+    })
+    const original = await discover('sdk/src/a.ts', 'ES2020', 'lock-1', 'fixture test')
+    expect(original.compilerFlags).toEqual({ target: 'ES2020' })
+    for (const request of [
+      discover('sdk/src/b.ts', 'ES2020', 'lock-1', 'fixture test'),
+      discover('sdk/src/a.ts', 'ES2022', 'lock-1', 'fixture test'),
+      discover('sdk/src/a.ts', 'ES2020', 'lock-2', 'fixture test'),
+      discover('sdk/src/a.ts', 'ES2020', 'lock-1', 'fixture check'),
+    ]) expect((await request).recipeId).not.toBe(original.recipeId)
+  })
+
   test('reports incompatible tool versions instead of silently accepting them', async () => {
     const result = await discoverVerificationTarget({
       projectRoot: '/repo', targetPath: 'native/src/main.zig', descriptorId: 'language.zig',

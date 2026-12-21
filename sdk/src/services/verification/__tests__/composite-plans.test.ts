@@ -67,6 +67,15 @@ describe('TV-01 composite graph validation', () => {
     expect(validate(base).ok).toBe(expected)
   })
 
+  test('canonicalizes graph order and excludes unrelated registered versions from recipe identity', () => {
+    const first = validate()
+    const second = validateCompositeVerificationSteps({
+      steps: steps().reverse().map((step) => ({ ...step, dependsOnStepIds: step.dependsOnStepIds ?? [] })),
+      adapterVersions: { ...versions, unrelated: '3' },
+    })
+    expect(first.ok && second.ok && first.value.recipeId === second.value.recipeId).toBe(true)
+  })
+
   test('enforces maximum fan-out before scheduling', () => {
     expect(validate(steps(), 1).ok).toBe(false)
   })

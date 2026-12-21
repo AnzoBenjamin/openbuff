@@ -2,7 +2,7 @@
 
 ## Verification recipes (TV-01)
 
-- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. Native fixtures cover Rust/C, Rust/Wasm, PyO3/Python and schema/client profiles. Tool availability is reported per attempt; descriptor counts are not verified-language counts.
+- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
 
 ## Native repository intelligence completion
 

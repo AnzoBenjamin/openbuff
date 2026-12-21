@@ -1,9 +1,8 @@
-import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
-import path from 'node:path'
 
 import {
   validateVerificationPlan,
+  type VerificationBudgets,
   type VerificationPlan,
   type VerificationResult,
 } from '@codebuff/common/types/toolchain-verification'
@@ -12,23 +11,9 @@ import { type createVerificationAdapterRegistry } from './adapter-registry'
 import { createVerificationArtifactStore } from './artifact-store'
 import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
 import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
-import {
-  applyVerifiedCandidate,
-  captureInputManifest,
-  materializeCandidate,
-  type CandidateApplyApproval,
-  type CandidatePatchFile,
-} from './candidate-staging'
-import {
-  createVerificationEvidenceStore,
-  rankVerificationCandidates,
-  type CandidateEvaluation,
-  type RankedCandidatesResult,
-} from './evidence-and-ranking'
-import {
-  executeQualifiedVerification,
-  type IsolationProfileKind,
-} from './qualified-executor'
+import type { applyVerifiedCandidate, CandidateApplyApproval, CandidatePatchFile } from './candidate-staging'
+import { createVerificationEvidenceStore, type RankedCandidatesResult } from './evidence-and-ranking'
+import type { IsolationProfileKind } from './qualified-executor'
 
 export type WorkspaceVerificationProjection = Readonly<{
   resultId: string
@@ -50,15 +35,11 @@ export type VerificationServiceOptions = Readonly<{
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
 
-/**
- * TV-05 Unified Verification Service.
- * Single host-owned entrypoint backing `verify_project`, `read_verification_result`,
- * `openbuff verify --json`, and `/verify` comparison views across TV-01 through TV-04.
- */
+/** SDK discovery and TV-01 fixture verification; candidate ranking and apply are not available here. */
 export function createToolchainVerificationService(options: VerificationServiceOptions) {
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
 
-  const verifyCandidates = async (input: {
+  const verifyCandidates = async (_input: {
     plan: VerificationPlan
     worktreeScope: string
     sessionId: string
@@ -76,101 +57,10 @@ export function createToolchainVerificationService(options: VerificationServiceO
         applyWinner: (approval: CandidateApplyApproval) => ReturnType<typeof applyVerifiedCandidate>
       }
     | { ok: false; reason: string }
-  > => {
-    const planValid = validateVerificationPlan(input.plan)
-    if (!planValid.ok) return { ok: false, reason: planValid.reason }
-
-    const adapter = options.registry.get(input.plan.adapterId)
-    if (!adapter) {
-      return { ok: false, reason: `Verification adapter "${input.plan.adapterId}" is not registered.` }
-    }
-
-    const captured = captureInputManifest(input.plan.projectRoot, input.declaredInputs)
-    if (!captured.ok) return { ok: false, reason: captured.reason }
-
-    const evaluations: CandidateEvaluation[] = []
-    const materializedById = new Map<string, ReturnType<typeof materializeCandidate>>()
-
-    for (const cand of input.candidates) {
-      const scratchDir = path.join(options.scratchRoot, `${input.plan.planId}-${cand.candidateId}-${randomUUID()}`)
-      const staged = materializeCandidate({
-        candidateId: cand.candidateId,
-        manifest: captured.manifest,
-        scratchDir,
-        patches: cand.patches,
-        protectedPaths: input.protectedPaths,
-      })
-      materializedById.set(cand.candidateId, staged)
-      if (!staged.ok) {
-        continue
-      }
-
-      const execRes = await executeQualifiedVerification({
-        executable: input.executable,
-        args: input.args,
-        cwd: scratchDir,
-        scratchDir,
-        effectClass: input.plan.effectClass,
-        requiredProfile: input.requiredProfile,
-        supportedProfiles: options.supportedProfiles,
-        timeoutMs: input.plan.budgets.wallClockMs,
-        maxOutputBytes: input.plan.budgets.maxOutputBytes,
-      })
-
-      if (execRes.status === 'refused') {
-        return { ok: false, reason: execRes.reason }
-      }
-
-      const decoded = adapter.decodeOutput({
-        planId: input.plan.planId,
-        projectRoot: input.plan.projectRoot,
-        scope: input.plan.targets.join(','),
-        inputManifestHash: captured.manifest.manifestHash,
-        stdout: execRes.stdout,
-        stderr: execRes.stderr,
-        exitCode: execRes.exitCode ?? 1,
-      })
-
-      evidenceStore.save({
-        worktreeScope: input.worktreeScope,
-        sessionId: input.sessionId,
-        result: decoded,
-      })
-
-      const changedBytes = staged.candidate.patches.reduce((sum, p) => sum + p.bytes.length, 0)
-      evaluations.push({
-        candidateId: cand.candidateId,
-        result: decoded,
-        changedBytes,
-      })
-    }
-
-    const ranking = rankVerificationCandidates(evaluations, {
-      expectedManifestHash: captured.manifest.manifestHash,
-      requiredConfirmations: input.plan.budgets.repeatConfirmations,
-    })
-
-    return {
-      ok: true,
-      manifestHash: captured.manifest.manifestHash,
-      ranking,
-      applyWinner: (approval) => {
-        const staged = materializedById.get(approval.candidateId)
-        if (!staged || !staged.ok) {
-          return {
-            ok: false,
-            code: 'APPROVAL_MISMATCH',
-            reason: `Candidate "${approval.candidateId}" is not staged for apply.`,
-          }
-        }
-        return applyVerifiedCandidate({
-          manifest: captured.manifest,
-          candidate: staged.candidate,
-          approval,
-        })
-      },
-    }
-  }
+  > => ({
+    ok: false,
+    reason: 'Candidate verification is unavailable until the TV-02 ownership-gated compiler executor is integrated.',
+  })
 
   const discoverTarget = (input: Omit<Parameters<typeof discoverVerificationTarget>[0], 'inventory'>) => {
     return discoverVerificationTarget({
@@ -180,30 +70,53 @@ export function createToolchainVerificationService(options: VerificationServiceO
   }
 
   const verifyComposite = async (input: {
-    steps: Parameters<typeof executeCompositeVerificationPlan>[0]['steps']
-    wallClockMs?: number
-    maxOutputBytes?: number
-    maxConcurrentChecks?: number
-    maxProcesses?: number
-    maxFanout?: number
     signal?: AbortSignal
-    runTool: CompositeAdapterContext['runTool']
-  }): Promise<CompositeRunOutcome> => {
+    runTool?: CompositeAdapterContext['runTool']
+  } & ({
+    plan: VerificationPlan
+    steps?: never
+  } | ({
+    plan?: never
+    steps: Parameters<typeof executeCompositeVerificationPlan>[0]['steps']
+  } & Partial<Pick<VerificationBudgets, 'wallClockMs' | 'maxOutputBytes' | 'maxConcurrentChecks' | 'maxProcesses' | 'maxFanout' | 'maxArtifactBytes'>>))): Promise<CompositeRunOutcome> => {
     if (!options.compositeAdapters) throw new Error('No reviewed composite adapters are registered by this SDK host.')
-    fs.mkdirSync(options.scratchRoot, { recursive: true })
-    return executeCompositeVerificationPlan({
-      steps: input.steps,
-      adapters: options.compositeAdapters,
-      artifactStore: createVerificationArtifactStore(options.scratchRoot),
-      budgets: {
+    const plan = input.plan
+    let steps: Parameters<typeof executeCompositeVerificationPlan>[0]['steps']
+    let budgets: VerificationBudgets
+    if (plan !== undefined) {
+      const valid = validateVerificationPlan(plan)
+      if (!valid.ok) throw new Error(valid.reason)
+      if (['steps', 'wallClockMs', 'maxOutputBytes', 'maxConcurrentChecks', 'maxProcesses', 'maxFanout', 'maxArtifactBytes', 'maxCandidates', 'repeatConfirmations']
+        .some((key) => Object.hasOwn(input, key))) throw new Error('A submitted composite plan cannot be overridden.')
+      if (plan.operation !== 'check' || !Array.isArray(plan.compositeSteps) ||
+        (plan.effectClass !== 'isolated-local' && plan.effectClass !== 'artifact-read')) {
+        throw new Error('Expected a composite check plan with a supported effect class.')
+      }
+      const adapter = Object.hasOwn(options.compositeAdapters, plan.adapterId) ? options.compositeAdapters[plan.adapterId]
+        : options.registry.get(plan.adapterId)
+      if (!adapter || adapter.id !== plan.adapterId || adapter.version !== plan.adapterVersion ||
+          ('supportedOperations' in adapter && !adapter.supportedOperations.includes(plan.operation))) {
+        throw new Error('The composite plan adapter or version is not registered for this operation.')
+      }
+      steps = plan.compositeSteps
+      budgets = plan.budgets
+    } else {
+      steps = input.steps
+      budgets = {
         wallClockMs: input.wallClockMs ?? 120_000,
         maxOutputBytes: input.maxOutputBytes ?? 64 * 1024,
-        ...(input.maxConcurrentChecks ? { maxConcurrentChecks: input.maxConcurrentChecks } : {}),
-        ...(input.maxProcesses ? { maxProcesses: input.maxProcesses } : {}),
-        ...(input.maxFanout ? { maxFanout: input.maxFanout } : {}),
-      },
+        maxConcurrentChecks: input.maxConcurrentChecks,
+        maxProcesses: input.maxProcesses,
+        maxFanout: input.maxFanout,
+        maxArtifactBytes: input.maxArtifactBytes,
+      }
+    }
+    fs.mkdirSync(options.scratchRoot, { recursive: true })
+    return executeCompositeVerificationPlan({
+      steps, budgets, adapters: options.compositeAdapters,
+      artifactStore: createVerificationArtifactStore(options.scratchRoot, budgets.maxArtifactBytes),
       signal: input.signal,
-      runTool: input.runTool,
+      runTool: plan?.effectClass === 'artifact-read' ? undefined : input.runTool,
     })
   }
 

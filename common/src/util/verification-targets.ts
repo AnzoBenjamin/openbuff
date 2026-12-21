@@ -160,7 +160,7 @@ export function descriptorsForTargetPath(filePath: string): readonly Verificatio
 }
 
 export function verificationTargetDescriptor(id: string): VerificationTargetDescriptor | undefined {
-  return VERIFICATION_TARGET_DESCRIPTORS[id]
+  return Object.hasOwn(VERIFICATION_TARGET_DESCRIPTORS, id) ? VERIFICATION_TARGET_DESCRIPTORS[id] : undefined
 }
 
 export function targetOperationSupport(

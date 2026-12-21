@@ -3,6 +3,20 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { VerificationArtifactBinding } from '@codebuff/common/types/toolchain-verification'
 
+export const DEFAULT_VERIFICATION_ARTIFACT_BYTES = 64 * 1024 * 1024
+export type VerificationArtifactOutputBytes = Readonly<{
+  outputKey: string
+  format: string
+  schemaId?: string
+  content: Buffer | string
+}>
+
+export function verificationArtifactByteLength(content: Buffer | string): number {
+  if (Buffer.isBuffer(content)) return content.length
+  if (typeof content === 'string') return Buffer.byteLength(content)
+  throw new Error('Artifact content must be a buffer or a string.')
+}
+
 export type ProducedVerificationArtifact = Readonly<{
   outputKey: string
   format: string
@@ -28,8 +42,9 @@ export type ConsumedVerificationArtifact = Readonly<{
   producerReceiptId: string
   consumerInvocationId: string
   path: string
-  /** Read the exact host-staged bytes. No alternate lookup or silent rebuild is allowed. */
+  /** Read the exact staged bytes. This accessor is not evidence of use. */
   read: () => Buffer
+  /** Diagnostic only. An adapter can read and discard the bytes. */
   readCount: () => number
 }>
 
@@ -47,8 +62,10 @@ function relativePath(value: string): string {
 }
 
 /** A private, host-owned CAS. Receipts cannot be supplied or annotated by an adapter. */
-export function createVerificationArtifactStore(rootDir: string, maxBytes = 64 * 1024 * 1024) {
+export function createVerificationArtifactStore(rootDir: string, maxBytes = DEFAULT_VERIFICATION_ARTIFACT_BYTES) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('Invalid verification artifact store bound.')
   const projectRoot = fs.realpathSync(rootDir)
+  const receipts = new WeakMap<VerificationProducerReceipt, { attemptNamespace?: string }>()
   let heldBytes = 0
 
   function contained(relative: string, allowMissing: boolean): string {
@@ -68,33 +85,52 @@ export function createVerificationArtifactStore(rootDir: string, maxBytes = 64 *
     return current
   }
 
-  function checkedBytes(content: Buffer | string): Buffer {
-    const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content)
-    heldBytes += bytes.length
-    if (heldBytes > maxBytes) throw new Error('Verification artifact storage budget exceeded.')
-    return bytes
+  function readChecked(file: string, expected: { sha256: string; byteLength: number }): Buffer {
+    const observed = contained(path.relative(projectRoot, file), false)
+    const fd = fs.openSync(observed, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    try {
+      const stat = fs.fstatSync(fd)
+      if (!stat.isFile() || stat.size !== expected.byteLength) throw new Error('Artifact size or digest does not match the producer receipt.')
+      const bytes = Buffer.alloc(expected.byteLength)
+      let offset = 0
+      while (offset < bytes.length) {
+        const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null)
+        if (count === 0) break
+        offset += count
+      }
+      if (offset !== bytes.length || fs.fstatSync(fd).size !== bytes.length || sha256(bytes) !== expected.sha256) {
+        throw new Error('Artifact size or digest does not match the producer receipt.')
+      }
+      return bytes
+    } finally {
+      fs.closeSync(fd)
+    }
   }
 
   function capture(input: {
     stepId: string
     revision: string
-    outputs: readonly { outputKey: string; format: string; content: Buffer | string }[]
+    outputs: readonly VerificationArtifactOutputBytes[]
+    attemptNamespace?: string
   }): VerificationProducerReceipt {
+    const totalBytes = input.outputs.reduce((total, entry) => total + verificationArtifactByteLength(entry.content), 0)
+    if (totalBytes > maxBytes - heldBytes) throw new Error('Verification artifact storage budget exceeded.')
     const outputs = input.outputs.map((entry) => {
-      const bytes = checkedBytes(entry.content)
+      const bytes = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content)
       const digest = sha256(bytes)
       const contentPath = contained(path.join('objects', digest), true)
       if (!fs.existsSync(contentPath)) {
-        fs.mkdirSync(path.dirname(contentPath), { recursive: true })
-        fs.writeFileSync(contentPath, bytes, { mode: 0o600, flag: 'wx' })
-        fs.chmodSync(contentPath, 0o400)
+        fs.mkdirSync(path.dirname(contentPath), { recursive: true, mode: 0o700 })
+        fs.writeFileSync(contentPath, bytes, { mode: 0o400, flag: 'wx' })
       }
-      const actual = fs.readFileSync(contentPath)
-      if (actual.length !== bytes.length || sha256(actual) !== digest) throw new Error('Verification artifact changed during capture.')
+      readChecked(contentPath, { sha256: digest, byteLength: bytes.length })
       return Object.freeze({ outputKey: entry.outputKey, format: entry.format, sha256: digest, byteLength: bytes.length, contentPath })
     })
-    const receiptId = `PR-${sha256(JSON.stringify([input.stepId, input.revision, outputs.map(({ contentPath, ...output }) => output)]))}`
-    return Object.freeze({ receiptId, stepId: input.stepId, revision: input.revision, outputs: Object.freeze(outputs) })
+    heldBytes += totalBytes
+    const receiptId = `PR-${sha256(JSON.stringify([input.attemptNamespace, input.stepId, input.revision, outputs.map(({ contentPath, ...output }) => output)]))}`
+    const receipt = Object.freeze({ receiptId, stepId: input.stepId, revision: input.revision, outputs: Object.freeze(outputs) })
+    receipts.set(receipt, { attemptNamespace: input.attemptNamespace })
+    return receipt
   }
 
   function materialize(input: {
@@ -103,18 +139,19 @@ export function createVerificationArtifactStore(rootDir: string, maxBytes = 64 *
     consumerStepId: string
     destinationNamespace: string
   }): ConsumedVerificationArtifact {
-    if (input.binding.producerStepId !== input.producer.stepId) throw new Error('Artifact producer revision does not match the consumer dependency.')
+    const admitted = receipts.get(input.producer)
+    if (!admitted || (admitted.attemptNamespace !== undefined && admitted.attemptNamespace !== input.destinationNamespace)) {
+      throw new Error('Artifact producer receipt is not owned by this store and attempt.')
+    }
+    if (input.binding.producerStepId !== input.producer.stepId) throw new Error('Artifact producer does not match the consumer dependency.')
     const artifact = input.producer.outputs.find((output) => output.outputKey === input.binding.outputKey)
     if (!artifact || artifact.format !== input.binding.format) throw new Error('Required artifact output is missing or has an incompatible format.')
-    const destination = contained(path.join('consumer', relativePath(input.destinationNamespace), input.consumerStepId, input.binding.slot), true)
-    if (fs.existsSync(destination)) throw new Error('Consumer materialization must start from an unused path.')
-    fs.mkdirSync(path.dirname(destination), { recursive: true })
-    fs.copyFileSync(artifact.contentPath, destination, fs.constants.COPYFILE_EXCL)
-    fs.chmodSync(destination, 0o400)
-    const digestAtRead = sha256(fs.readFileSync(destination))
-    if (digestAtRead !== artifact.sha256) throw new Error('Materialized artifact does not match its producer digest.')
+    const destination = contained(path.join('consumer', relativePath(input.destinationNamespace), relativePath(input.consumerStepId), relativePath(input.binding.slot)), true)
+    const bytes = readChecked(artifact.contentPath, artifact)
+    fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(destination, bytes, { mode: 0o400, flag: 'wx' })
     let reads = 0
-    const consumerInvocationId = `CI-${sha256([input.consumerStepId, input.binding.slot, input.producer.receiptId, digestAtRead].join('\n'))}`
+    const consumerInvocationId = `CI-${sha256(JSON.stringify([input.destinationNamespace, input.consumerStepId]))}`
     return Object.freeze({
       slot: input.binding.slot,
       producerStepId: input.producer.stepId,
@@ -126,10 +163,7 @@ export function createVerificationArtifactStore(rootDir: string, maxBytes = 64 *
       consumerInvocationId,
       path: destination,
       read: () => {
-        const bytes = fs.readFileSync(destination)
-        if (bytes.length !== artifact.byteLength || sha256(bytes) !== artifact.sha256) {
-          throw new Error('Consumer artifact changed after staging.')
-        }
+        const bytes = readChecked(destination, artifact)
         reads++
         return bytes
       },

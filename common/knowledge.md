@@ -2,7 +2,7 @@
 
 ## Verification plans (TV-01)
 
-- `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. Passing results require complete declared coverage; a runtime suite must report a positive number of passing required cases without skips. `common/src/util/verification-targets.ts` provides metadata-only target descriptors, not invented language-server capabilities or a verified-language count.
+- `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. Passing results require complete declared coverage; a runtime suite must report a positive number of passing required cases without skips. `common/src/util/verification-targets.ts` provides metadata-only target descriptors and rechecks the operation on the selected owner; the recipe fingerprint records available metadata, not verified tool or input identity.
 
 ## Native repository intelligence completion
 

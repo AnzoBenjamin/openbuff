@@ -475,6 +475,24 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Select explicit Rust compiler for TV-01 SDK fixtures
+        if: matrix.package == 'sdk'
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          toolchain: 1.99.1
+
+      - name: Resolve explicit TV-01 fixture tools
+        if: matrix.package == 'sdk'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc_path="$(rustup which rustc)"
+          cc_path="$(command -v cc)"
+          test -x "$rustc_path"
+          test -x "$cc_path"
+          printf 'OPENBUFF_VERIFICATION_RUSTC=%s\n' "$rustc_path" >> "$GITHUB_ENV"
+          printf 'OPENBUFF_VERIFICATION_CC=%s\n' "$cc_path" >> "$GITHUB_ENV"
+
       # The SDK memory-management suite also launches the CLI source entry.
       - name: Build SDK dist for CLI, agents and packaged code-map grammars
         if: matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'agents' || matrix.package == 'packages/code-map'
