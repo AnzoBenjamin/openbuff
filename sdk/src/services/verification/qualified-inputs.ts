@@ -48,6 +48,8 @@ type SnapshotFile = Readonly<{
 type AllocationState = {
   readonly privateRoot: string
   readonly rootIdentity: FileIdentity
+  readonly sourceRoot: string
+  readonly sourceIdentity: FileIdentity
   readonly files: readonly SnapshotFile[]
   readonly limits: QualifiedInputLimits
   state: 'active' | 'complete' | 'failed'
@@ -751,6 +753,8 @@ export function prepareQualifiedInput(
     allocations.set(allocation, {
       privateRoot,
       rootIdentity,
+      sourceRoot,
+      sourceIdentity,
       files,
       limits: Object.freeze({ ...input.limits }),
       state: 'active',
@@ -769,6 +773,85 @@ export function prepareQualifiedInput(
       }
     }
   }
+}
+
+type PublicationSourceFile = Readonly<{
+  path: string
+  sha256: string
+  byteLength: number
+  identity: Readonly<{ dev: string; ino: string }>
+}>
+
+export type QualifiedSourceGuard = Readonly<{
+  sourceRoot: string
+  manifestHash: string
+  findFile(relative: string): PublicationSourceFile | undefined
+  readBeforeText(relative: string): string
+  assertCurrent(postImage?: PublicationSourceFile): void
+}>
+
+/** Retain the physical basis checked during capture without retaining a second tree or its bytes. */
+export function captureQualifiedSourceGuard(allocation: QualifiedInputAllocation): QualifiedSourceGuard {
+  const state = allocations.get(allocation)
+  if (!state || state.state !== 'active') throw new Error('Source guard requires an active qualified allocation')
+  const { sourceRoot, sourceIdentity } = state
+  const entries = new Map(state.files.map(({ path, bytes, sourceIdentity: file }) => {
+    if (file.nlink !== 1n) throw new Error('Guarded publication requires single-link source files')
+    return [path, {
+      expected: file,
+      file: Object.freeze({ path, sha256: fileDigest(bytes), byteLength: bytes.length,
+        identity: Object.freeze({ dev: String(file.dev), ino: String(file.ino) }),
+      }),
+    }] as const
+  }))
+  const currentRoot = () => {
+    const root = captureSourceIdentity(sourceRoot)
+    // The native writer may stage a temporary file alongside a target. That
+    // can change directory timestamps, but never the physical checkout root.
+    if (root.dev !== sourceIdentity.dev || root.ino !== sourceIdentity.ino ||
+        root.mode !== sourceIdentity.mode || root.uid !== sourceIdentity.uid || root.gid !== sourceIdentity.gid) {
+      throw new Error('Verification checkout root changed')
+    }
+    return root
+  }
+  const read = (root: FileIdentity, relative: string, post?: PublicationSourceFile) => {
+    const entry = entries.get(relative)
+    if (!entry) throw new Error('Path not in the admitted verification closure')
+    const current = identity(assertSourcePath(sourceRoot, relative, 'file'))
+    const expected = post ?? entry.file
+    // Match bounded byte length and authority before opening the file.
+    if (current.nlink !== 1n || String(current.dev) !== expected.identity.dev ||
+        String(current.ino) !== expected.identity.ino || current.mode !== entry.expected.mode ||
+        current.uid !== entry.expected.uid || current.gid !== entry.expected.gid || current.size !== BigInt(expected.byteLength)) {
+      throw new Error(`Verification input identity changed: ${relative}`)
+    }
+    if (!post) assertIdentity(entry.expected, current, 'Verification source file')
+    const read = readSourceFile(sourceRoot, root, relative, current)
+    if (fileDigest(read.bytes) !== expected.sha256) throw new Error(`Verification input bytes changed: ${relative}`)
+    return read
+  }
+  return Object.freeze({
+    sourceRoot,
+    manifestHash: allocation.ownershipDigest,
+    findFile: (relative) => entries.get(relative)?.file,
+    readBeforeText(relative) {
+      const { bytes } = read(currentRoot(), relative)
+      const text = bytes.toString('utf8')
+      if (!Buffer.from(text).equals(bytes)) throw new Error('Guarded publication requires lossless UTF-8 text')
+      return text
+    },
+    assertCurrent(postImage) {
+      const root = currentRoot()
+      if (postImage && !entries.has(postImage.path)) throw new Error('Postimage is outside the admitted verification closure')
+      const checked = [...entries.keys()].map((relative) => ({ relative,
+        identity: read(root, relative, postImage?.path === relative ? postImage : undefined).identity,
+      }))
+      for (const { relative, identity: observed } of checked) {
+        assertIdentity(observed, identity(assertSourcePath(sourceRoot, relative, 'file')), 'Earlier publication input')
+      }
+      assertSourceRoot(root, sourceRoot)
+    },
+  })
 }
 
 export function assertQualifiedAllocation(

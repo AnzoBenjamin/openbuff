@@ -6,6 +6,7 @@ import path from 'node:path'
 import {
   assertQualifiedAllocation,
   canonicalPrivatePath,
+  captureQualifiedSourceGuard,
   prepareQualifiedInput,
 } from '../qualified-inputs'
 import { captureQualifiedCacheIdentity } from '../qualified-cache'
@@ -63,6 +64,19 @@ afterEach(() => {
 })
 
 describe('TV-02 qualified input snapshots', () => {
+  test('publication retains captured file identity independently of scratch lifetime', () => {
+    const selected = fixture({ 'entry.ts': 'current\n', 'dependency.ts': 'same\n' })
+    const allocation = prepare(selected, ['entry.ts', 'dependency.ts'])
+    const guard = captureQualifiedSourceGuard(allocation)
+    allocation.cleanupPrivateRoot()
+    expect(guard.readBeforeText('entry.ts')).toBe('current\n')
+    expect(() => guard.assertCurrent()).not.toThrow()
+    const dependency = path.join(selected.sourceRoot, 'dependency.ts')
+    const previous = path.join(selected.sourceRoot, 'previous.ts')
+    fs.renameSync(dependency, previous)
+    fs.writeFileSync(dependency, 'same\n')
+    expect(() => guard.assertCurrent()).toThrow(/input identity changed/)
+  })
   test('copies only selected coherent bytes, includes empty files, and regenerates a stable ownership digest', () => {
     const selected = fixture({
       'nested/z.ts': 'export const z = "fixture-z"\n',

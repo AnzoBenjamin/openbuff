@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   mkdtempSync,
@@ -16,6 +16,8 @@ import {
   createVerificationAdapterRegistry,
   type VerificationAdapter,
 } from '../adapter-registry'
+import { nativeBinary, startNativeRepositoryAuthority } from '../../../__tests__/fixtures/native-repository-authority'
+import { NativeRepositoryWriter } from '../../native-repository-writer'
 import { buildStructuredRepairHandoff } from '../repair-handoff'
 import {
   createQualifiedRealHost,
@@ -109,7 +111,7 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     ).toMatchObject({ ok: false, code: 'STALE_SNAPSHOT' })
   })
 
-  test.skipIf(process.env.OPENBUFF_TEST_QUALIFIED_NATIVE !== '1')('ranks only a qualified compiler result and never makes it a live write', async () => {
+  test.skipIf(process.env.OPENBUFF_TEST_QUALIFIED_NATIVE !== '1')('ranks qualified compiler results and requires a fresh host approval to publish', async () => {
     const repo = realpathSync(makeTempDir('openbuff-candidate-compiler-'))
     const executable = realpathSync(process.execPath)
     const version = `bun ${Bun.version}`
@@ -134,12 +136,29 @@ describe('TV-05 structured repair handoff and unified verification service', () 
       projectRoot: repo, artifact: qualifiedFixtureBinaries.native, bwrap: '/usr/bin/bwrap', runtimePaths: [executable],
     })
     hostCleanups.push(native.dispose)
+    const publicationDaemon = nativeBinary && process.platform === 'linux'
+      ? await startNativeRepositoryAuthority(repo, makeTempDir('openbuff-candidate-writer-'))
+      : undefined
+    if (publicationDaemon) hostCleanups.push(publicationDaemon.stop)
+    const writer = publicationDaemon && await NativeRepositoryWriter.select(repo, publicationDaemon.socketPath)
+    if (publicationDaemon && !writer) throw new Error('Expected the native publication writer')
+    let approvalCalls = 0
     const service = createToolchainVerificationService({
       registry,
       evidenceDir: makeTempDir('openbuff-candidate-evidence-'),
       scratchRoot: makeTempDir('openbuff-candidate-scratch-'),
       supportedProfiles: ['native-sandbox'],
       qualifiedHost: native.host,
+      ...(writer && { candidatePublication: {
+        writer,
+        observeWorktree: () => ({ worktreeScope: 'fixture', sessionId: 'compiler-test', generation: 'fixture-v1', inputClosure: 'complete-disk' as const }),
+        requestApproval: async (preview) => {
+          approvalCalls++
+          expect(preview).toMatchObject({ candidateId: 'good', path: target, after: 'export const answer = 42\n' })
+          const id = randomUUID()
+          return { sessionId: 'compiler-test', runId: id, turnId: id, taskId: 'fixture', actionId: id, attemptId: id }
+        },
+      }}),
       candidateCompilerRecipe: {
         projectRoot: repo, adapterId: 'bun-compiler-fixture', adapterVersion: '1', toolchainVersion: version,
         target, check: 'compile', executable, executableSha256: createHash('sha256').update(readFileSync(executable)).digest('hex'),
@@ -165,6 +184,19 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     expect(result.claimDecisions[result.ranking.winner.resultId]).toMatchObject({ eligibility: 'admissible', propertyVerdict: 'pass' })
     expect(result.applyWinner({ candidateId: 'good', manifestHash: result.manifestHash, evidenceId: result.ranking.winner.resultId })).toMatchObject({ ok: false })
     expect(readFileSync(path.join(repo, target), 'utf8')).toBe('export const current = 1\n')
+    expect(approvalCalls).toBe(0)
+    if (!writer) {
+      expect(result.publication).toBeUndefined()
+      return
+    }
+    if (!result.publication) throw new Error('Expected a host-only publication action for the winning candidate')
+    const approval = await result.publication.requestApproval()
+    if (approval.status !== 'approved') throw new Error(JSON.stringify(approval))
+    const published = await result.publication.apply(approval.reference)
+    expect(published).toMatchObject({ status: 'published', requiresLiveValidation: true })
+    expect(readFileSync(path.join(repo, target), 'utf8')).toBe('export const answer = 42\n')
+    expect(await result.publication.apply(approval.reference)).toMatchObject({ status: 'refused' })
+    expect(approvalCalls).toBe(1)
   }, 30_000)
 
   test('refuses candidate credit without a native host and a registered compiler recipe', async () => {
