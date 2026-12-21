@@ -166,10 +166,8 @@ export async function discoverVerificationTarget(input: {
 }): Promise<VerificationDiscoveryReport> {
   const sourcePath = normalizeRelative(input.targetPath)
   const rootOverride = input.rootOverride === undefined ? undefined : normalizeRelative(input.rootOverride)
-  const files = input.inventory.map((file) => ({
-    ...file,
-    normalizedPath: normalizeRelative(file.path) ?? basename(file.path.replace(/\\/g, '/')),
-  }))
+  const files = input.inventory.map((file) => ({ ...file, normalizedPath: normalizeRelative(file.path) }))
+  const byPath = new Map(files.map((file) => [file.normalizedPath, file]))
   const base = {
     schemaVersion: 1 as const,
     sourcePath: sourcePath ?? input.targetPath,
@@ -183,8 +181,8 @@ export async function discoverVerificationTarget(input: {
   if (sourcePath === undefined || (input.rootOverride !== undefined && rootOverride === undefined)) {
     return { ...base, status: 'invalid-input', unsupportedReason: 'Target or root is outside the canonical repository-relative scope.' }
   }
-  if (files.some((file) => normalizeRelative(file.path) === undefined)) {
-    return { ...base, status: 'invalid-input', unsupportedReason: 'Inventory contains a path outside the canonical repository-relative scope.' }
+  if (byPath.has(undefined) || byPath.size !== files.length) {
+    return { ...base, status: 'invalid-input', unsupportedReason: 'Inventory contains an unsafe or duplicate canonical path.' }
   }
   const selectedDescriptor = input.descriptorId === undefined ? undefined : verificationTargetDescriptor(input.descriptorId)
   if (input.descriptorId !== undefined && !selectedDescriptor) {
@@ -250,17 +248,8 @@ export async function discoverVerificationTarget(input: {
   if (roots.length === 0) {
     return { ...base, descriptor: selectedDescriptor ?? candidates[0], status: 'missing-root', unsupportedReason: 'The required root manifest or explicit override was not observed.' }
   }
-  let deepestOwnerDepth = -1
-  for (const entry of roots) {
-    deepestOwnerDepth = Math.max(deepestOwnerDepth, 'depth' in entry ? entry.depth : -1)
-  }
-  let selected = roots.filter((entry) => ('depth' in entry ? entry.depth : -1) === deepestOwnerDepth)
-  if (candidates.length === 1 && roots.some((entry) => !('depth' in entry))) {
-    selected = roots.filter((entry) => !('depth' in entry))
-    const competing = roots.filter((entry) => 'depth' in entry)
-    const nearestDepth = Math.max(...competing.map((entry) => (entry as { depth: number }).depth))
-    selected.push(...competing.filter((entry) => (entry as { depth: number }).depth === nearestDepth))
-  }
+  const deepestOwnerDepth = Math.max(...roots.map((entry) => entry.depth))
+  const selected = roots.filter((entry) => entry.depth === deepestOwnerDepth)
   const owner = selected[0]
   const owners = selected.map(({ descriptor, root, manifest }) => ({ descriptorId: descriptor.id, root, manifest }))
   if (selected.length !== 1 || !owner) {
@@ -268,9 +257,23 @@ export async function discoverVerificationTarget(input: {
   }
   const descriptor = owner.descriptor
   const manifest = owner.manifest
-  const marker = manifest ? files.find((file) => file.normalizedPath === manifest) : undefined
+  if (input.operation) {
+    const supported = targetOperationSupport(descriptor, input.operation)
+    if (!supported.supported) {
+      return { ...base, status: 'unsupported-operation', descriptor, root: owner.root, ...(manifest ? { manifest } : {}), owners, unsupportedReason: supported.reason }
+    }
+  }
+  const marker = byPath.get(manifest)
   const metadata = manifest && marker && basename(manifest).endsWith('.json') ? manifestText(marker) : undefined
   const manifestRoot = owner.root
+  const configNames = descriptor.languageId === 'typescript' || descriptor.id === 'language.typescript'
+    ? ['tsconfig.json', 'jsconfig.json'] : []
+  const configPaths = [...new Set([...descriptor.rootMarkers, ...configNames])]
+    .map((name) => joinRelative(manifestRoot, name)).filter((file) => byPath.has(file)).sort()
+  const compilerMetadata = configNames.map((name) => byPath.get(joinRelative(manifestRoot, name))).filter((file) => file?.kind === 'file')
+    .map((file) => manifestText(file!) as { compilerOptions?: unknown } | undefined)
+    .find((config) => config?.compilerOptions !== undefined)
+  const compilerFlags = compilerMetadata?.compilerOptions ?? (metadata as { compilerOptions?: unknown } | undefined)?.compilerOptions
   const lockfiles = LOCKFILES.flatMap((name) => {
     let current = manifestRoot
     for (;;) {
@@ -283,12 +286,19 @@ export async function discoverVerificationTarget(input: {
   const testCommandDeclared = Boolean(metadata && typeof metadata === 'object' &&
     typeof (metadata as { scripts?: { test?: unknown } }).scripts?.test === 'string')
   const recipeId = createHash('sha256').update(JSON.stringify({
+    schemaVersion: 1,
     descriptorId: descriptor.id,
+    dialect: descriptor.dialect,
+    projectScope: path.resolve(input.projectRoot),
+    targetPath: sourcePath,
     root: manifestRoot,
     manifest,
-    lockfiles,
+    // This is discovery metadata identity, not a transitive executable input manifest.
+    metadata: [...new Set([...(manifest ? [manifest] : []), ...configPaths, ...lockfiles])].sort().map((file) => {
+      const entry = byPath.get(file)!
+      return [file, entry.kind, entry.text === undefined ? null : createHash('sha256').update(entry.text).digest('hex')]
+    }),
     operation: input.operation ?? null,
-    // Presence of a command is configuration, not verified availability or success.
     testCommandDeclared,
     packageExports: metadata && typeof metadata === 'object' && 'exports' in metadata ? (metadata as { exports?: unknown }).exports : undefined,
   })).digest('hex')
@@ -309,9 +319,7 @@ export async function discoverVerificationTarget(input: {
     ...(manifest ? { manifest } : {}),
     lockfiles,
     ...(metadata && typeof metadata === 'object' && 'exports' in metadata ? { packageExports: (metadata as { exports?: unknown }).exports } : {}),
-    ...(metadata && typeof metadata === 'object' && (metadata as { compilerOptions?: unknown }).compilerOptions
-      ? { compilerFlags: (metadata as { compilerOptions: unknown }).compilerOptions }
-      : {}),
+    ...(compilerFlags !== undefined ? { compilerFlags } : {}),
     recipeId,
     owners,
     tools,

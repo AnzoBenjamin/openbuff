@@ -10,6 +10,9 @@ import { createToolchainVerificationService } from '../verification-service'
 import { evidenceReceiptSignatureMaterial } from '@codebuff/common/util/evidence-graph'
 import { createEvidenceDecisionFixture } from './fixtures/evidence-graph'
 
+const currentBases = (state: ReturnType<typeof createEvidenceDecisionFixture>) =>
+  state.graph.records.filter((record) => record.kind === 'basis').map((record) => record.id)
+
 const request = (state: ReturnType<typeof createEvidenceDecisionFixture>) => ({
   graph: state.graph,
   claimId: state.claimId,
@@ -22,6 +25,8 @@ describe('TV-21 SDK decision service and projections', () => {
     const state = createEvidenceDecisionFixture('measurement')
     const service = createEvidenceDecisionService({
       authority: state.authority!.verify,
+      clock: () => 100,
+      observeCurrentBasisIds: () => currentBases(state),
     })
     const projection = service.project({
       ...request(state),
@@ -69,6 +74,8 @@ describe('TV-21 SDK decision service and projections', () => {
     })
     const result = createEvidenceDecisionService({
       authority: state.authority!.verify,
+      clock: () => 100,
+      observeCurrentBasisIds: () => currentBases(state),
     }).evaluate({
       graph: state.graph,
       claimId: state.claimId,
@@ -92,6 +99,8 @@ describe('TV-21 SDK decision service and projections', () => {
         supportedProfiles: [],
         inventory: [],
         evidenceAuthority: state.authority!.verify,
+        evidenceClock: () => 100,
+        observeCurrentEvidenceBases: () => currentBases(state),
       })
       const rendered = service.projectClaims(request(state))
       expect(rendered.eligibility).toBe('admissible')
@@ -108,6 +117,21 @@ describe('TV-21 SDK decision service and projections', () => {
     } finally {
       fs.rmSync(root, { force: true, recursive: true })
     }
+  })
+
+  test('does not treat an imported time or basis as current', () => {
+    const state = createEvidenceDecisionFixture('runtime')
+    let now = 100
+    const service = createEvidenceDecisionService({
+      authority: state.authority!.verify,
+      clock: () => now,
+      observeCurrentBasisIds: () => currentBases(state),
+    })
+    expect(service.project(request(state)).eligibility).toBe('admissible')
+    now = 1_000_000
+    expect(service.project(request(state)).reasons).toContain('invalid-authority')
+    const fromGraph = createEvidenceDecisionService({ authority: state.authority!.verify, clock: () => 100 })
+    expect(fromGraph.project({ ...request(state), currentBasisIds: currentBases(state) }).reasons).toContain('stale-basis')
   })
 
   test('issue and verify are bound and never recover a wrong or expired receipt', () => {

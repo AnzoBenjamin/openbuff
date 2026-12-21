@@ -76,21 +76,21 @@ describe('TV-01 composite execution controls', () => {
     })
     expect([...executions].sort()).toEqual(['a', 'b'])
     expect(output.outcome).toBe('incomplete')
-    expect(output.steps.find((step) => step.stepId === 'consume-a')?.status).toBe('fail')
+    expect(output.steps.find((step) => step.stepId === 'consume-a')).toMatchObject({ status: 'unavailable', reads: [] })
     expect(output.steps.find((step) => step.stepId === 'b')?.status).toBe('pass')
     expect(skippedRead).toBe(false)
   })
 
-  test('consumes exact bytes and links producer receipts to actual consumer reads', async () => {
+  test('an adapter read and echoed digest do not attest consumption', async () => {
     const adapter: CompositeAdapter = {
       id: 'text', version: '1.0.0',
       execute: async ({ step, inputs }) => {
         if (step.stepId === 'a' || step.stepId === 'b') {
           return { result: result(step.stepId), outputs: [{ outputKey: `${step.stepId}-artifact`, format: 'text/plain', content: step.stepId }] }
         }
-        const bytes = inputs.get('a.txt')!.read()
-        expect(bytes.toString()).toBe('a')
-        return { result: result(step.stepId), outputs: [{ outputKey: 'consumed', format: 'consumer-proof-v1', content: 'used' }] }
+        const artifact = inputs.get('a.txt')!
+        expect(artifact.read().toString()).toBe('a')
+        return { result: result(step.stepId), outputs: [{ outputKey: 'consumed', format: 'consumer-proof-v1', content: artifact.sha256 }] }
       },
     }
     const output = await executeCompositeVerificationPlan({
@@ -98,12 +98,52 @@ describe('TV-01 composite execution controls', () => {
       artifactStore: createVerificationArtifactStore(scratchRoot),
       budgets: { wallClockMs: 2_000, maxOutputBytes: 1024 },
     })
-    expect(output.outcome).toBe('pass')
-    const consumer = output.steps.find((step) => step.stepId === 'consume-a')!
-    expect(consumer.reads).toHaveLength(1)
-    const producer = output.steps.find((step) => step.stepId === 'a')!.producer!
-    expect(consumer.reads[0]?.producerReceiptId).toBe(producer.receiptId)
-    expect(consumer.reads[0]?.consumerInvocationId).toMatch(/^CI-/)
+    expect(output.outcome).toBe('incomplete')
+    expect(output.steps.find((step) => step.stepId === 'consume-a')).toMatchObject({ status: 'unavailable', reads: [] })
+    expect(output.steps.find((step) => step.stepId === 'b')?.status).toBe('pass')
+  })
+
+  test.each(['extra', 'duplicate', 'oversized'])('rejects %s output without poisoning an independent branch', async (kind) => {
+    const adapter: CompositeAdapter = {
+      id: 'text', version: '1.0.0',
+      execute: async ({ step }) => {
+        const output = { outputKey: `${step.stepId}-artifact`, format: 'text/plain', content: 'ok' }
+        return {
+          result: result(step.stepId),
+          outputs: step.stepId !== 'a' ? [output] : kind === 'extra' ? [output, { ...output, outputKey: 'extra' }]
+            : kind === 'duplicate' ? [output, output] : [{ ...output, content: 'too many bytes' }],
+        }
+      },
+    }
+    const run = await executeCompositeVerificationPlan({
+      steps: graph(), adapters: { text: adapter }, artifactStore: createVerificationArtifactStore(scratchRoot),
+      budgets: { wallClockMs: 2_000, maxOutputBytes: 1024, maxArtifactBytes: 4, maxConcurrentChecks: 1 },
+    })
+    expect(run.steps.find((step) => step.stepId === 'a')).toMatchObject({ status: 'fail' })
+    expect(run.steps.find((step) => step.stepId === 'a')?.producer).toBeUndefined()
+    expect(run.steps.find((step) => step.stepId === 'consume-a')?.status).toBe('skip')
+    expect(run.steps.find((step) => step.stepId === 'b')?.status).toBe('pass')
+  })
+
+  test('freezes the graph, adapter table, and budgets before scheduling', async () => {
+    const steps = graph()
+    const budget = { wallClockMs: 2_000, maxOutputBytes: 1024, maxArtifactBytes: 4 }
+    let replacementCalled = false
+    const adapter: CompositeAdapter = {
+      id: 'text', version: '1.0.0',
+      execute: async ({ step }) => {
+        expect(Object.isFrozen(step.outputs?.[0])).toBe(true)
+        return { result: result(step.stepId), outputs: [{ outputKey: `${step.stepId}-artifact`, format: 'text/plain', content: 'toolarge' }] }
+      },
+    }
+    const adapters = { text: adapter }
+    const run = executeCompositeVerificationPlan({ steps, adapters, artifactStore: createVerificationArtifactStore(scratchRoot), budgets: budget })
+    steps.splice(0)
+    adapters.text = { ...adapter, execute: async () => { replacementCalled = true; throw new Error('replacement') } }
+    budget.maxArtifactBytes = 100
+    const output = await run
+    expect(replacementCalled).toBe(false)
+    expect(output.steps.map((step) => [step.stepId, step.status])).toEqual([['a', 'fail'], ['consume-a', 'skip'], ['b', 'fail']])
   })
 
   test('rejects substituted artifact bytes even when the filename still matches', () => {

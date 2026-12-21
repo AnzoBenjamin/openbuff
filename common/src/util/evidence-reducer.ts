@@ -71,10 +71,10 @@ function getWitnesses(graph: EvidenceGraph, claimId: string) {
 function worstStatus(
   witnesses: readonly EvidenceRecordOf<'witness'>[],
 ): ExecutionStatus {
-  let result: ExecutionStatus = 'skipped'
+  let result: ExecutionStatus = witnesses[0]?.data.execution.status ?? 'skipped'
   for (const witness of witnesses) {
     result =
-      statusPriority.indexOf(witness.data.execution.status) <
+      statusPriority.indexOf(witness.data.execution.status) >
       statusPriority.indexOf(result)
         ? witness.data.execution.status
         : result
@@ -137,6 +137,7 @@ function evaluateDecision(
   const add = (reason: string) => reasons.add(reason)
 
   if (!claim.data.purposes.includes(input.purpose)) add('wrong-purpose')
+  if (isRequired && input.currentBasisIds && !input.currentBasisIds.includes(property.data.basisId)) add('stale-basis')
   if (isRequired && !claim.data.required) add('optional-evidence')
   if (isRequired && observationOnly) add('inspection-only-kind')
   if (
@@ -200,7 +201,10 @@ function evaluateDecision(
         input.authority,
         input.evaluatedAtMs,
         'verify',
+        { claimId: discharge.id, issuer: discharge.data.issuer },
       ) &&
+      depth < 16 &&
+      evaluateDecision({ ...input, graph, claimId: discharge.id, purpose: 'verify' }, depth + 1).node?.data.eligibility === 'admissible' &&
       getWitnesses(graph, discharge.id).some(
         (witness) =>
           witness.data.formal?.dischargedObligations.includes(obligation.id) &&
@@ -281,6 +285,7 @@ function evaluateDecision(
           input.authority,
           input.evaluatedAtMs,
           claim.data.revocation ? 'invalidate' : input.purpose,
+          { claimId: claim.id, issuer: claim.data.issuer },
         )
       ) {
         reject('invalid-authority')
@@ -379,6 +384,10 @@ function evaluateDecision(
       reject('missing-counterexample')
     }
     if (witness.data.search) {
+      if ((witness.data.verdict === 'pass' && witness.data.search.hasWitness) ||
+        (witness.data.verdict === 'fail' && !witness.data.search.hasWitness)) {
+        reject('search-verdict-mismatch')
+      }
       if (
         witness.data.search.traversal === 'sampled' ||
         witness.data.search.traversal === 'partial'

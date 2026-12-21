@@ -212,7 +212,7 @@ export function runToolchainSync(
 }
 
 export async function runToolchainNode(
-  p: Parameters<typeof prepareToolchainLaunch>[0] & { maxBufferBytes: number },
+  p: Parameters<typeof prepareToolchainLaunch>[0] & { maxBufferBytes: number; rejectTruncation?: boolean },
 ): Promise<{
   exitCode: number
   stdout: string
@@ -227,10 +227,12 @@ export async function runToolchainNode(
           const stdout: Buffer[] = [],
             stderr: Buffer[] = []
           let retained = 0
+          let truncated = false
           const maxBufferBytes = input.adapterOptions.maxBufferBytes as number
           const collect = (target: Buffer[], chunk: Buffer | string) => {
             const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             const take = Math.min(bytes.length, maxBufferBytes - retained)
+            if (take < bytes.length) truncated = true
             if (take > 0) {
               target.push(Buffer.from(bytes.subarray(0, take)))
               retained += take
@@ -241,6 +243,10 @@ export async function runToolchainNode(
             settled = true
             if (timer !== undefined) clearTimeout(timer)
             input.resourceSignal.removeEventListener('abort', onAbort)
+            if (p.rejectTruncation && truncated) {
+              resolve({ exitCode: -1, stdout: '', stderr: 'Toolchain output limit exceeded.' })
+              return
+            }
             resolve({
               exitCode,
               stdout: Buffer.concat(stdout).toString(),

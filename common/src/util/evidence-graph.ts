@@ -448,7 +448,7 @@ function validateRecord(
       'subject or basis',
       issues,
     )
-    if (subject.data.projectRoot !== record.data.scope.root) {
+    if (basis.data.subjectId !== subject.id || subject.data.projectRoot !== record.data.scope.root) {
       issue(
         issues,
         'foreign-scope',
@@ -577,6 +577,16 @@ function validateRecord(
           `${record.id} has no generated or actually consumed artifact from an evaluated attempt.`,
         )
       }
+    }
+    if (record.data.execution.expectedBasisId !== property.data.basisId ||
+        record.data.execution.observedBasisId !== property.data.basisId) {
+      issue(issues, 'stale-observation', `${record.id} does not identify the claim's exact basis.`)
+    }
+    const linkedArtifacts = new Set(record.data.artifactIds.filter((artifactId) =>
+      record.data.attemptIds.some((attemptId) => hasExecutionArtifact(graph, attemptId, artifactId)),
+    ))
+    if (record.data.attemptIds.length && linkedArtifacts.size !== record.data.artifactIds.length) {
+      issue(issues, 'missing-execution-evidence', `${record.id} cites artifacts not linked to any evaluated attempt.`)
     }
     if (record.data.receiptId !== claim.data.receiptId) {
       issue(
@@ -1043,14 +1053,18 @@ export function evaluateEvidenceAuthority(
   receiptId: EvidenceId<'live-receipt'>,
   verify: AuthorityVerifier,
   evaluatedAtMs: number,
-  purpose?: 'inspect' | 'verify' | 'compare' | 'invalidate',
+  purpose: 'inspect' | 'verify' | 'compare' | 'invalidate',
+  expected: Readonly<{ claimId: EvidenceId<'claim'>; issuer: string }>,
 ): boolean {
   const receipt = graph.records.find(
     (entry) => entry.kind === 'live-receipt' && entry.id === receiptId,
   )
   if (!receipt || receipt.kind !== 'live-receipt') return false
   return (
-    (purpose === undefined || receipt.data.purpose === purpose) &&
+    receipt.data.purpose === purpose &&
+    receipt.data.claimId === expected.claimId &&
+    receipt.data.issuer === expected.issuer &&
+    receipt.data.signature.keyId === expected.issuer &&
     evaluatedAtMs >= receipt.data.issuedAtMs &&
     evaluatedAtMs < receipt.data.expiresAtMs &&
     receipt.data.evidenceHeadDigest === evidenceHeadDigest(graph) &&

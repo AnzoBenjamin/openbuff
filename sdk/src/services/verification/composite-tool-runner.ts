@@ -16,6 +16,10 @@ import type { QualifiedNativeExecutionHost } from './qualified-types'
 import type { QualifiedWasmSelection } from './qualified-types'
 
 const MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+const hostRunners = new WeakSet<CompositeAdapterContext['runTool']>()
+
+export const isCompositeHostRunner = (runTool?: CompositeAdapterContext['runTool']): boolean =>
+  runTool !== undefined && hostRunners.has(runTool)
 
 /** Resolve and hash the current executable on each launch, outside project metadata. */
 export function verifyCompositeExecutable(executable: string): {
@@ -60,7 +64,7 @@ export function createCompositeToolRunner(
   context: ToolchainExecutionContext,
   qualified?: QualifiedCompositeRunnerOptions,
 ): CompositeAdapterContext['runTool'] {
-  return async (call: CompositeToolCall) => {
+  const runTool: CompositeAdapterContext['runTool'] = async (call: CompositeToolCall) => {
     const maxOutputBytes = call.maxOutputBytes ?? 64 * 1024
     if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0)
       throw new Error('Composite output bounds must be positive integers.')
@@ -85,6 +89,7 @@ export function createCompositeToolRunner(
         supportedProfiles: qualified.supportedProfiles ?? ['native-sandbox'],
         timeoutMs: call.timeoutMs,
         maxOutputBytes,
+        toolchainIdentity: { executableDigest: identity.sha256 },
         ...(qualified.readOnlyCacheDir
           ? { readOnlyCacheDir: qualified.readOnlyCacheDir }
           : {}),
@@ -165,7 +170,10 @@ export function createCompositeToolRunner(
       cwd: call.cwd,
       timeoutMs: call.timeoutMs,
       maxBufferBytes: maxOutputBytes,
+      rejectTruncation: true,
     })
     return { ...run, executableSha256: identity.sha256 }
   }
+  hostRunners.add(runTool)
+  return runTool
 }

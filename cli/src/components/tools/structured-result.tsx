@@ -1,6 +1,6 @@
 import { useTheme } from '../../hooks/use-theme'
 import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
-import { EvidenceDecisionTui } from './evidence-decision-view'
+import { EvidenceDecisionTui, type EvidenceDecisionHostState } from './evidence-decision-view'
 import { readEvidenceDecisionInput } from './evidence-decision'
 import { createStructuredPreview } from '../../utils/structured-preview'
 
@@ -8,14 +8,16 @@ import { createStructuredPreview } from '../../utils/structured-preview'
 export function StructuredResult({
   value,
   authority,
+  evidenceHost,
 }: {
   value: unknown
   authority?: AuthorityVerifier
+  evidenceHost?: EvidenceDecisionHostState
 }) {
   const theme = useTheme()
   const evidence = readEvidenceDecisionInput(value)
   if (evidence)
-    return <EvidenceDecisionTui {...evidence} authority={authority} />
+    return <EvidenceDecisionTui {...evidence} authority={authority} host={evidenceHost} />
   const rows = createStructuredPreview(value)
   return (
     <box style={{ flexDirection: 'column', width: '100%', minWidth: 0 }}>
