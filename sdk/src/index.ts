@@ -635,3 +635,6 @@ export type {
 
 export { migrateRepositoryAuthority } from './services/repository-authority-migration'
 export { parseWorktreeValidationContract } from './services/worktree-lane-validation'
+
+export { createToolchainVerificationService } from './services/verification/verification-service'
+export type { VerificationServiceOptions } from './services/verification/verification-service'

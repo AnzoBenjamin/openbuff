@@ -108,17 +108,19 @@ export function runToolchainSync(p: Parameters<typeof prepareToolchainLaunch>[0]
     stdout: result.stdout ?? '', stderr: result.error ? `${result.stderr ?? ''}${result.error.message}` : result.stderr ?? '' }
 }
 
-export async function runToolchainNode(p: Parameters<typeof prepareToolchainLaunch>[0] & { maxBufferBytes: number }): Promise<{
+export async function runToolchainNode(p: Parameters<typeof prepareToolchainLaunch>[0] & { maxBufferBytes: number; rejectTruncation?: boolean }): Promise<{
   exitCode: number; stdout: string; stderr: string
 }> {
   return withToolchainChild(p, (child, input) => new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
     let settled = false
     const stdout: Buffer[] = [], stderr: Buffer[] = []
     let retained = 0
+    let truncated = false
     const maxBufferBytes = input.adapterOptions.maxBufferBytes as number
     const collect = (target: Buffer[], chunk: Buffer | string) => {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       const take = Math.min(bytes.length, maxBufferBytes - retained)
+      if (take < bytes.length) truncated = true
       if (take > 0) { target.push(Buffer.from(bytes.subarray(0, take))); retained += take }
     }
     const finish = (exitCode: number, error?: string) => {
@@ -126,7 +128,11 @@ export async function runToolchainNode(p: Parameters<typeof prepareToolchainLaun
       settled = true
       if (timer !== undefined) clearTimeout(timer)
       input.resourceSignal.removeEventListener('abort', onAbort)
-      resolve({ exitCode, stdout: Buffer.concat(stdout).toString(), stderr: error ?? Buffer.concat(stderr).toString() })
+      if (p.rejectTruncation && truncated) {
+        resolve({ exitCode: -1, stdout: '', stderr: 'Toolchain output limit exceeded.' })
+      } else {
+        resolve({ exitCode, stdout: Buffer.concat(stdout).toString(), stderr: error ?? Buffer.concat(stderr).toString() })
+      }
     }
     const onAbort = () => finish(-1, 'Toolchain resource cancelled.')
     const timer = input.resourceRemainingMs === null ? undefined : setTimeout(() => finish(-1, 'Toolchain resource deadline exhausted.'), Math.max(1, Math.ceil(input.resourceRemainingMs)))
