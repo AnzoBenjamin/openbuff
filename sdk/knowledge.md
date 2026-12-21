@@ -3,7 +3,7 @@
 ## Verification recipes and evidence host (TV-01 and TV-21)
 
 - `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. Real host-qualified native graphs exercise Rust/C, Rust/Wasm, PyO3/Python and schema/client profiles. Tool availability is reported per attempt; descriptor counts are not verified-language counts.
-- `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` and the toolchain service in `verification-service.ts` reduce the same common evidence graph for SDK and JSON callers. Runtime witnesses cannot credit cases absent from their execution records. The projection does not grant approvals.
+- `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` and the toolchain service in `verification-service.ts` reduce the same common evidence graph for SDK and JSON callers. Runtime witnesses cannot credit cases absent from their execution records; `evidence-reducer.test.ts` checks that even when the graph's record identities are valid. The projection does not grant approvals.
 - The older snapshot below describes additional verification facilities outside this branch. Only facilities verified in the current checkout may be presented as available.
 
 ## Native repository intelligence completion
