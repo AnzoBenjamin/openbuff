@@ -109,6 +109,64 @@ describe('TV-05 structured repair handoff and unified verification service', () 
     ).toMatchObject({ ok: false, code: 'STALE_SNAPSHOT' })
   })
 
+  test.skipIf(process.env.OPENBUFF_TEST_QUALIFIED_NATIVE !== '1')('ranks only a qualified compiler result and never makes it a live write', async () => {
+    const repo = realpathSync(makeTempDir('openbuff-candidate-compiler-'))
+    const executable = realpathSync(process.execPath)
+    const version = `bun ${Bun.version}`
+    const target = 'entry.ts'
+    const config = '{"compilerOptions":{"target":"ESNext"}}\n'
+    writeFileSync(path.join(repo, 'tsconfig.json'), config)
+    writeFileSync(path.join(repo, target), 'export const current = 1\n')
+    const registry = createVerificationAdapterRegistry()
+    registry.register({
+      id: 'bun-compiler-fixture', version: '1', tier: 'tier-1', effectClass: 'isolated-local',
+      supportedOperations: ['rank-candidates'], ownsTarget: (file) => file === target,
+      checkPrerequisites: () => ({ available: true, missing: [], toolchainVersion: version }),
+      // The adapter alone cannot pass a genuine nonzero compiler exit.
+      decodeOutput: ({ planId, projectRoot, scope, inputManifestHash }) => ({
+        schemaVersion: 1, resultId: 'fixture-projection', planId, projectRoot, scope, inputManifestHash,
+        adapterId: 'bun-compiler-fixture', adapterVersion: '1', toolchainVersion: version, outcome: 'pass',
+        freshness: 'fresh', claimKind: 'check', parserComplete: true, evidenceRefs: [],
+        payload: { kind: 'diagnostics', items: [], truncated: false },
+      }),
+    })
+    const native = await createQualifiedRealHost({
+      projectRoot: repo, artifact: qualifiedFixtureBinaries.native, bwrap: '/usr/bin/bwrap', runtimePaths: [executable],
+    })
+    hostCleanups.push(native.dispose)
+    const service = createToolchainVerificationService({
+      registry,
+      evidenceDir: makeTempDir('openbuff-candidate-evidence-'),
+      scratchRoot: makeTempDir('openbuff-candidate-scratch-'),
+      supportedProfiles: ['native-sandbox'],
+      qualifiedHost: native.host,
+      candidateCompilerRecipe: {
+        projectRoot: repo, adapterId: 'bun-compiler-fixture', adapterVersion: '1', toolchainVersion: version,
+        target, check: 'compile', executable, executableSha256: createHash('sha256').update(readFileSync(executable)).digest('hex'),
+        args: ['--no-env-file', 'build', target, '--target=bun', '--tsconfig-override', 'tsconfig.json'],
+        inputs: [target, 'tsconfig.json'], protectedInputs: { 'tsconfig.json': createHash('sha256').update(config).digest('hex') },
+      },
+    })
+    const result = await service.verifyCandidates({
+      plan: {
+        schemaVersion: 1, planId: 'compiler-fixture', operation: 'rank-candidates',
+        adapterId: 'bun-compiler-fixture', adapterVersion: '1', projectRoot: repo,
+        targets: [target], selectedChecks: ['compile'], effectClass: 'isolated-local',
+        budgets: { wallClockMs: 20_000, maxOutputBytes: 8192 },
+      },
+      worktreeScope: 'fixture', sessionId: 'compiler-test', requiredProfile: 'native-sandbox', declaredInputs: [target, 'tsconfig.json'],
+      candidates: [
+        { candidateId: 'bad', patches: [{ relativePath: target, content: 'export const invalid = ;\n' }] },
+        { candidateId: 'good', patches: [{ relativePath: target, content: 'export const answer = 42\n' }] },
+      ],
+    })
+    expect(result).toMatchObject({ ok: true, ranking: { winner: { candidateId: 'good' }, rejected: [{ candidateId: 'bad' }] } })
+    if (!result.ok || !result.ranking.winner) throw new Error('Expected a qualified scratch compiler claim')
+    expect(result.claimDecisions[result.ranking.winner.resultId]).toMatchObject({ eligibility: 'admissible', propertyVerdict: 'pass' })
+    expect(result.applyWinner({ candidateId: 'good', manifestHash: result.manifestHash, evidenceId: result.ranking.winner.resultId })).toMatchObject({ ok: false })
+    expect(readFileSync(path.join(repo, target), 'utf8')).toBe('export const current = 1\n')
+  }, 30_000)
+
   test('refuses candidate credit without a native host and a registered compiler recipe', async () => {
     const repo = makeTempDir('openbuff-tv05-repo-')
     writeFileSync(
