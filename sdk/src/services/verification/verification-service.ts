@@ -102,6 +102,8 @@ export type VerificationServiceOptions = Readonly<{
   /** Explicit host-owned opt-in for a named, pinned compiler recipe. */
   candidateCompilerRecipe?: CandidateCompilerRecipe
   evidenceAuthority?: AuthorityVerifier
+  evidenceClock?: () => number
+  observeCurrentEvidenceBases?: NonNullable<Parameters<typeof createEvidenceDecisionService>[0]['observeCurrentBasisIds']>
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
@@ -116,6 +118,8 @@ export function createToolchainVerificationService(
 ) {
   const evidenceDecisions = createEvidenceDecisionService({
     authority: options.evidenceAuthority,
+    clock: options.evidenceClock,
+    observeCurrentBasisIds: options.observeCurrentEvidenceBases,
   })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
   fs.mkdirSync(options.scratchRoot, { recursive: true, mode: 0o700 })

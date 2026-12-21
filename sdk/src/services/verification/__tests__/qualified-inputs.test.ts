@@ -30,7 +30,7 @@ function fixture(files: Readonly<Record<string, string | Uint8Array>>) {
   const sourceRoot = path.join(container, 'source')
   const scratchParent = path.join(container, 'scratch-parent')
   fs.mkdirSync(sourceRoot)
-  fs.mkdirSync(scratchParent)
+  fs.mkdirSync(scratchParent, { mode: 0o700 })
   for (const [relative, bytes] of Object.entries(files)) {
     const destination = path.join(sourceRoot, ...relative.split('/'))
     fs.mkdirSync(path.dirname(destination), { recursive: true })
@@ -369,7 +369,7 @@ describe('TV-02 qualified input snapshots', () => {
     const second = prepare(selected, ['safe.txt'])
     const secondRoot = path.dirname(second.inputRoot)
     fs.rmSync(secondRoot, { recursive: true, force: false })
-    expect(() => second.cleanupPrivateRoot()).not.toThrow()
+    expect(() => second.cleanupPrivateRoot()).toThrow(/disappeared before removal could be confirmed/)
     expect(fs.existsSync(secondRoot)).toBe(false)
   })
 
