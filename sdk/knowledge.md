@@ -28,6 +28,8 @@
 
 ## Guarded candidate publication (TV-03)
 
+- Linux groups are bounded and use one native publication checkpoint.
+
 - `createToolchainVerificationService` can offer a host-only publication action for a ranked Linux single-file winner. The host must select a native repository writer, observe a complete disk-only input closure and generation, and separately approve the exact before/after preview. An approval is short-lived and single-use. The writer rechecks declared dependencies, file identity and tool identity at its publication checkpoint. A successful write still requires independent live validation; unsupported or unconfirmed publication is never credited.
 - The real-daemon acceptance test requires `OPENBUFF_TEST_AUTHORITY_BINARY` and runs in the Linux Rust SDK boundary lane. The compiler-to-publication round trip additionally needs the existing opt-in qualified execution host. Neither case enables model-facing mutation authority.
 
