@@ -787,7 +787,7 @@ export type QualifiedSourceGuard = Readonly<{
   manifestHash: string
   findFile(relative: string): PublicationSourceFile | undefined
   readBeforeText(relative: string): string
-  assertCurrent(postImage?: PublicationSourceFile): void
+  assertCurrent(postImages?: readonly PublicationSourceFile[]): void
 }>
 
 /** Retain the physical basis checked during capture without retaining a second tree or its bytes. */
@@ -840,11 +840,14 @@ export function captureQualifiedSourceGuard(allocation: QualifiedInputAllocation
       if (!Buffer.from(text).equals(bytes)) throw new Error('Guarded publication requires lossless UTF-8 text')
       return text
     },
-    assertCurrent(postImage) {
+    assertCurrent(postImages = []) {
       const root = currentRoot()
-      if (postImage && !entries.has(postImage.path)) throw new Error('Postimage is outside the admitted verification closure')
+      const postByPath = new Map(postImages.map(post => [post.path, post]))
+      if (postByPath.size !== postImages.length || postImages.some(post => !entries.has(post.path))) {
+        throw new Error('Postimages are duplicate or outside the admitted verification closure')
+      }
       const checked = [...entries.keys()].map((relative) => ({ relative,
-        identity: read(root, relative, postImage?.path === relative ? postImage : undefined).identity,
+        identity: read(root, relative, postByPath.get(relative)).identity,
       }))
       for (const { relative, identity: observed } of checked) {
         assertIdentity(observed, identity(assertSourcePath(sourceRoot, relative, 'file')), 'Earlier publication input')

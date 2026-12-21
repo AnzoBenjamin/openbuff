@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { AuthorityIdentity } from '@codebuff/common/util/repository-authority-client'
 
 import {
+  MAX_NATIVE_PUBLICATION_GROUP_FILES,
   NativeRepositoryWriter,
   withNativeRepositoryAction,
 } from '../native-repository-writer'
@@ -19,18 +20,29 @@ export type CandidatePublicationWorkspace = Readonly<{
   inputClosure: 'complete-disk'
 }>
 
-export type CandidatePublicationPreview = Readonly<{
+type CandidatePublicationBasis = Readonly<{
   candidateId: string
   resultId: string
   manifestHash: string
   workspace: CandidatePublicationWorkspace
+  executableSha256: string
+}>
+
+type CandidatePublicationChange = Readonly<{
   path: string
   before: string
   after: string
   beforeSha256: string
   afterSha256: string
-  executableSha256: string
 }>
+
+export type CandidatePublicationPreview = CandidatePublicationBasis &
+  CandidatePublicationChange
+
+export type CandidateGroupPublicationPreview = CandidatePublicationBasis &
+  Readonly<{
+    changes: readonly CandidatePublicationChange[]
+  }>
 
 /** Trusted embedder composition; neither function is available to agents or adapter output. */
 export type CandidatePublicationHost = Readonly<{
@@ -40,6 +52,10 @@ export type CandidatePublicationHost = Readonly<{
   /** Obtain fresh operator approval for this exact preview and return its action identity. */
   requestApproval(
     preview: CandidatePublicationPreview,
+  ): Promise<AuthorityIdentity | undefined>
+  /** Separate opt-in so a single-file approval handler never sees a partial group preview. */
+  requestGroupApproval?(
+    preview: CandidateGroupPublicationPreview,
   ): Promise<AuthorityIdentity | undefined>
   signal?: AbortSignal
 }>
@@ -59,6 +75,15 @@ export type CandidatePublicationOutcome =
       transactionId: string
       path: string
       postimageSha256: string
+      files?: never
+      requiresLiveValidation: true
+    }>
+  | Readonly<{
+      status: 'published'
+      transactionId: string
+      path?: never
+      postimageSha256?: never
+      files: readonly Readonly<{ path: string; postimageSha256: string }>[]
       requiresLiveValidation: true
     }>
 
@@ -78,6 +103,11 @@ const elapsedNow = () => performance.now()
 const approvalLifetimeMs = 30_000
 // The native transaction supports up to 4 MiB. Keep previews small and complete.
 const maxPreviewFileBytes = 256 * 1024
+const maxPreviewGroupBytes = 2 * maxPreviewFileBytes
+
+function comparePaths(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
 
 class PublicationCheckpointRefused extends Error {
   constructor(
@@ -120,17 +150,18 @@ export function createCandidatePublication(input: {
   recipe: Readonly<{ executable: string; executableSha256: string }>
   candidateId: string
   resultId: string
-  patch: Readonly<{
+  patches: readonly Readonly<{
     relativePath: string
     expectedPreimageSha256: string | null
     postimageSha256: string
     bytes: Buffer
-  }>
+  }>[]
 }): CandidatePublication | undefined {
   const { host, baseline, projectRoot, candidateId, resultId } = input
   const { writer, signal } = host
   const workspace = Object.freeze({ ...input.workspace })
   const requestApproval = host.requestApproval.bind(host)
+  const requestGroupApproval = host.requestGroupApproval?.bind(host)
   const observedHost = {
     ...host,
     observeWorktree: host.observeWorktree.bind(host),
@@ -146,26 +177,44 @@ export function createCandidatePublication(input: {
   )
     return
   const { executable, executableSha256 } = input.recipe
-  const {
-    relativePath: target,
-    expectedPreimageSha256,
-    postimageSha256,
-  } = input.patch
-  const file = baseline.findFile(target)
-  const bytes = input.patch.bytes
   if (
-    !file ||
-    !expectedPreimageSha256 ||
-    file.sha256 !== expectedPreimageSha256 ||
-    file.byteLength > maxPreviewFileBytes ||
-    bytes.length > maxPreviewFileBytes ||
-    sha256(bytes) !== postimageSha256 ||
-    postimageSha256 === expectedPreimageSha256
+    input.patches.length < 1 ||
+    input.patches.length > MAX_NATIVE_PUBLICATION_GROUP_FILES ||
+    (input.patches.length > 1 && !requestGroupApproval)
   )
     return
-  const after = bytes.toString('utf8')
-  if (!Buffer.from(after).equals(bytes)) return
-  const byteLength = bytes.length
+  const changes: Array<{
+    file: NonNullable<ReturnType<QualifiedSourceGuard['findFile']>>
+    after: string
+    postimageSha256: string
+    byteLength: number
+  }> = []
+  const paths = new Set<string>()
+  let totalBytes = 0
+  for (const patch of [...input.patches].sort((a, b) =>
+    comparePaths(a.relativePath, b.relativePath),
+  )) {
+    const { relativePath, expectedPreimageSha256, postimageSha256, bytes } =
+      patch
+    const file = baseline.findFile(relativePath)
+    if (
+      !file ||
+      paths.has(relativePath) ||
+      !expectedPreimageSha256 ||
+      file.sha256 !== expectedPreimageSha256 ||
+      file.byteLength > maxPreviewFileBytes ||
+      bytes.length > maxPreviewFileBytes ||
+      sha256(bytes) !== postimageSha256 ||
+      postimageSha256 === expectedPreimageSha256
+    )
+      return
+    totalBytes += file.byteLength + bytes.length
+    if (totalBytes > maxPreviewGroupBytes) return
+    const after = bytes.toString('utf8')
+    if (!Buffer.from(after).equals(bytes)) return
+    paths.add(relativePath)
+    changes.push({ file, after, postimageSha256, byteLength: bytes.length })
+  }
 
   const assertWorkspace = () => {
     const observed = captureCandidatePublicationWorkspace(observedHost)
@@ -200,12 +249,22 @@ export function createCandidatePublication(input: {
             'Approval is no longer available for this verification result.',
         }
       requested = true
-      let before: string
+      let previewChanges: readonly CandidatePublicationChange[]
       try {
         assertWorkspace()
         assertTool()
         baseline.assertCurrent()
-        before = baseline.readBeforeText(target)
+        previewChanges = Object.freeze(
+          changes.map(({ file, after, postimageSha256 }) =>
+            Object.freeze({
+              path: file.path,
+              before: baseline.readBeforeText(file.path),
+              after,
+              beforeSha256: file.sha256,
+              afterSha256: postimageSha256,
+            }),
+          ),
+        )
       } catch {
         return {
           status: 'stale',
@@ -215,20 +274,21 @@ export function createCandidatePublication(input: {
       }
       let identity: AuthorityIdentity | undefined
       try {
-        identity = await requestApproval(
-          Object.freeze({
-            workspace,
-            candidateId,
-            resultId,
-            manifestHash: baseline.manifestHash,
-            path: target,
-            before,
-            after,
-            beforeSha256: expectedPreimageSha256,
-            afterSha256: postimageSha256,
-            executableSha256,
-          }),
-        )
+        const basis = {
+          workspace,
+          candidateId,
+          resultId,
+          manifestHash: baseline.manifestHash,
+          executableSha256,
+        }
+        identity =
+          previewChanges.length === 1
+            ? await requestApproval(
+                Object.freeze({ ...basis, ...previewChanges[0]! }),
+              )
+            : await requestGroupApproval!(
+                Object.freeze({ ...basis, changes: previewChanges }),
+              )
       } catch {
         return {
           status: 'refused',
@@ -288,15 +348,13 @@ export function createCandidatePublication(input: {
         const result = await withNativeRepositoryAction(approval.identity, () =>
           writer.commitTransaction(
             transactionId,
-            [
-              {
-                path: target,
-                content: after,
-                requireParent: true,
-                basis: `sha256:${file.sha256}`,
-                expectedIdentity: file.identity,
-              },
-            ],
+            changes.map(({ file, after }) => ({
+              path: file.path,
+              content: after,
+              requireParent: true,
+              basis: `sha256:${file.sha256}`,
+              expectedIdentity: file.identity,
+            })),
             () => {
               try {
                 if (!authorizationValid())
@@ -321,13 +379,29 @@ export function createCandidatePublication(input: {
             },
           ),
         )
-        const post = result.postImages?.find(
-          (entry) => entry.scope === target,
-        )?.identity
+        const postImages = Array.isArray(result.postImages)
+          ? result.postImages
+          : []
+        const postByPath = new Map(
+          postImages.map((entry) => [entry?.scope, entry?.identity]),
+        )
+        const complete =
+          postImages.length === changes.length &&
+          postByPath.size === changes.length &&
+          changes.every(({ file }) => {
+            const id = postByPath.get(file.path)
+            return (
+              id &&
+              typeof id.dev === 'string' &&
+              /^\d+$/.test(id.dev) &&
+              typeof id.ino === 'string' &&
+              /^\d+$/.test(id.ino)
+            )
+          })
         if (
           result.transactionId !== transactionId ||
-          result.status === 'recovery-required' ||
-          (result.status === 'committed' && (!checkpointPassed || !post))
+          !['committed', 'aborted', 'rolled-back'].includes(result.status) ||
+          (result.status === 'committed' && (!checkpointPassed || !complete))
         ) {
           return {
             status: 'unconfirmed',
@@ -336,7 +410,7 @@ export function createCandidatePublication(input: {
               'Inspect the native journal before attempting another publication.',
           }
         }
-        if (result.status !== 'committed' || !post)
+        if (result.status !== 'committed')
           return {
             status: 'stale',
             reason: 'The native writer did not publish the verified candidate.',
@@ -344,12 +418,14 @@ export function createCandidatePublication(input: {
         // Non-cooperating writers and late worktree changes may still interfere.
         // Report that honestly; never roll back over another actor’s bytes.
         try {
-          baseline.assertCurrent({
-            path: target,
-            sha256: postimageSha256,
-            byteLength,
-            identity: post,
-          })
+          baseline.assertCurrent(
+            changes.map(({ file, postimageSha256, byteLength }) => ({
+              path: file.path,
+              sha256: postimageSha256,
+              byteLength,
+              identity: postByPath.get(file.path)!,
+            })),
+          )
           assertWorkspace()
           assertTool()
         } catch {
@@ -360,13 +436,24 @@ export function createCandidatePublication(input: {
               'Publication was acknowledged, but the resulting verification basis changed. Inspect the live checkout.',
           }
         }
-        return {
-          status: 'published',
-          transactionId,
-          path: target,
-          postimageSha256,
-          requiresLiveValidation: true,
-        }
+        const files = Object.freeze(
+          changes.map(({ file, postimageSha256 }) =>
+            Object.freeze({ path: file.path, postimageSha256 }),
+          ),
+        )
+        return files.length === 1
+          ? {
+              status: 'published',
+              transactionId,
+              ...files[0]!,
+              requiresLiveValidation: true,
+            }
+          : {
+              status: 'published',
+              transactionId,
+              files,
+              requiresLiveValidation: true,
+            }
       } catch (error) {
         if (error instanceof PublicationCheckpointRefused) {
           return {
@@ -384,6 +471,9 @@ export function createCandidatePublication(input: {
           if (
             error.code === 'lease-held' ||
             error.code === 'unsupported-publication-check' ||
+            (changes.length > 1 &&
+              !checkpointPassed &&
+              error.code === 'bad-transaction') ||
             error.code === 'unknown-op'
           ) {
             return {

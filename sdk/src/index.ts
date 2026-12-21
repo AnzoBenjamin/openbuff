@@ -753,6 +753,12 @@ export { createCompositeToolRunner } from './services/verification/composite-too
 export type { QualifiedCompositeRunnerOptions } from './services/verification/composite-tool-runner'
 export type { ToolchainExecutionContext } from './services/toolchain-execution'
 export { createToolchainVerificationService } from './services/verification/verification-service'
+export { discoverVerificationTarget } from './services/verification/target-discovery'
+export type {
+  VerificationDiscoveryReport,
+  VerificationDiscoveryStatus,
+  VerificationInventoryFile,
+} from './services/verification/target-discovery'
 export {
   createEvidenceDecisionService,
   projectEvidenceDecision,
@@ -760,6 +766,7 @@ export {
 export type { VerificationServiceOptions } from './services/verification/verification-service'
 export type { CandidateCompilerRecipe, CandidateClaimDecision } from './services/verification/candidate-claim'
 export type {
+  CandidateGroupPublicationPreview,
   CandidatePublication,
   CandidatePublicationApproval,
   CandidatePublicationHost,

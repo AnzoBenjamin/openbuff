@@ -250,6 +250,8 @@ fn expected_mutation_identity(row: &Value) -> R<Option<(u64, u128)>> {
     }
 }
 
+const MAX_PUBLICATION_GROUP: usize = 16;
+
 /// Validate the deliberately narrow checkpoint operation before any challenge.
 fn validate_publication_check(request: &Value) -> R<()> {
     if text_field(request, "op")? != "commit-transaction-with-publication-check" {
@@ -265,21 +267,33 @@ fn validate_publication_check(request: &Value) -> R<()> {
             "transaction identity exceeds its bound",
         ));
     }
-    let rows = request.get("changes").and_then(Value::as_array)
-        .filter(|rows| rows.len() == 1)
+    let max_members = if cfg!(target_os = "linux") {
+        MAX_PUBLICATION_GROUP
+    } else {
+        1
+    };
+    let rows = request
+        .get("changes")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty() && rows.len() <= max_members)
         .ok_or_else(|| {
             Refusal::new(
                 "bad-transaction",
-                "publication checks require exactly one existing-file replacement",
+                if cfg!(target_os = "linux") {
+                    "publication checks require 1 to 16 existing-file replacements"
+                } else {
+                    "publication checks require exactly one existing-file replacement"
+                },
             )
         })?;
-    let row = &rows[0];
-    if !row.get("basis").is_some_and(Value::is_string)
-        || !row.get("contentHex").is_some_and(Value::is_string)
-        || row.get("securityFrom").is_some()
-        || expected_mutation_identity(row)?.is_none()
-    {
-        return Err(Refusal::new("bad-transaction", "publication checks require a basis, contentHex and expectedIdentity; creates, deletes and moves are unavailable"));
+    for row in rows {
+        if !row.get("basis").is_some_and(Value::is_string)
+            || !row.get("contentHex").is_some_and(Value::is_string)
+            || row.get("securityFrom").is_some()
+            || expected_mutation_identity(row)?.is_none()
+        {
+            return Err(Refusal::new("bad-transaction", "publication checks require every member to have a basis, contentHex and expectedIdentity; creates, deletes and moves are unavailable"));
+        }
     }
     Ok(())
 }
