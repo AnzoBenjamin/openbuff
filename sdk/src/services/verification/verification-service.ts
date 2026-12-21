@@ -6,10 +6,12 @@ import {
   type VerificationPlan,
   type VerificationResult,
 } from '@codebuff/common/types/toolchain-verification'
+import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
 
 import { type createVerificationAdapterRegistry } from './adapter-registry'
 import { createVerificationArtifactStore } from './artifact-store'
 import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
+import { createEvidenceDecisionService } from './evidence-decision'
 import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
 import type { applyVerifiedCandidate, CandidateApplyApproval, CandidatePatchFile } from './candidate-staging'
 import { createVerificationEvidenceStore, type RankedCandidatesResult } from './evidence-and-ranking'
@@ -31,12 +33,20 @@ export type VerificationServiceOptions = Readonly<{
   evidenceDir: string
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
+  evidenceAuthority?: AuthorityVerifier
+  evidenceClock?: () => number
+  observeCurrentEvidenceBases?: NonNullable<Parameters<typeof createEvidenceDecisionService>[0]['observeCurrentBasisIds']>
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
 
 /** SDK discovery and TV-01 fixture verification; candidate ranking and apply are not available here. */
 export function createToolchainVerificationService(options: VerificationServiceOptions) {
+  const evidenceDecisions = createEvidenceDecisionService({
+    authority: options.evidenceAuthority,
+    clock: options.evidenceClock,
+    observeCurrentBasisIds: options.observeCurrentEvidenceBases,
+  })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
 
   const verifyCandidates = async (_input: {
@@ -133,6 +143,9 @@ export function createToolchainVerificationService(options: VerificationServiceO
     readVerificationResult,
     discoverTarget,
     verifyComposite,
+    evaluateClaims: evidenceDecisions.evaluate,
+    projectClaims: evidenceDecisions.project,
+    evidenceJson: evidenceDecisions.json,
   }
 }
 

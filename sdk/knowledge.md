@@ -1,13 +1,11 @@
 # SDK Package Knowledge
 
-## Structured file-change diagnostics (TV-05a)
+## Verification recipes and evidence host (TV-01 and TV-21)
 
-- `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. Only an absolute span under the checked project root is actionable; an unqualified relative span is retained without repair authority. Hook identity is hashed and the fixture carries it through the wire. No second Cargo command is run.
-- Host-captured execution and cleanup evidence remains authoritative. A structural-first diagnostic read accompanies, not replaces, the bounded raw-output evidence path.
+- The SDK projection uses a host clock and current-basis observer.
 
-## Verification recipes (TV-01)
-
-- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery, typed composite execution and host-owned artifact use checks. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
+- `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery and typed composite execution. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
+- `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` uses the host clock and current basis observer, not an imported timestamp or an asserted basis, to reduce the same common graph for SDK and JSON callers. That read-only projection does not grant approvals.
 
 ## Native repository intelligence completion
 
@@ -200,7 +198,3 @@
 - _Knowledge refresh 2026-12-12 (verification executor env architecture): `sdk/src/services/verification/qualified-executor.ts` routes environment reads through `getSystemProcessEnv()` from `sdk/src/env.ts` (and immediately scrubs them via `buildScrubbedVerificationEnv`) so `scripts/check-env-architecture.ts` and full monorepo `bun run typecheck` pass cleanly._
 - _Knowledge refresh 2026-12-13 (native repository intelligence v2 & actor memory isolation): `sdk/src/tools/query-index.ts` and `sdk/src/run.ts` route admitted `query_index` calls through `queryRepositoryIntelligenceV2` when the native `openbuff-intelligence` v2 binary is available and honor `openbuff.json` `intelligence` configuration (`sdk/src/provider-config.ts`). `sdk/src/services/repository-intelligence.ts`, `sdk/src/services/memory-v2/coordinator.ts`, and `sdk/src/mcp/server.ts` enforce task-scoped working-memory isolation, active-only MCP `memory_search` (`queryActive`), and banded six-layer actor packets._
 - _Knowledge refresh 2026-12-13b (`served-workspace-jobs.test.ts` slow-runner budget & debounce drain): `sdk/src/__tests__/served-workspace-jobs.test.ts` uses a 60 s background job lifetime and 45 s test timeout, and drains `ServedWorkspaceJobs`' 75 ms `CHECK_INTERVAL_MS` stdout-event debounce timer before sampling the quiet baseline revision for the `AbortController`-cancelled `wait` check._
-
-## Verification recipes (TV-01)
-
-- Composite adapter execution requires reviewed host composition and observed artifact use; staging and runner output alone never establish consumer use.

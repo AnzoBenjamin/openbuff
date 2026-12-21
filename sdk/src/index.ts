@@ -636,5 +636,19 @@ export type {
 export { migrateRepositoryAuthority } from './services/repository-authority-migration'
 export { parseWorktreeValidationContract } from './services/worktree-lane-validation'
 
+export { createEvidenceAuthority } from './services/verification/evidence-authority'
 export { createToolchainVerificationService } from './services/verification/verification-service'
+export {
+  createEvidenceDecisionService,
+  projectEvidenceDecision,
+} from './services/verification/evidence-decision'
 export type { VerificationServiceOptions } from './services/verification/verification-service'
+export type {
+  AuthorityVerifier,
+  ClaimDecisionInput,
+  EvidenceGraph,
+  EvidenceId,
+  EvidenceKind,
+  EvidencePurpose,
+} from '@codebuff/common/types/evidence-graph'
+export type { EvidenceDecision, DeclinedDecision } from '@codebuff/common/util/evidence-reducer'
