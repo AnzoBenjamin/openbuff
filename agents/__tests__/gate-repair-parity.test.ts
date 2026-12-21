@@ -4,8 +4,11 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   buildRepairEditorPrompt,
+  collectStructuredValidationFailures,
   parseValidationFailures,
+  resolveValidationDiagnosticSource,
   type ParsedValidationFailure,
+  type StructuredValidationHookFailure,
 } from '../base2/gate-repair'
 import { extractInlineFunctionSource } from './helpers/extract-inline-function-source'
 
@@ -15,12 +18,23 @@ type GateRepairHelpers = {
     parsed: ParsedValidationFailure[],
     pendingFiles: string[],
   ) => string
+  resolveValidationDiagnosticSource: typeof resolveValidationDiagnosticSource
+  collectStructuredValidationFailures: typeof collectStructuredValidationFailures
 }
 
-type GateRepairFunctionName = keyof GateRepairHelpers
 type InlineHelperFactory = () => GateRepairHelpers
 
-const INLINE_HELPER_NAMES: GateRepairFunctionName[] = [
+const INLINE_HELPER_NAMES = [
+  'normalizeGateFilePath',
+  'hashGateSnapshotDetails',
+  'isAttestableSnapshotFingerprint',
+  'validDiagnosticPosition',
+  'validDiagnosticRange',
+  'boundedDiagnosticText',
+  'validDiagnosticPathProvenance',
+  'resolveValidationDiagnosticSource',
+  'structuredFindingId',
+  'collectStructuredValidationFailures',
   'parseValidationFailures',
   'buildRepairEditorPrompt',
 ]
@@ -36,7 +50,7 @@ function loadInlineGateRepairHelpers(): GateRepairHelpers {
     extractInlineFunctionSource(base2JavaScript, functionName),
   ).join('\n\n')
   const buildHelpers = new Function(
-    `"use strict";\n${helperSource}\nreturn { parseValidationFailures, buildRepairEditorPrompt }`,
+    `"use strict";\n${helperSource}\nreturn { parseValidationFailures, buildRepairEditorPrompt, resolveValidationDiagnosticSource, collectStructuredValidationFailures }`,
   ) as InlineHelperFactory
 
   return buildHelpers()
@@ -133,6 +147,114 @@ describe('gate-repair helpers — inline copies match canonical exports', () => 
         ).toBe(buildRepairEditorPrompt(parsed, pendingFiles))
       }
     }
+  })
+})
+
+describe('structured validation diagnostics', () => {
+  const sourceVersion = `sha256:${'a'.repeat(64)}:32`
+  const provenance = { version: 1 as const, basis: 'absolute-project' as const, sourceRoot: '', rootIdentity: { dev: '1', ino: '2' } }
+  const diagnostic = (message = 'mismatched types') => ({
+    file: 'crates/nested/src/lib.rs',
+    pathProvenance: provenance,
+    range: {
+      start: { line: 7, column: 5 },
+      end: { line: 7, column: 8 },
+    },
+    severity: 'error',
+    code: 'E0308',
+    message,
+    command: 'cargo check',
+    source: 'cargo',
+  })
+  const hook = (
+    diagnostics: unknown,
+    validationRoot: unknown = 'crates/nested',
+  ): StructuredValidationHookFailure => ({
+    hookName: 'cargo-check',
+    command: 'cargo check',
+    hasStructuredDiagnostics: true,
+    diagnostics,
+    validationRoot,
+    failureText: '- cargo-check failed (exit 101):\nclipped raw output',
+  })
+
+  test('nested paths and duplicate IDs match the serialized helpers exactly', () => {
+    const inlineHelpers = loadInlineGateRepairHelpers()
+    const cases: StructuredValidationHookFailure[][] = [
+      [hook([diagnostic(), diagnostic()])],
+      [hook('malformed'), hook([null]), hook([{ ...diagnostic(), severity: 'warning' }])],
+      [hook([diagnostic('first'), diagnostic('conflicting')])],
+      [hook([diagnostic()], '../outside'), hook([{ ...diagnostic(), file: '../src/lib.rs' }])],
+    ]
+    for (const hooks of cases) {
+      const run = (helpers: GateRepairHelpers) => helpers.collectStructuredValidationFailures(
+        hooks,
+        (file, validationRoot, pathProvenance) => helpers.resolveValidationDiagnosticSource({
+          file,
+          validationRoot,
+          pathProvenance,
+          observeSourceVersion: () => sourceVersion,
+        }),
+      )
+      const canonical = run({
+        ...({
+          resolveValidationDiagnosticSource,
+          collectStructuredValidationFailures,
+        } as GateRepairHelpers),
+      })
+      expect(run(inlineHelpers)).toEqual(canonical)
+    }
+
+    const resolved = collectStructuredValidationFailures(
+      [hook([diagnostic(), diagnostic()])],
+      (file, validationRoot, pathProvenance) => resolveValidationDiagnosticSource({
+        file,
+        validationRoot,
+        pathProvenance,
+        observeSourceVersion: () => sourceVersion,
+      }),
+    )
+    expect(resolved.legacyFailures).toEqual([])
+    expect(resolved.blockers).toEqual([])
+    expect(resolved.findings).toHaveLength(1)
+    expect(resolved.findings[0]).toMatchObject({
+      id: expect.stringMatching(/^VF-[a-f0-9]{16}$/),
+      file: 'crates/nested/src/lib.rs',
+      validationRoot: 'crates/nested',
+      code: 'E0308',
+      sourceVersion,
+      diagnosticSource: 'cargo',
+    })
+  })
+
+  test('rejects unsafe origins and unavailable source versions', () => {
+    const cases: Array<{ file: unknown; validationRoot?: unknown; marker?: string }> = [
+      { file: 'src/lib.rs', validationRoot: '../outside' },
+      { file: '../src/lib.rs', validationRoot: 'crates/nested' },
+      { file: '/repository/src/lib.rs', validationRoot: 'crates/nested' },
+      { file: 'file:///repository/src/lib.rs' },
+      { file: 'src//lib.rs', validationRoot: 'crates/nested' },
+      { file: 'src/lib.rs', validationRoot: 'crates/nested', marker: 'unreadable:changed' },
+    ]
+    for (const item of cases) {
+      expect(resolveValidationDiagnosticSource({
+        file: item.file,
+        validationRoot: item.validationRoot,
+        pathProvenance: provenance,
+        observeSourceVersion: () => item.marker ?? sourceVersion,
+      })).toBeUndefined()
+    }
+    expect(resolveValidationDiagnosticSource({
+      file: 'crates/nested/src/lib.rs',
+      validationRoot: 'crates/nested',
+      pathProvenance: provenance,
+      observeSourceVersion: () => sourceVersion,
+    })).toEqual({
+      file: 'crates/nested/src/lib.rs',
+      validationRoot: 'crates/nested',
+      pathProvenance: provenance,
+      sourceVersion,
+    })
   })
 })
 

@@ -27,7 +27,9 @@ async function fixture(commit = true) {
   return root
 }
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  // Git and the Windows filesystem may briefly retain handles after a checkout.
+  // Retry cleanup as in the sibling Git fixtures; persistent failures still fail.
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 3 })))
 })
 
 describe('local workspace Git observations', () => {

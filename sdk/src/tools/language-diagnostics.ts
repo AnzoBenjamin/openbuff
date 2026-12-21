@@ -14,6 +14,26 @@ export type LanguageDiagnosticRange = {
   end: LanguageDiagnosticPosition
 }
 
+export type DiagnosticRootIdentity = {
+  dev: string
+  ino: string
+}
+
+/** Bounded producer evidence for a project-relative diagnostic path. */
+export type DiagnosticPathProvenance = {
+  version: 1
+  basis: 'absolute-project'
+  /** Project-relative directory whose identity was checked by the producer. */
+  sourceRoot: string
+  rootIdentity: DiagnosticRootIdentity
+}
+
+/** Host-only path context; it is reduced to pathProvenance before output. */
+export type DiagnosticPathContext = {
+  projectRoot: string
+  projectRootIdentity: DiagnosticRootIdentity
+}
+
 export type LanguageDiagnostic = {
   file: string | null
   range: LanguageDiagnosticRange | null
@@ -22,6 +42,8 @@ export type LanguageDiagnostic = {
   message: string
   command: string
   source: string
+  /** Bounded host evidence that `file` is project-relative, not model text. */
+  pathProvenance?: DiagnosticPathProvenance
   /** Tool/compiler-suggested fix-it edits (structured parsers only). */
   fixes?: LanguageDiagnosticTextEdit[]
   /** Related locations referenced by the diagnostic (structured parsers only). */
@@ -60,6 +82,8 @@ export type DiagnosticParserInput = {
   cwd?: string
   stdout?: string
   stderr?: string
+  /** Optional host-owned context used to prove project-relative paths. */
+  pathContext?: DiagnosticPathContext
 }
 
 export type DiagnosticParser = {
@@ -102,6 +126,41 @@ function normalizeFile(file: string, cwd?: string): string {
     : withoutUri
 }
 
+function projectRelativePath(projectRoot: string, absolutePath: string): string | undefined {
+  const relative = path.relative(projectRoot, absolutePath).replace(/\\/g, '/')
+  if (!relative || relative.startsWith('../') || relative === '..' || path.isAbsolute(relative) ||
+    /[\\:\u0000-\u001f\u007f]/.test(relative) || relative.split('/').some(part => !part || part === '.' || part === '..')) {
+    return undefined
+  }
+  return relative
+}
+
+function normalizeDiagnosticPath(
+  file: string,
+  input: DiagnosticParserInput,
+): { file: string; pathProvenance?: DiagnosticPathProvenance } {
+  const context = input.pathContext
+  if (context && path.isAbsolute(file) && !file.split(/[\\/]/).includes('..')) {
+    const relative = projectRelativePath(context.projectRoot, file)
+    if (relative) {
+      return {
+        file: relative,
+        pathProvenance: {
+          version: 1,
+          basis: 'absolute-project',
+          sourceRoot: '',
+          rootIdentity: context.projectRootIdentity,
+        },
+      }
+    }
+  }
+
+  // A configured hook can run a compiler in a different directory, and
+  // workspace compilers may intentionally emit paths relative to another root.
+  // Preserve such diagnostics for display, but do not grant repair provenance.
+  return { file: normalizeFile(file, input.cwd) }
+}
+
 function toDiagnostic(
   item: LocatedDiagnostic,
   input: DiagnosticParserInput,
@@ -116,14 +175,16 @@ function toDiagnostic(
           column:
             item.endColumn && item.endColumn > 0 ? item.endColumn : column,
         }
+  const normalizedPath = normalizeDiagnosticPath(item.file, input)
   return {
-    file: normalizeFile(item.file, input.cwd),
+    file: normalizedPath.file,
     range: { start, end },
     severity: item.severity,
     code: item.code ?? null,
     message: item.message.trim(),
     command: input.command,
     source: item.source,
+    ...(normalizedPath.pathProvenance ? { pathProvenance: normalizedPath.pathProvenance } : {}),
     ...(item.fixes && item.fixes.length > 0 ? { fixes: item.fixes } : {}),
     ...(item.relatedInformation && item.relatedInformation.length > 0
       ? { relatedInformation: item.relatedInformation }
@@ -1220,6 +1281,7 @@ function diagnosticKey(diagnostic: LanguageDiagnostic): string {
     diagnostic.message,
     diagnostic.fixes ?? [],
     diagnostic.relatedInformation ?? [],
+    diagnostic.pathProvenance ?? null,
   ])
 }
 

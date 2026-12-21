@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'fs'
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'path'
@@ -36,6 +37,10 @@ import type {
   DiagnosticCapture,
   DiagnosticDeltaPreflightResult,
 } from '../services/diagnostic-delta'
+import type {
+  DiagnosticPathContext,
+  DiagnosticRootIdentity,
+} from './language-diagnostics'
 
 export type FileChangeHook = {
   name?: string
@@ -233,6 +238,20 @@ async function observeHookRoot(cwd: string, root: string) {
   if (!metadata?.isDirectory() || await realpath(target).catch(() => undefined) !== target)
     throw new ExecutionRefusalError(executionRefusal('unavailable', 'Validation root is missing or traverses a symbolic link.'))
   return { target, dev: metadata.dev, ino: metadata.ino }
+}
+
+function observeProjectRoot(cwd: string) {
+  try {
+    const target = fs.realpathSync(cwd)
+    const metadata = fs.lstatSync(target, { bigint: true })
+    return metadata.isDirectory() ? { target, dev: metadata.dev, ino: metadata.ino } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function diagnosticRootIdentity(observed: { dev: bigint; ino: bigint }): DiagnosticRootIdentity {
+  return { dev: String(observed.dev), ino: String(observed.ino) }
 }
 
 export function inferFileChangeHooks(cwd: string): FileChangeHook[] {
@@ -1676,7 +1695,14 @@ function projectHookTerminalResult(
   out: unknown,
   command: string,
   hookName: string,
-  cwd: string,
+  context: {
+    executionRoot: string
+    projectRoot: string
+    projectRootIdentity?: DiagnosticRootIdentity
+    configuredCommandHash: string
+    validationRoot?: string
+    validationRootIdentity?: DiagnosticRootIdentity
+  },
 ): HookRecord {
   const parts = Array.isArray(out) ? out : []
   const part = parts[0]
@@ -1687,7 +1713,7 @@ function projectHookTerminalResult(
   }
   const value = part.value as Record<string, unknown>
   const executionStatus: TerminalExecutionStatus = value.command === undefined || value.command === command
-    ? hookExecutionStatus(value, cwd) : { version: 1, kind: 'malformed' }
+    ? hookExecutionStatus(value, context.executionRoot) : { version: 1, kind: 'malformed' }
   const receipt = terminalCommandOutputSchema.safeParse({
     ...value, command, executionStatus,
     ...(executionStatus.kind !== 'exited' && typeof value.errorMessage !== 'string'
@@ -1700,9 +1726,29 @@ function projectHookTerminalResult(
   }
   const stdout = typeof value.stdout === 'string' ? value.stdout : ''
   const stderr = typeof value.stderr === 'string' ? value.stderr : ''
-  const diagnostics = parseLanguageDiagnostics({ command, cwd, stdout, stderr })
-  return { ...receipt.data, stdout: truncateOutput(stdout), stderr: truncateOutput(stderr), hookName,
-    ...(diagnostics.length > 0 && { diagnostics }) }
+  const pathContext: DiagnosticPathContext | undefined = context.projectRootIdentity
+    ? {
+        projectRoot: context.projectRoot,
+        projectRootIdentity: context.projectRootIdentity,
+      }
+    : undefined
+  const diagnostics = parseLanguageDiagnostics({
+    command,
+    cwd: context.executionRoot,
+    stdout,
+    stderr,
+    ...(pathContext ? { pathContext } : {}),
+  })
+  return {
+    ...receipt.data,
+    stdout: truncateOutput(stdout),
+    stderr: truncateOutput(stderr),
+    hookName,
+    configuredCommandHash: context.configuredCommandHash,
+    ...(context.validationRoot ? { validationRoot: context.validationRoot } : {}),
+    ...(context.validationRootIdentity ? { validationRootIdentity: context.validationRootIdentity } : {}),
+    ...(diagnostics.length > 0 && { diagnostics }),
+  }
 }
 
 /**
@@ -1900,6 +1946,7 @@ export async function runFileChangeHooks(params: {
   // Effects start under their captured contexts, and receipts stay ordered.
   const prepared = matching.map((hook, index): PromiseSettledResult<HookRecord> | HookWork => {
     const hookName = hook.name ?? hook.command
+    const commandIdentity = createHash('sha256').update(hook.command).digest('hex')
     const configured = configuredContexts.has(hook)
     const context = configuredContexts.get(hook) ?? deriveExecutionContext(
       inferredContext?.ok ? inferredContext.value : params.executionContext,
@@ -1911,7 +1958,7 @@ export async function runFileChangeHooks(params: {
     const hookCommand = buildHookCommand(hook, files, cwd, hookCwd)
     if ('errorMessage' in hookCommand) return {
       status: 'fulfilled', value: {
-        command: hook.command, hookName,
+        command: hook.command, hookName, configuredCommandHash: commandIdentity,
         errorMessage: `Hook "${hookName}" was not run: ${hookCommand.errorMessage}`,
         executionStatus: { version: 1, kind: 'refused' },
       },
@@ -1948,13 +1995,15 @@ export async function runFileChangeHooks(params: {
           await params.assertCheckout()
           assertActive()
         }
+        const project = observeProjectRoot(cwd)
         const root = hook.root === undefined ? undefined : await observeHookRoot(cwd, hook.root)
         assertActive()
+        const executionRoot = root?.target ?? project?.target ?? cwd
         const out = await run({
           command: hookCommand.command,
           process_type: 'SYNC',
-          cwd: root?.target ?? cwd,
-          projectRoot: cwd,
+          cwd: executionRoot,
+          projectRoot: project?.target ?? cwd,
           timeout_seconds: hook.timeoutSeconds ?? HOOK_DEFAULT_TIMEOUT_SECONDS,
           env,
           // The terminal adapter joins its own host signal and caller signal
@@ -1971,7 +2020,19 @@ export async function runFileChangeHooks(params: {
           if (root.target !== after.target || root.dev !== after.dev || root.ino !== after.ino)
             throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Validation root changed while the check was running.'))
         }
-        const result = projectHookTerminalResult(out, hookCommand.command, hookName, root?.target ?? cwd)
+        if (project) {
+          const after = observeProjectRoot(cwd)
+          if (!after || project.target !== after.target || project.dev !== after.dev || project.ino !== after.ino)
+            throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Project root changed while the check was running.'))
+        }
+        const result = projectHookTerminalResult(out, hookCommand.command, hookName, {
+          executionRoot,
+          projectRoot: project?.target ?? cwd,
+          ...(project ? { projectRootIdentity: diagnosticRootIdentity(project) } : {}),
+          configuredCommandHash: commandIdentity,
+          ...(hook.root ? { validationRoot: hook.root } : {}),
+          ...(root ? { validationRootIdentity: diagnosticRootIdentity(root) } : {}),
+        })
         const stopped = getRefusal()
         // A runner returning a stale success after its deadline has settled
         // but did not validate within that deadline. Preserve typed cleanup.
@@ -1990,6 +2051,7 @@ export async function runFileChangeHooks(params: {
   const results = settled.map((s, i): HookRecord => {
     const hook = matching[i]!
     const scope = {
+      configuredCommandHash: createHash('sha256').update(hook.command).digest('hex'),
       ...(hook.root !== undefined ? { validationRoot: hook.root } : {}),
       ...(hook.contractGroup ? { contractGroup: hook.contractGroup } : {}),
     }

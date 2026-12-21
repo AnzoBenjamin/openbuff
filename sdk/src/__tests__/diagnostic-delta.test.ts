@@ -1249,7 +1249,7 @@ describe('runFileChangeHooks diagnostic-delta gating', () => {
     expect(deltaInvoked).toBe(false)
     const results = jsonValue(out)
     expect(results).toEqual([
-      { hookName: 'typecheck', command: 'tsc --noEmit', exitCode: 0, stdout: '', stderr: '',
+      { hookName: 'typecheck', command: 'tsc --noEmit', configuredCommandHash: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0, stdout: '', stderr: '',
         executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
