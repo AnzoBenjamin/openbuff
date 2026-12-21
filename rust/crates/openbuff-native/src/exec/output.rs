@@ -7,16 +7,20 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::sync::{
-    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver},
+    Arc, Mutex,
 };
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
 const RETAINED_BYTES_PER_STREAM: usize = 16 * 1024;
 const READ_CHUNK_BYTES: usize = 8 * 1024;
-const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(100);
+const READER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CAPTURE_FINISH_TIMEOUT: Duration = Duration::from_millis(200);
+
+type StreamReport = (usize, Result<StreamObservation, String>);
 
 struct StreamObservation {
     stream: &'static str,
@@ -28,6 +32,17 @@ struct StreamObservation {
 }
 
 impl StreamObservation {
+    fn incomplete(stream: &'static str) -> Self {
+        Self {
+            stream,
+            data: Vec::new(),
+            seen_bytes: 0,
+            sha256: String::new(),
+            truncated: true,
+            complete: false,
+        }
+    }
+
     fn into_frame(
         self,
         nonce: &str,
@@ -60,9 +75,9 @@ impl StreamObservation {
 
 pub struct HostOutputCapture {
     stdio: [Option<Stdio>; 2],
-    readers: Vec<JoinHandle<Result<StreamObservation, String>>>,
     limit_exceeded: Arc<Mutex<bool>>,
-    capture_complete: Receiver<&'static str>,
+    stop_readers: Arc<AtomicBool>,
+    capture_complete: Receiver<StreamReport>,
 }
 
 impl HostOutputCapture {
@@ -75,42 +90,34 @@ impl HostOutputCapture {
         if plan.output_limits.authority != "host-spool" {
             return Err("native output authority is unsupported".into());
         }
-        let limit_exceeded = Arc::new(Mutex::new(false));
         let (reports, capture_complete) = mpsc::channel();
-        let mut stdio = [None, None];
-        let mut readers = Vec::new();
+        let mut capture = Self {
+            stdio: [None, None],
+            limit_exceeded: Arc::new(Mutex::new(false)),
+            stop_readers: Arc::new(AtomicBool::new(false)),
+            capture_complete,
+        };
+        let retain = usize::try_from(plan.output_limits.max_retained_bytes)
+            .unwrap_or(usize::MAX)
+            .min(RETAINED_BYTES_PER_STREAM);
         for (index, stream) in STREAMS.into_iter().enumerate() {
             let (manager, target) = UnixStream::pair().map_err(|e| e.to_string())?;
             manager
-                .set_read_timeout(Some(READER_JOIN_TIMEOUT))
+                .set_read_timeout(Some(READER_POLL_INTERVAL))
                 .map_err(|e| e.to_string())?;
-            let retain = usize::try_from(plan.output_limits.max_retained_bytes)
-                .unwrap_or(usize::MAX)
-                .min(RETAINED_BYTES_PER_STREAM);
-            let shared_limit = Arc::clone(&limit_exceeded);
+            let shared_limit = Arc::clone(&capture.limit_exceeded);
+            let stop = Arc::clone(&capture.stop_readers);
             let finished = reports.clone();
-            readers.push(
-                thread::Builder::new()
-                    .name(format!("verification-output-{stream}"))
-                    .spawn(move || {
-                        let result = (|| {
-                            let decoded = read_stream(manager, stream, retain, shared_limit);
-                            let _ = finished.send(stream);
-                            decoded
-                        })();
-                        result
-                    })
-                    .map_err(|e| e.to_string())?,
-            );
-            stdio[index] = Some(Stdio::from(OwnedFd::from(target)));
+            thread::Builder::new()
+                .name(format!("verification-output-{stream}"))
+                .spawn(move || {
+                    let result = read_stream(manager, stream, retain, shared_limit, &stop);
+                    let _ = finished.send((index, result));
+                })
+                .map_err(|e| e.to_string())?;
+            capture.stdio[index] = Some(Stdio::from(OwnedFd::from(target)));
         }
-        drop(reports);
-        Ok(Some(Self {
-            stdio,
-            readers,
-            limit_exceeded,
-            capture_complete,
-        }))
+        Ok(Some(capture))
     }
 
     /// Move each writer into the native bwrap child, never to an arbitrary path.
@@ -127,8 +134,8 @@ impl HostOutputCapture {
         self.limit_exceeded.lock().map(|flag| *flag).unwrap_or(true)
     }
 
-    /// Bounded EOF joins happen only after owned process cleanup. A stuck or
-    /// failed reader leaves complete=false; native observation never guesses.
+    /// Wait for EOF reports only after owned process cleanup, with one deadline
+    /// for both streams. A missing or failed report leaves that stream incomplete.
     pub fn finish(
         self,
         nonce: &str,
@@ -136,41 +143,30 @@ impl HostOutputCapture {
         artifact_sha256: &str,
         scope_id: &str,
     ) -> Vec<serde_json::Value> {
-        let mut observations = Vec::new();
-        for reader in self.readers {
-            let remaining = self
+        let deadline = Instant::now() + CAPTURE_FINISH_TIMEOUT;
+        let mut observations = STREAMS.map(StreamObservation::incomplete);
+        for _ in STREAMS {
+            match self
                 .capture_complete
-                .recv_timeout(READER_JOIN_TIMEOUT * 2)
-                .is_ok();
-            let observation = if remaining {
-                match reader.join() {
-                    Ok(Ok(value)) => value,
-                    _ => StreamObservation {
-                        stream: "unknown",
-                        data: Vec::new(),
-                        seen_bytes: 0,
-                        sha256: String::new(),
-                        truncated: true,
-                        complete: false,
-                    },
-                }
-            } else {
-                let _ = reader.thread().id();
-                StreamObservation {
-                    stream: "unknown",
-                    data: Vec::new(),
-                    seen_bytes: 0,
-                    sha256: String::new(),
-                    truncated: true,
-                    complete: false,
-                }
-            };
-            observations.push(observation);
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok((index, Ok(observation))) => observations[index] = observation,
+                Ok((_, Err(_))) => (),
+                Err(_) => break,
+            }
         }
+        drop(self);
         observations
             .into_iter()
             .map(|o| o.into_frame(nonce, plan_digest, artifact_sha256, scope_id))
             .collect()
+    }
+}
+
+impl Drop for HostOutputCapture {
+    fn drop(&mut self) {
+        // Readers check this before each read; the socket timeout wakes idle ones.
+        self.stop_readers.store(true, Ordering::Relaxed);
     }
 }
 
@@ -179,15 +175,15 @@ fn read_stream(
     stream: &'static str,
     retain: usize,
     shared_limit: Arc<Mutex<bool>>,
+    stop: &AtomicBool,
 ) -> Result<StreamObservation, String> {
     let mut data = Vec::new();
     // Hash only the actual bounded bytes read, not a prefix-derived digest.
     let mut observed = Vec::new();
     let mut seen_bytes = 0u64;
-    let mut truncated = false;
     let mut complete = false;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         match reader.read(&mut chunk) {
             Ok(0) => {
                 complete = true;
@@ -201,7 +197,6 @@ fn read_stream(
                     data.extend_from_slice(&bytes[..(retain - data.len()).min(count)]);
                 }
                 if count > retain || seen_bytes > retain as u64 {
-                    truncated = true;
                     if let Ok(mut flag) = shared_limit.lock() {
                         *flag = true;
                     }
@@ -214,7 +209,6 @@ fn read_stream(
                     || error.kind() == io::ErrorKind::Interrupted =>
             {
                 if shared_limit.lock().map(|flag| *flag).unwrap_or(true) {
-                    truncated = true;
                     break;
                 }
             }
@@ -226,7 +220,7 @@ fn read_stream(
         data,
         seen_bytes,
         sha256: control::sha256(&observed),
-        truncated,
+        truncated: !complete,
         complete,
     })
 }
@@ -237,11 +231,62 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn finish_preserves_stderr_when_stdout_never_reaches_eof() {
+        let (reports, capture_complete) = mpsc::channel();
+        let capture = HostOutputCapture {
+            stdio: [None, None],
+            limit_exceeded: Arc::new(Mutex::new(false)),
+            stop_readers: Arc::new(AtomicBool::new(false)),
+            capture_complete,
+        };
+
+        // Queue stderr before finish, so delivery does not depend on scheduling.
+        let (stderr, mut stderr_writer) = UnixStream::pair().unwrap();
+        stderr_writer.write_all(b"done").unwrap();
+        drop(stderr_writer);
+        let result = read_stream(
+            stderr,
+            "stderr",
+            64,
+            Arc::clone(&capture.limit_exceeded),
+            &capture.stop_readers,
+        );
+        reports.send((1, result)).unwrap();
+
+        let (stdout, stdout_writer) = UnixStream::pair().unwrap();
+        stdout.set_read_timeout(Some(READER_POLL_INTERVAL)).unwrap();
+        let shared_limit = Arc::clone(&capture.limit_exceeded);
+        let stop = Arc::clone(&capture.stop_readers);
+        let (stopped, reader_stopped) = mpsc::channel();
+        thread::spawn(move || {
+            let result = read_stream(stdout, "stdout", 64, shared_limit, &stop);
+            let _ = reports.send((0, result));
+            stopped.send(()).unwrap();
+        });
+
+        let observations = capture.finish("nonce", "plan", "artifact", "scope");
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0]["stream"], "stdout");
+        assert_eq!(observations[0]["complete"], false);
+        assert_eq!(observations[0]["truncated"], true);
+        assert_eq!(observations[1]["stream"], "stderr");
+        assert_eq!(observations[1]["complete"], true);
+        assert_eq!(observations[1]["truncated"], false);
+        assert_eq!(observations[1]["data"], "646f6e65");
+
+        // The reader must exit even while its writer is still open.
+        reader_stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(stdout_writer);
+    }
+
+    #[test]
     fn exact_bytes_split_streams_and_exceeding_a_bound_is_explicit() {
+        let stop = AtomicBool::new(false);
         let (manager, mut target) = UnixStream::pair().unwrap();
         target.write_all(b"stdout observation\0\xff").unwrap();
         drop(target);
-        let observation = read_stream(manager, "stdout", 64, Arc::new(Mutex::new(false))).unwrap();
+        let observation =
+            read_stream(manager, "stdout", 64, Arc::new(Mutex::new(false)), &stop).unwrap();
         assert!(observation.complete);
         assert!(!observation.truncated);
         assert_eq!(observation.data, b"stdout observation\0\xff");
@@ -256,7 +301,7 @@ mod tests {
         target.write_all(&excessive).unwrap();
         drop(target);
         let limit = Arc::new(Mutex::new(false));
-        let observation = read_stream(manager, "stderr", 7, Arc::clone(&limit)).unwrap();
+        let observation = read_stream(manager, "stderr", 7, Arc::clone(&limit), &stop).unwrap();
         assert!(!observation.complete);
         assert!(observation.truncated);
         assert_eq!(observation.data.len(), 7);
