@@ -28,9 +28,9 @@ export type FixtureOptions = Readonly<{
   observed?: 'pass' | 'fail'
   requiredCases?: readonly string[]
   executions?: readonly string[]
-  runtimeCases?: Partial<
-    NonNullable<EvidenceRecordData<'witness'>['runtime']>['cases']
-  >
+  runtimeCases?: Readonly<Partial<
+    Record<keyof NonNullable<EvidenceRecordData<'witness'>['runtime']>['cases'], readonly string[]>
+  >>
   failures?: readonly string[]
   complete?: boolean
   seed?: string | number
@@ -303,7 +303,10 @@ export function createEvidenceFixture(
                     ? ['case-1']
                     : [])),
               ],
-              ...options.runtimeCases,
+              ...(options.runtimeCases?.executed && { executed: [...options.runtimeCases.executed] }),
+              ...(options.runtimeCases?.skipped && { skipped: [...options.runtimeCases.skipped] }),
+              ...(options.runtimeCases?.discarded && { discarded: [...options.runtimeCases.discarded] }),
+              ...(options.runtimeCases?.failing && { failing: [...options.runtimeCases.failing] }),
             },
           },
         }
