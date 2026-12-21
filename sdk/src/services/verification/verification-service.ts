@@ -7,10 +7,12 @@ import {
   type VerificationPlan,
   type VerificationResult,
 } from '@codebuff/common/types/toolchain-verification'
+import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
 
 import { type createVerificationAdapterRegistry } from './adapter-registry'
 import { createVerificationArtifactStore } from './artifact-store'
 import { executeCompositeVerificationPlan, type CompositeAdapter, type CompositeAdapterContext, type CompositeRunOutcome } from './composite-executor'
+import { createEvidenceDecisionService } from './evidence-decision'
 import { discoverVerificationTarget, type VerificationInventoryFile } from './target-discovery'
 import {
   applyVerifiedCandidate,
@@ -46,6 +48,7 @@ export type VerificationServiceOptions = Readonly<{
   evidenceDir: string
   scratchRoot: string
   supportedProfiles: readonly IsolationProfileKind[]
+  evidenceAuthority?: AuthorityVerifier
   inventory?: readonly VerificationInventoryFile[]
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
 }>
@@ -56,6 +59,7 @@ export type VerificationServiceOptions = Readonly<{
  * `openbuff verify --json`, and `/verify` comparison views across TV-01 through TV-04.
  */
 export function createToolchainVerificationService(options: VerificationServiceOptions) {
+  const evidenceDecisions = createEvidenceDecisionService({ authority: options.evidenceAuthority })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
 
   const verifyCandidates = async (input: {
@@ -220,6 +224,9 @@ export function createToolchainVerificationService(options: VerificationServiceO
     readVerificationResult,
     discoverTarget,
     verifyComposite,
+    evaluateClaims: evidenceDecisions.evaluate,
+    projectClaims: evidenceDecisions.project,
+    evidenceJson: evidenceDecisions.json,
   }
 }
 

@@ -1,9 +1,21 @@
 import { useTheme } from '../../hooks/use-theme'
+import type { AuthorityVerifier } from '@codebuff/common/types/evidence-graph'
+import { EvidenceDecisionTui } from './evidence-decision-view'
+import { readEvidenceDecisionInput } from './evidence-decision'
 import { createStructuredPreview } from '../../utils/structured-preview'
 
 /** Grouped labels and values, without treating arbitrary payloads as Markdown. */
-export function StructuredResult({ value }: { value: unknown }) {
+export function StructuredResult({
+  value,
+  authority,
+}: {
+  value: unknown
+  authority?: AuthorityVerifier
+}) {
   const theme = useTheme()
+  const evidence = readEvidenceDecisionInput(value)
+  if (evidence)
+    return <EvidenceDecisionTui {...evidence} authority={authority} />
   const rows = createStructuredPreview(value)
   return (
     <box style={{ flexDirection: 'column', width: '100%', minWidth: 0 }}>

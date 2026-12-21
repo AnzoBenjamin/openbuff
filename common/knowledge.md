@@ -1,8 +1,10 @@
 # Common Package Knowledge
 
-## Verification plans (TV-01)
+## Verification evidence decisions (TV-01 and TV-21)
 
 - `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. `common/src/util/verification-targets.ts` provides metadata-only target descriptors, not invented language-server capabilities or a verified-language count.
+- `common/src/types/evidence-graph.ts` and `common/src/util/evidence-graph.ts` define and validate immutable evidence records, signed authority receipts, causal typed links, and graph hashes. Only a host may issue verification, comparison, or invalidation receipts.
+- `common/src/util/evidence-reducer.ts` is the pure claim-eligibility boundary. `common/src/util/evidence-trace.ts` returns complete causal trails. Execution outcomes never become property passes without exact scope, kind-specific checks, coverage, current authority, and required obligation discharge. Foreign observations remain unverified. See `docs/evidence-graph.md`.
 
 ## Native repository intelligence completion
 
