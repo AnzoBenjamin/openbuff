@@ -5,8 +5,8 @@ artifact**. This crate does not interpret Wasm through a custom JavaScript
 engine, does not install an engine globally, and does not provide WASI or an
 arbitrary host-import namespace.
 
-- `src/lib.rs`: bounded hash verification and the testable Rust execution API.
-- `src/main.rs`: strict host CLI and one bounded JSON result on its own stdout.
+- `rust/crates/openbuff-verification-wasm/src/lib.rs`: bounded hash verification and the testable Rust execution API.
+- `rust/crates/openbuff-verification-wasm/src/main.rs`: strict host CLI and one bounded JSON result on its own stdout.
 - `tests/engine.rs`: real engine and CLI tests, including `env_clear` children.
 - `../../../sdk/src/services/verification/__tests__/fixtures/wasm/`:
   actual rustc-generated Wasm guests, binary input, and SHA-256 manifest.
