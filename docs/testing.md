@@ -43,6 +43,12 @@ CLI hook testing note: React 19 + Bun + RTL `renderHook()` is unreliable; prefer
   CODEBUFF_WASM_DIR="$PWD/sdk/dist/wasm" bun test --isolate packages/code-map
   ```
 
+- **Qualified verification fixtures.** See [toolchain-qualified-execution](toolchain-qualified-execution.md)
+  for the explicit native/Wasmtime host fixtures, input/cache constraints,
+  required trusted artifacts, and platform-specific support boundaries.
+  These tests are opt-in because they launch real isolated child processes;
+  they do not install toolchains, contact providers, or read ambient credentials.
+
 - **Pinned Bun and OpenTUI runtime.** Development and CI use Bun 1.4.4
   with OpenTUI 0.9.9. The runtime pin lives in `.bun-version`, workspace
   manifests and CI setup steps. OpenTUI 0.9.9 requires Bun >= 1.3.14;

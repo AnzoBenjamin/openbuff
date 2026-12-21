@@ -417,6 +417,11 @@ export interface HostAuthority {
     /** Host-captured ceiling; omission on rebind cannot discard existing bounds. */
     bounds?: ExecutionTargetBounds
   }>): Result<ActionExecutionPort>
+  /** Root-owned one-shot sub-scope. Only the host may grant new isolated roots. */
+  bindScopedAction(p: Readonly<{
+    parent: ActionExecutionPort; limit: Extract<Limit, { kind: 'finite' }>
+    bounds: ExecutionTargetBounds; resolveProfile: HostAuthorityInputs['resolveProfile']
+  }>): Result<ActionExecutionPort>
   // Root-only registry lookup. Derived adapter ports retain authenticated
   // ancestry; a copied/serialized port does not expose a registration.
   actionRegistration(port: ActionExecutionPort): Result<Readonly<{

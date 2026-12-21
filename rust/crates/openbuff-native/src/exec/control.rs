@@ -34,6 +34,8 @@ pub enum PeerOutput {
         artifact_sha256: String,
         seccomp: i32,
         landlock: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed_executable_sha256: Option<String>,
     },
     ChildCreated {
         nonce: String,

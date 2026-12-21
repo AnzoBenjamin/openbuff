@@ -1,11 +1,22 @@
 # Common Package Knowledge
 
-## Verification evidence decisions (TV-01 and TV-21)
+
+## Verification evidence decisions and qualified execution (TV-01, TV-02 and TV-21)
 
 - Current claim decisions use host-observed receipt and basis freshness.
+=======
+## Structured validation handoffs (TV-05a)
+
+- `common/src/types/agent-handoff.ts` carries bounded compiler/search driver identities, observed physical root provenance and versioned diagnostic snapshots. The identity of the configured hook command is hashed. These identifiers identify evidence and ownership; they do not grant edit, execution or task-completion authority.
+- The reconstructable Base2 repair function must treat canonical structured-validation helpers as parity fixtures. Missing targets, missing usable evidence, incomplete/no claims and no-op proposals remain unresolved rather than minting fix or completion claims.
+- Synchronize every starter-agent tool mirror after a diagnostic handoff schema change. Those generated types describe only the handoff evidence; current editor ownership and kernel mutation admission remain separate checks.
+
+## Verification plans (TV-01)
+
 
 - `common/src/types/toolchain-verification.ts` extends its V1-compatible plan/result contracts with bounded composite tool and artifact identities. Passing results require complete declared coverage; a runtime suite must report a positive number of passing required cases without skips. `common/src/util/verification-targets.ts` provides metadata-only target descriptors and rechecks the operation on the selected owner; a recipe fingerprint records available metadata, not verified tool or input identity.
 - `common/src/types/evidence-graph.ts` and `common/src/util/evidence-graph.ts` define and validate immutable evidence records, signed authority receipts, causal typed links, and graph hashes. Only a host may issue verification, comparison, or invalidation receipts.
+- Qualified native execution is host-authority bound; its receipt is separate from the common claim decision and cannot grant apply authority.
 - `common/src/util/evidence-reducer.ts` is the pure claim-eligibility boundary. `common/src/util/evidence-trace.ts` returns complete causal trails. The verifier checks the exact claim ID, issuer and purpose, not only the signature. Live callers supply an independently observed basis; proof obligations use the same reducer. Runtime cases must match execution identities. See `docs/evidence-graph.md`.
 
 ## Native repository intelligence completion
@@ -304,3 +315,7 @@ Openbuff is CLI/SDK-focused and local/BYOK. Do not add new dependencies from `co
 - _Knowledge refresh 2026-12-02c (merge of main into feat/base2-prompt-slimming, staleness guard touch): the `read_files` description in `common/src/tools/params/tool/read-files.ts` combines this branch's slimmed text with main's corrections: at least one non-empty selector array, the file path in each slice, whole-file edit authority only from an authenticated complete `paths` read with a whole raw basis, and the block cap applied to decorated content and sourceContent independently. The generated tool-definition mirrors are unchanged. This entry keeps `common/knowledge.md` newer than its sibling `src/` for the pre-push memory-drift guard._
 - _Knowledge refresh 2026-12-03 (specialist delta re-review contracts): `common/src/util/gate-line-spans.ts` defines `GateLineRange` (1-indexed inclusive) and `lineContentSpans`/`spansForLineRanges`, the line model `read_files` rawBasis uses (CRLF or LF terminate, a lone CR is content, a leading BOM is not part of line 1, spans exclude terminators so a read whose reported end includes or omits the terminator covers the line). `GateWorkspace` gained optional host capabilities for re-reviewing only what changed since a specialist approved a file: `retainReviewedContent(path, marker)`, `describeChangesSince({ path, priorMarker, contextLines, maxPatchChars })` returning a `GateChangeDelta` (context-expanded current line regions, changed-line count, a declaration/export/import flag, compact patch), and `hasChildReadLines` (line-level read coverage of the exact bytes). `captureGateWorkspace` now returns `CapturedGateWorkspace` with a host-only `readReviewedText` (keeps sensitive-path refusal, 1 MiB cap, fatal UTF-8 with the BOM kept so byte offsets match); hosts must strip it before handing the workspace to agent code. `AgentRuntimeDeps.checkSpecialistReadGaps` accepts optional per-file `lines` for delta-scoped files.
 - _Knowledge refresh 2026-12-13 (six-layer memory, contradiction detection & repository intelligence contracts): `common/src/types/memory-six-layer.ts`, `common/src/types/contracts/repository-intelligence.ts`, `common/src/types/memory-playbook.ts`, `common/src/util/contradiction-detector.ts`, and `common/src/tools/params/tool/query-index.ts` define six-layer memory schemas, equal-claim chunk corroboration, shadow playbook graduation safeguards (`minSamples >= 30`, `minRepos >= 3`, `regressions === 0`), and native repository intelligence contracts._
+
+## Verification plans (TV-01)
+
+- The shared toolchain verification registry and diagnostics remain separate: target metadata does not grant execution, and structured repair evidence does not grant verification or apply authority.

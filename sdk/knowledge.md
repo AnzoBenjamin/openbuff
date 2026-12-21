@@ -1,5 +1,22 @@
 # SDK Package Knowledge
 
+
+## Qualified execution (TV-02)
+=======
+## Structured file-change diagnostics (TV-05a)
+
+- `sdk/src/__tests__/file-change-hooks.test.ts` and `fixtures/rust-diagnostic-project.ts` pin producer-normalized diagnostic roots, confirmed source snapshots and prefix-independent compiler output through file-change hook evidence. Only an absolute span under the checked project root is actionable; an unqualified relative span is retained without repair authority. Hook identity is hashed and the fixture carries it through the wire. No second Cargo command is run.
+- Host-captured execution and cleanup evidence remains authoritative. A structural-first diagnostic read accompanies, not replaces, the bounded raw-output evidence path.
+
+## Verification recipes (TV-01)
+
+
+- `verification/qualified-executor.ts` and `qualified-types.ts` accept only registered host objects; a profile label cannot select execution. Inputs use bounded, credential-excluding immutable snapshots, a sibling private scratch, content-hashed read-only caches, and host-scoped environment/executable/argv/deadline identities. Incomplete output, drift, unsupported profiles, cancellation, missing enforcement, or uncertain cleanup cannot produce a property pass.
+- `native-exec.ts` keeps ordinary native stdout/stderr unavailable. The qualified opt-in binds a one-shot owner-scoped launch to the exact scrubbed environment and input snapshot. Linux verifies and seals the ELF image before `execveat`; a cancelled pre-entry attempt cannot start the target. Stream and cleanup observations are required for credit, and uncertain process cleanup retains ownership instead of reporting completion. No aggregate native memory-limit capability is advertised.
+- `verification-service.ts` gates candidate selection on a host-reviewed compiler recipe and the canonical reducer. An adapter verdict by itself cannot rank a candidate. A scratch claim does not grant application authority or substitute for fresh live validation; the candidate round-trip fixture checks this explicitly. Qualified integration fixtures are opt-in on Linux x64; the standard CI lane does not claim a sealed-executable receipt until the hosted runner's memfd/execveat capability is explicitly qualified.
+- `qualified-wasm.ts` registers an independent Wasmtime 40.0.0 native executable by digest. The no-WASI core-v1 CLI verifies exact module/input bytes and import signatures before invocation; guest fuel/memory limits, typed JSON outcomes, no-guest-value-as-process-status handling, and native containment are explicit. It never substitutes an ordinary JS WebAssembly instance or an model-supplied engine path.
+- `verification-service.ts` and `composite-tool-runner.ts` expose only explicit host-composed qualified execution. `toolchain-execution.ts` refuses a required native-exec policy on the ordinary Node/spawnSync runner rather than bypassing confinement. Linux x64 has actual child/canary and cache-parity fixtures; current macOS/Windows execution remains explicitly unqualified, and external-preview/attach profiles lack admission. See [documentation](../docs/toolchain-qualified-execution.md).
+
 ## Verification recipes and evidence host (TV-01 and TV-21)
 
 - The SDK projection uses a host clock and current-basis observer.
@@ -198,3 +215,7 @@
 - _Knowledge refresh 2026-12-12 (verification executor env architecture): `sdk/src/services/verification/qualified-executor.ts` routes environment reads through `getSystemProcessEnv()` from `sdk/src/env.ts` (and immediately scrubs them via `buildScrubbedVerificationEnv`) so `scripts/check-env-architecture.ts` and full monorepo `bun run typecheck` pass cleanly._
 - _Knowledge refresh 2026-12-13 (native repository intelligence v2 & actor memory isolation): `sdk/src/tools/query-index.ts` and `sdk/src/run.ts` route admitted `query_index` calls through `queryRepositoryIntelligenceV2` when the native `openbuff-intelligence` v2 binary is available and honor `openbuff.json` `intelligence` configuration (`sdk/src/provider-config.ts`). `sdk/src/services/repository-intelligence.ts`, `sdk/src/services/memory-v2/coordinator.ts`, and `sdk/src/mcp/server.ts` enforce task-scoped working-memory isolation, active-only MCP `memory_search` (`queryActive`), and banded six-layer actor packets._
 - _Knowledge refresh 2026-12-13b (`served-workspace-jobs.test.ts` slow-runner budget & debounce drain): `sdk/src/__tests__/served-workspace-jobs.test.ts` uses a 60 s background job lifetime and 45 s test timeout, and drains `ServedWorkspaceJobs`' 75 ms `CHECK_INTERVAL_MS` stdout-event debounce timer before sampling the quiet baseline revision for the `AbortController`-cancelled `wait` check._
+
+## Verification recipes (TV-01)
+
+- Composite adapter execution requires reviewed host composition and observed artifact use; staging and runner output alone never establish consumer use.

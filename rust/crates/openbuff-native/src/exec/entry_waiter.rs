@@ -55,21 +55,21 @@ unsafe fn target_child(
     parent: i32,
     until: u64,
     executable: &CString,
+    sealed_executable: Option<i32>,
     cwd: &CString,
     argv: &[*const libc::c_char],
     env: &[*const libc::c_char],
 ) -> ! {
-    // No std spawn pipe exists here. Preserve only the two held-child pipes.
-    let lo = control.min(errors) as u32;
-    let hi = control.max(errors) as u32;
-    for (first, last) in [
-        (3, lo.saturating_sub(1)),
-        (lo + 1, hi.saturating_sub(1)),
-        (hi + 1, u32::MAX),
-    ] {
-        if first <= last && libc::syscall(libc::SYS_close_range, first, last, 0) < 0 {
+    // The executable and error descriptors must remain CLOEXEC. No other
+    // inherited descriptors survive the trusted child setup.
+    let mut keep = [control, errors, sealed_executable.unwrap_or(errors)];
+    keep.sort_unstable();
+    let mut first = 3;
+    for fd in keep.into_iter().map(|fd| fd as u32).chain([u32::MAX]) {
+        if first < fd && libc::syscall(libc::SYS_close_range, first, fd - 1, 0) < 0 {
             child_error(errors, *libc::__errno_location(), until);
         }
+        first = fd.saturating_add(1);
     }
     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 || libc::getppid() != parent {
         child_error(errors, libc::ECANCELED, until);
@@ -127,7 +127,11 @@ unsafe fn target_child(
     if raw_now() >= until {
         child_error(errors, libc::ETIMEDOUT, until);
     }
-    libc::execve(executable.as_ptr(), argv.as_ptr(), env.as_ptr());
+    if let Some(fd) = sealed_executable {
+        libc::syscall(libc::SYS_execveat, fd, c"".as_ptr(), argv.as_ptr(), env.as_ptr(), libc::AT_EMPTY_PATH);
+    } else {
+        libc::execve(executable.as_ptr(), argv.as_ptr(), env.as_ptr());
+    }
     child_error(errors, *libc::__errno_location(), until);
 }
 
@@ -154,7 +158,11 @@ impl Drop for Child {
         }
     }
 }
-fn fork_target(plan: &NativePlan, until: u64) -> Result<Child, String> {
+fn fork_target(plan: &NativePlan, sealed: Option<&fs::File>, until: u64) -> Result<Child, String> {
+    if plan.sealed_executable_sha256.is_some() != sealed.is_some() {
+        return Err("qualified executable seal missing".into());
+    }
+    let sealed_fd = sealed.map(AsRawFd::as_raw_fd);
     let executable = CString::new(plan.executable.as_str()).map_err(|e| e.to_string())?;
     let cwd = CString::new(plan.cwd.as_str()).map_err(|e| e.to_string())?;
     let args = std::iter::once(&plan.executable)
@@ -198,6 +206,7 @@ fn fork_target(plan: &NativePlan, until: u64) -> Result<Child, String> {
                 parent,
                 until,
                 &executable,
+                sealed_fd,
                 &cwd,
                 &argv,
                 &env,
@@ -255,6 +264,7 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
         .min(start.saturating_add(10_000_000_000));
     let waiter_start = generation(process::id() as i32).unwrap_or_else(|| process::exit(125));
     let mut plan: Option<NativePlan> = None;
+    let mut sealed_executable = None;
     let mut nonce = String::new();
     let mut digest = String::new();
     let mut sha = String::new();
@@ -301,6 +311,9 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
                         if p.mode != "full-access" && p.network == "deny" {
                             linux_sandbox::apply_network_filter().map_err(|e| e.to_string())?;
                         }
+                        if let Some(expected) = &p.sealed_executable_sha256 {
+                            sealed_executable = Some(linux_sandbox::seal_target(&p.executable, expected, setup_until)?);
+                        }
                         let landlock = if p.landlock == "disabled" {
                             serde_json::json!({"abi":0,"status":"not-requested"})
                         } else {
@@ -311,7 +324,11 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
                                 }
                             }
                         };
-                        channel.enqueue(&serde_json::json!({"type":"stub-prepared","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"seccomp":unsafe{libc::prctl(libc::PR_GET_SECCOMP)},"landlock":landlock}))?;
+                        let mut ready = serde_json::json!({"type":"stub-prepared","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"seccomp":unsafe{libc::prctl(libc::PR_GET_SECCOMP)},"landlock":landlock});
+                        if let Some(expected) = &p.sealed_executable_sha256 {
+                            ready["sealedExecutableSha256"] = serde_json::json!(expected);
+                        }
+                        channel.enqueue(&ready)?;
                         plan = Some(p);
                     }
                     Input::Commit {
@@ -335,6 +352,7 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
                         }
                         let c = fork_target(
                             plan.as_ref().unwrap(),
+                            sealed_executable.as_ref(),
                             expires.unwrap_or(u64::MAX).min(setup_until),
                         )?;
                         channel.enqueue(&serde_json::json!({"type":"child-created","nonce":nonce,"planDigest":digest,"artifactSha256":sha,"waiterStartTime":waiter_start,"targetLocalPid":c.pid,"targetStartTime":c.start}))?;

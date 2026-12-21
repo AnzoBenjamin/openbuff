@@ -64,6 +64,8 @@ pub struct NativePlan {
     pub execution_binding_digest: String,
     pub artifact: NativeArtifact,
     pub executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_executable_sha256: Option<String>,
     pub argv: Vec<String>,
     pub cwd: String,
     pub env: Vec<(String, String)>,
@@ -181,6 +183,15 @@ impl NativePlan {
             || self.argv.iter().any(|v| v.contains('\0'))
         {
             return Err("invalid exact target path/argv".into());
+        }
+        if self.sealed_executable_sha256.as_ref().is_some_and(|digest| {
+            !valid_digest(digest)
+                || self.mode != "linux-bwrap-seccomp"
+                || self.policy != "workspace-write"
+                || self.network != "deny"
+                || self.output_limits.authority != "host-spool"
+        }) {
+            return Err("invalid qualified sealed executable selection".into());
         }
         let mut keys = BTreeSet::new();
         for (key, value) in &self.env {

@@ -1,11 +1,19 @@
 # CLI Package Knowledge
 
+
 ## Structured verification evidence (TV-21)
 
 - Host projections are refreshed against current authority and basis state.
 
 - `cli/src/components/tools/evidence-decision.ts` reads the V1 evidence-wire DTO. The renderer recalculates current eligibility only against a host-supplied verifier, clock and independently observed basis. A timestamp or basis in wire data cannot make a historical observation current.
 - `evidence-decision-view.tsx` shows eligibility, property outcome and evidence kind. The mounted test supplies an independently held fixture basis rather than recovering authority from the view payload; its native renderer is skipped on hosted CI workers and remains a local TUI check. Read-only presentation is not an active verification workflow or artifact-read grant.
+=======
+## Diagnostic handoff type projections
+
+- The generated agent-definition and spawn-handoff type mirrors in `cli/src/data/initial-agent-type-sources.generated.ts` include bounded compiler diagnostic identities and path provenance. They describe an exact verification snapshot for specialist/editor repair ownership, not edit or completion authority.
+- Regenerate all tool and starter-agent type mirrors together after handoff-contract changes. The mirror catalog confirms the schema only; the receiving editor and host still validate the diagnostic and current source bytes.
+- The workspace Git observation fixture retries transient repository cleanup locks on Windows, like the revision and scope suites. It still fails if the temporary repository cannot be removed after the bounded retries.
+
 
 ## Orchestration UX and reliability
 

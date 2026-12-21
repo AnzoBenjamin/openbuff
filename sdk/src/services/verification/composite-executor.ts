@@ -20,6 +20,7 @@ import {
 import { validateCompositeVerificationSteps } from './composite-plans'
 import { isCompositeHostRunner } from './composite-tool-runner'
 import { getNativeCompositeRecipe } from './pilots/composite-pilots'
+import type { QualifiedWasmSelection } from './qualified-types'
 
 export type CompositeToolCall = Readonly<{
   executable: string
@@ -29,6 +30,10 @@ export type CompositeToolCall = Readonly<{
   timeoutMs: number
   signal?: AbortSignal
   maxOutputBytes?: number
+  requiredProfile?: 'native-sandbox' | 'wasm-sandbox'
+  includeFiles?: readonly string[]
+  inputRoot?: string
+  wasm?: QualifiedWasmSelection
 }>
 
 export type CompositeAdapterContext = Readonly<{
