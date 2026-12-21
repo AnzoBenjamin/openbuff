@@ -1,5 +1,19 @@
 # TV-02 qualified execution
 
+## Model-free target discovery
+
+`openbuff verify discover <relative-path> --operation <operation> [--cwd <root>] [--json]`
+reports the registered owner, observed lockfiles and selected operation without
+running a model, project tool or manifest command. On Linux, the host opens the
+target and a bounded ancestor metadata inventory through the guarded project
+reader. It refuses traversal, protected paths, symlinks and uncertain reads.
+Other hosts report discovery unavailable. Discovery never establishes execution
+coverage, gate credit, apply permission or publication approval.
+
+JSON results set `executed` to `false` and coverage to `discovery-only`. Exit
+codes are 0 for a selected owner, 2 for unavailable or unsupported discovery, 3
+for ambiguous ownership, and 4 for invalid input or a guarded-path refusal.
+
 Qualified execution is a host capability, not a profile name in a plan. The
 caller constructs `createVerifiedNativeExecutionHost` (or
 `createVerifiedWasmExecutionHost`) from an existing verified native installation,

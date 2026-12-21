@@ -754,6 +754,8 @@ export type { QualifiedCompositeRunnerOptions } from './services/verification/co
 export type { ToolchainExecutionContext } from './services/toolchain-execution'
 export { createToolchainVerificationService } from './services/verification/verification-service'
 export { discoverVerificationTarget } from './services/verification/target-discovery'
+export { discoverLocalVerificationTarget } from './services/verification/local-target-discovery'
+export type { LocalVerificationDiscovery } from './services/verification/local-target-discovery'
 export type {
   VerificationDiscoveryReport,
   VerificationDiscoveryStatus,
@@ -764,6 +766,7 @@ export {
   projectEvidenceDecision,
 } from './services/verification/evidence-decision'
 export type { VerificationServiceOptions } from './services/verification/verification-service'
+export type { VerificationAdvisoryReference } from './services/verification/verification-advisory'
 export type { CandidateCompilerRecipe, CandidateClaimDecision } from './services/verification/candidate-claim'
 export type {
   CandidateGroupPublicationPreview,

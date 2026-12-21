@@ -62,7 +62,7 @@ export type VerificationDiscoveryReport = Readonly<{
   coverage: Readonly<{ status: 'discovery-only'; reason: string }>
 }>
 
-const LOCKFILES = [
+export const VERIFICATION_LOCKFILES = [
   'Cargo.lock', 'bun.lock', 'bun.lockb', 'package-lock.json',
   'pnpm-lock.yaml', 'yarn.lock', 'uv.lock', 'poetry.lock', 'Pipfile.lock', 'go.sum',
 ] as const
@@ -274,7 +274,7 @@ export async function discoverVerificationTarget(input: {
     .map((file) => manifestText(file!) as { compilerOptions?: unknown } | undefined)
     .find((config) => config?.compilerOptions !== undefined)
   const compilerFlags = compilerMetadata?.compilerOptions ?? (metadata as { compilerOptions?: unknown } | undefined)?.compilerOptions
-  const lockfiles = LOCKFILES.flatMap((name) => {
+  const lockfiles = VERIFICATION_LOCKFILES.flatMap((name) => {
     let current = manifestRoot
     for (;;) {
       const candidate = joinRelative(current, name)

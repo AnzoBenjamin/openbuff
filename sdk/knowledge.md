@@ -26,12 +26,20 @@
 - `sdk/src/services/verification/` contains the adapter registry/conformance kit, metadata-only target discovery and typed composite execution. The in-process Wasm and schema-wire consumers can attest exact observed bytes. External Rust/C and PyO3/Python handoffs are unavailable without a trusted instrumented consumer. Staging, adapter reads, and runner stdout cannot establish artifact use. The legacy candidate method refuses rather than granting rank or write credit.
 - `evidence-authority.ts` owns receipt key handling and signature verification. `evidence-decision.ts` uses the host clock and current basis observer, not an imported timestamp or an asserted basis, to reduce the same common graph for SDK and JSON callers. That read-only projection does not grant approvals.
 
+## Model-free CLI target discovery
+
+- `openbuff verify discover <path> --operation <registered-operation> [--json]` uses the SDK's Linux guarded project reader to capture a bounded ancestor manifest/lockfile inventory. It never runs project scripts or tool probes and refuses symlinks, protected paths, traversal, missing/unreadable targets, and over-budget metadata. JSON reports `selected` (0), `unavailable` (2), `ambiguous` (3), and `invalid` (4); `executed` is always false and coverage is discovery-only.
+- The projection omits manifest bodies, free-form commands, tool versions and executable identities. A discovered package is descriptive metadata; it does not admit execution or gate evidence.
+
 ## Guarded candidate publication (TV-03)
 
 - Linux groups are bounded and use one native publication checkpoint.
 
-- `createToolchainVerificationService` can offer a host-only publication action for a ranked Linux single-file winner. The host must select a native repository writer, observe a complete disk-only input closure and generation, and separately approve the exact before/after preview. An approval is short-lived and single-use. The writer rechecks declared dependencies, file identity and tool identity at its publication checkpoint. A successful write still requires independent live validation; unsupported or unconfirmed publication is never credited.
+- `createToolchainVerificationService` can offer a host-only publication action for a ranked Linux single-file winner or a bounded Linux file group. The host must select a native repository writer, observe a complete disk-only input closure and generation, and separately approve the exact before/after preview. An approval is short-lived and single-use. The writer rechecks declared dependencies, file identity and tool identity at its publication checkpoint. A successful write still requires independent live validation; unsupported or unconfirmed publication is never credited.
 - The real-daemon acceptance test requires `OPENBUFF_TEST_AUTHORITY_BINARY` and runs in the Linux Rust SDK boundary lane. The compiler-to-publication round trip additionally needs the existing opt-in qualified execution host. Neither case enables model-facing mutation authority.
+
+- `createToolchainVerificationService.captureRunAdvisory(resultId)` requires a host resolver for the worktree/session/current basis. It returns an opaque one-use in-memory handle only after scoped evidence authorization. A fresh root `base2` turn may receive outcome/parser completeness as advisory context; the handle is root-identity/session-bound, never restored, never exposed to child agents, and cannot satisfy a live gate or approve publication.
+- `discoverLocalVerificationTarget` is the model-free CLI reader. On Linux it uses the guarded project descriptor reader and a bounded ancestor manifest/lockfile inventory; it does not open the selected source body or run commands. Other hosts and uncertain metadata reads report unavailable.
 
 ## Native repository intelligence completion
 

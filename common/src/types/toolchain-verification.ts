@@ -12,6 +12,13 @@ export type VerificationOutcome =
 
 export type VerificationFreshness = 'fresh' | 'stale' | 'unknown'
 
+/** Historical, bounded context for the opted-in root only; never gate credit. */
+export type VerificationAdvisory = Readonly<{
+  source: 'recorded' | 'imported'
+  outcome: VerificationOutcome
+  parserComplete: boolean
+}>
+
 export type VerificationClaimKind =
   | 'check'
   | 'proof'
