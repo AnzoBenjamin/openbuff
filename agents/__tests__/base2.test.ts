@@ -9514,7 +9514,7 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     expect(state.base2GateVerification).toBeUndefined()
   })
 
-  test.each([true, false])('only a receipted repair adopts a pre-dirty diagnostic and rechecks once (%p)', (confirmed) => {
+  test('legacy diagnostic text cannot add a pre-dirty path to the repair write scope', () => {
     const base2 = createBase2('default')
     const state = { agentId: 'base2-custom' } as any
     const gen = base2.handleSteps!({ agentState: state, prompt: 'Implement the scoped change.', params: {} } as any)
@@ -9527,38 +9527,10 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     expect(gen.next().value).toBe('STEP')
     expect(gen.next(finishStepWithToolResult(editReceipt(pending))).value).toMatchObject({ toolName: 'git_status' })
     expect(gen.next(diff(pending, diagnostic, foreign)).value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [pending] } })
-    const repair = gen.next(feedJson([{ hookName: 'typecheck', exitCode: 1, stderr: `${diagnostic}(1,1): error TS1234: type error` }])).value as any
-    expect(repair).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{
-      agent_type: 'repair-editor', handoff: { findings: [{ id: 'VF-1', files: [diagnostic] }], permissions: { writablePaths: [diagnostic] } },
-    }] } })
-    const report = repairSpawnReport({
-      receiptId: 'repair-scope', status: 'completed',
-      changedFiles: [{ path: diagnostic, ...(confirmed && { mutationReceiptId: 'host-mutation-b' }) }],
-      findingsAddressed: ['VF-1'], value: { status: 'completed' },
-    })
-    let next = gen.next(report as any)
-    if (!confirmed) {
-      expect(state.base2ActiveWork.pendingGateFiles).toEqual([pending])
-      expect(state.base2ActiveWork.currentPhase).toBe('blocked')
-      expect(next.done).toBe(true)
-      return
-    }
-    expect(next.value).toMatchObject({ toolName: 'git_status' })
-    next = gen.next(diff(pending, diagnostic, foreign))
-    expect(next.value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [pending, diagnostic] } })
-    next = gen.next(feedJson([{ hookName: 'typecheck-after-repair', executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' }, exitCode: 0 }]))
-    for (let i = 0; i < 16 && !next.done; i++) {
-      const call = next.value as any
-      if (call?.toolName === 'spawn_agents' && call.input.agents[0]?.agent_type === 'code-reviewer') {
-        expect(call.input.agents[0].prompt).toContain('Configured file-change hooks passed: typecheck-after-repair.')
-        expect(call.input.agents[0].prompt).not.toContain(foreign)
-        return
-      }
-      expect(call?.toolName).not.toBe('run_file_change_hooks')
-      expect(call).not.toBe('STEP')
-      next = gen.next(call?.toolName === 'git_status' ? diff(pending, diagnostic, foreign) : undefined)
-    }
-    throw new Error('Expected the repaired snapshot to advance directly to code review')
+    const result = gen.next(feedJson([{ hookName: 'typecheck', exitCode: 1, stderr: `${diagnostic}(1,1): error TS1234: type error` }]))
+    expect(result.value).toMatchObject({ toolName: 'add_message' })
+    expect(state.base2ActiveWork.pendingGateFiles).toEqual([pending])
+    expect(state.base2ActiveWork.currentPhase).toBe('blocked')
   })
 
   test('validation repair scopes a finding to the diagnosed file and reports incomplete recheck', () => {
@@ -9580,24 +9552,26 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     })
     expect(gen.next().value).toBe('STEP')
 
-    // Step completes with a canonical edit receipt so src/a.ts enters
-    // changedFiles before the mid-turn git-status sweep; the post-step
-    // git_status then reports the same pending change.
+    // Step completes with canonical edit receipts so both task-owned paths
+    // enter the validated scope; the diagnostic names just one of them.
     expect(
       gen.next({
         stepsComplete: true,
-        toolResult: [{ type: 'json', value: editReceipt('src/a.ts') }],
+        toolResult: [
+          { type: 'json', value: editReceipt('src/a.ts') },
+          { type: 'json', value: editReceipt('src/diagnosed.ts') },
+        ],
       } as any).value,
     ).toMatchObject({ toolName: 'git_status' })
     expect(
       gen.next({
-        toolResult: [{ type: 'json', value: { status: ' M src/a.ts' } }],
+        toolResult: [{ type: 'json', value: { status: ' M src/a.ts\n M src/diagnosed.ts' } }],
       } as any).value,
     ).toMatchObject({
       toolName: 'run_file_change_hooks',
     })
 
-    // Validation fails on a different file with a parseable tsc diagnostic.
+    // Validation fails on just one of the reviewed files.
     const typecheckFailure = {
       type: 'json',
       value: [
@@ -9649,7 +9623,7 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     expect(
       gen.next(completedRepairReceipt(['VF-1'], ['src/diagnosed.ts']) as any).value,
     ).toMatchObject({ toolName: 'git_status' })
-    // Re-verify both the old pending file and the diagnosed path.
+    // Re-verify both task-owned paths.
     expect(
       gen.next({
         toolResult: [{ type: 'json', value: { status: ' M src/a.ts\n M src/diagnosed.ts' } }],
@@ -9749,6 +9723,7 @@ describe('base2 structured validation diagnostic handoff', () => {
     executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' },
     stdout: '',
     stderr: '',
+    validationRoot,
   })
 
   function startFixture() {
@@ -9939,7 +9914,20 @@ describe('base2 structured validation diagnostic handoff', () => {
     }
   })
 
-  test('retains an independent missing-tool blocker after a compiler repair', () => {
+  test('does not authorize a structured diagnostic on a readable file outside the frozen gate scope', () => {
+    const fixture = startFixture()
+    try {
+      writeFileSync(join(fixture.root, validationRoot, 'src/other.rs'), 'pub fn other() {}\n')
+      const result = fixture.feedHooks([cargoHook([cargoDiagnostic({ file: 'src/other.rs' })])])
+      expect(result.value).toMatchObject({ toolName: 'add_message' })
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(1)
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['still unavailable', 'omitted'] as const)('retains an independent blocker if its hook is %s after repair', mode => {
     const fixture = startFixture()
     try {
       const missingTool = {
@@ -9952,7 +9940,7 @@ describe('base2 structured validation diagnostic handoff', () => {
       expect(fixture.gen.next(completedRepairReceipt([finding.id], [selectedFile]) as any).value)
         .toMatchObject({ toolName: 'git_status' })
       expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
-      const blocked = fixture.feedHooks([passingCargoHook(), missingTool])
+      const blocked = fixture.feedHooks(mode === 'omitted' ? [passingCargoHook()] : [passingCargoHook(), missingTool])
       expect(blocked.value).toMatchObject({ toolName: 'add_message' })
       expect((blocked.value as any).input.content).toContain('missing-tool')
       expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')

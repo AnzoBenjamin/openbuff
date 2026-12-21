@@ -6503,6 +6503,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             : yield {
                 toolName: 'run_file_change_hooks',
                 input: { files: gateScopeFiles },
+                includeToolCall: false,
               } as any
           const hookEvidence = sameSkippedCheck ?? inspectHookEvidence((verify as any)?.toolResult)
           if (!reusedEvidence) rememberSkippedHookCheck(preValidationScopeFingerprint, hookEvidence)
@@ -6525,12 +6526,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             markActiveWorkStateChanged()
           } else {
             const repairRound = activeWorkState.repairRoundCount ?? 0
+            const approvedRepairPaths = new Set(gateScopeFiles)
             const structuredRepair = collectStructuredValidationFailures(
               hookEvidence.structuredFailures,
               (file, validationRoot) => resolveValidationDiagnosticSource({
                 file,
                 validationRoot,
-                observeSourceVersion: readGateFileContentMarker,
+                observeSourceVersion: (resolved) => approvedRepairPaths.has(resolved)
+                  ? readGateFileContentMarker(resolved)
+                  : '',
               }),
             )
             // Preserve malformed/path/conflict blockers independently of any
@@ -6538,7 +6542,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             failures.push(...structuredRepair.blockers)
             const legacyParsed = parseValidationFailures(structuredRepair.legacyFailures).flatMap((failure) => {
               const file = normalizeGateFilePath(failure.file)
-              return file && file.split('/').every((part) => part && part !== '.' && part !== '..') &&
+              return file && approvedRepairPaths.has(file) &&
+                /^error(?:\b|:)/i.test(failure.message) &&
+                file.split('/').every((part) => part && part !== '.' && part !== '..') &&
                 !/[\u0000-\u001f:\\]/.test(file) ? [{ ...failure, file }] : []
             })
             const parsed: ParsedValidationFailure[] = [...structuredRepair.findings, ...legacyParsed]
@@ -6742,9 +6748,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               const reVerify = yield {
                 toolName: 'run_file_change_hooks',
                 input: { files: recheckedFiles },
+                includeToolCall: false,
               } as any
               const rechecked = inspectHookEvidence((reVerify as any)?.toolResult)
-              const reFailures = rechecked.failures
+              const reFailures = rechecked.failures.slice()
+              let missingHookCoverage = false
+              if (rechecked.status === 'passed') {
+                for (const [key, name] of hookEvidence.blockingHooks) {
+                  if (!rechecked.passingHooks.has(key)) {
+                    missingHookCoverage = true
+                    reFailures.push(`Validation hook "${name}" did not confirm a fresh pass after repair.`)
+                  }
+                }
+              }
               if (reFailures.length === 0 && rechecked.status === 'passed') {
                 if (buildGateFingerprint(recheckedFiles, '') !== repairedGateId) {
                   if (!requestStableValidationSnapshot('A repair recheck changed the repaired snapshot.')) {
@@ -6811,6 +6827,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   },
                   includeToolCall: false,
                 } as any
+                if (missingHookCoverage) break
                 continue
               }
             } else {
@@ -17571,10 +17588,14 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         failures: string[]
         infrastructureOnly: boolean
         structuredFailures: StructuredValidationHookFailure[]
+        blockingHooks: ReadonlyMap<string, string>
+        passingHooks: ReadonlySet<string>
       } {
         const hooks = extractHookResults(toolResult)
         const failures: string[] = []
         const structuredFailures: StructuredValidationHookFailure[] = []
+        const blockingHooks = new Map<string, string>()
+        const passingHooks = new Set<string>()
         const passed: string[] = []
         let infrastructureFailures = 0
         let hooksRan = false
@@ -17582,6 +17603,13 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         for (const hook of hooks) {
           const name = typeof hook.hookName === 'string' ? hook.hookName : 'hook'
           const status = hook.validationStatus
+          const key = JSON.stringify([name, hook.validationRoot ?? null, hook.contractGroup ?? null])
+          // A later check must account for every failed hook, not just the
+          // hook whose diagnostic was actionable. Skip/diagnostic-delta rows
+          // are not confirmations that a configured hook executed.
+          if (status !== 'hooks_skipped' && status !== 'no_hooks_configured') {
+            blockingHooks.set(key, name)
+          }
           const failureText = typeof hook.errorMessage === 'string' ? hook.errorMessage : ''
           // Test or compiler stderr is not evidence of an infrastructure failure.
           const executionRefused = hook.executionRefusal != null ||
@@ -17642,11 +17670,13 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
               : 'No configured file-change hooks ran.'
           } else if (status === 'diagnostic_delta_passed' && hook.diagnosticStatus === 'passed') {
             // Additional diagnostic evidence does not imply that a hook ran.
+            blockingHooks.delete(key)
             continue
           } else if (typeof status === 'string') {
             failures.push(`Validation hook "${name}" did not report a passing result (${status}).`)
           } else if (exitCode === 0) {
             passed.push(name)
+            passingHooks.add(key)
           } else {
             failures.push(`Validation hook "${name}" did not return a confirmed result.`)
           }
@@ -17666,7 +17696,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             hook.executionStatus === undefined && hook.exitCode === undefined,
           ),
           infrastructureOnly: failures.length > 0 && infrastructureFailures === failures.length,
-          structuredFailures,
+          structuredFailures, blockingHooks, passingHooks,
         }
       }
 
