@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 
+import { EVIDENCE_GRAPH_SCHEMA_VERSION } from '@codebuff/common/types/evidence-graph'
 import type {
   EvidenceEntityKind,
   EvidenceId,
@@ -25,7 +26,11 @@ const runtimeKinds = new Set<EvidenceKind>([
 export type FixtureOptions = Readonly<{
   expected?: 'pass' | 'fail'
   observed?: 'pass' | 'fail'
+  requiredCases?: readonly string[]
   executions?: readonly string[]
+  runtimeCases?: Partial<
+    NonNullable<EvidenceRecordData<'witness'>['runtime']>['cases']
+  >
   failures?: readonly string[]
   complete?: boolean
   seed?: string | number
@@ -192,7 +197,10 @@ export function createEvidenceFixture(
             ? 'artifact'
             : 'test-case'
   const requestedCases = [
-    ...new Set(['case-1', ...(options.skippedCases ?? [])]),
+    ...new Set([
+      ...(options.requiredCases ?? ['case-1']),
+      ...(options.skippedCases ?? []),
+    ]),
   ]
   const executed = options.executions
     ? [...options.executions]
@@ -295,6 +303,7 @@ export function createEvidenceFixture(
                     ? ['case-1']
                     : [])),
               ],
+              ...options.runtimeCases,
             },
           },
         }
@@ -370,10 +379,7 @@ export function createEvidenceFixture(
   }
 }
 
-export function assemblePrimitiveFixture(
-  parts: ReturnType<typeof createEvidenceFixture>,
-  options: { sign?: boolean } = {},
-) {
+function primitiveFixtureParts(parts: ReturnType<typeof createEvidenceFixture>) {
   const {
     subject,
     basis,
@@ -426,22 +432,48 @@ export function assemblePrimitiveFixture(
       to: claim.id,
     },
   ]
-  const unsigned = makeEvidenceGraph({
-    records: [
-      subject,
-      basis,
-      plan,
-      node,
-      ...(consumerNode ? [consumerNode] : []),
-      attempt,
-      ...(consumerAttempt ? [consumerAttempt] : []),
-      artifact,
-      property,
-      claim,
-      witness,
-    ],
-    links,
-  })
+  const records = [
+    subject,
+    basis,
+    plan,
+    node,
+    ...(consumerNode ? [consumerNode] : []),
+    attempt,
+    ...(consumerAttempt ? [consumerAttempt] : []),
+    artifact,
+    property,
+    claim,
+    witness,
+  ]
+  return { records, links, claim, witness }
+}
+
+export function createUnvalidatedRuntimeFixture(options: FixtureOptions) {
+  const { records, links, claim } = primitiveFixtureParts(
+    createEvidenceFixture('runtime', options),
+  )
+  // Let the reducer validate the payload; primitiveFixtureParts has already
+  // constructed content IDs and links from the overridden case lists.
+  return {
+    graph: {
+      schemaVersion: EVIDENCE_GRAPH_SCHEMA_VERSION,
+      records: records.map((record, index) => ({
+        ...record,
+        schemaVersion: EVIDENCE_GRAPH_SCHEMA_VERSION,
+        sequence: index + 1,
+      })),
+      links,
+    },
+    claimId: claim.id,
+  }
+}
+
+export function assemblePrimitiveFixture(
+  parts: ReturnType<typeof createEvidenceFixture>,
+  options: { sign?: boolean } = {},
+) {
+  const { records, links, claim, witness } = primitiveFixtureParts(parts)
+  const unsigned = makeEvidenceGraph({ records, links })
   if (!unsigned.ok) throw new Error(JSON.stringify(unsigned.issues))
   if (options.sign === false)
     return {
