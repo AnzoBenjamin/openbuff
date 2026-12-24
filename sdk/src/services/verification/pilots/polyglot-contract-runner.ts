@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import ts from 'typescript'
+
 import {
   TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
   type VerificationResult,
@@ -56,13 +58,89 @@ export type OrderContractPilotInput = Readonly<{
 export type OrderContractPilotReport = Readonly<{
   result: VerificationResult
   discoveryComplete: boolean
+  discoveredOwnerIds: readonly string[]
   missingOwners: readonly string[]
   bindingMetadataConsumers: readonly string[]
   generatorInSync: boolean
+  tsClientTypechecked: boolean
   unitTestsPassed: Readonly<{ python: boolean; rust: boolean }>
   matrix: readonly MatrixCellOutcome[]
   adapterLegacyToV2?: MatrixCellOutcome
 }>
+
+/**
+ * Independently discovers order-contract graph owners by inspecting files on disk
+ * and parsing generated binding metadata (never echoing expected-ownership.json).
+ */
+export function discoverOrderContractGraph(fixtureRoot: string): readonly string[] {
+  const root = path.resolve(fixtureRoot)
+  const discovered: string[] = []
+  const candidates: readonly [string, string][] = [
+    ['schema-v1', 'schemas/order.v1.schema.json'],
+    ['schema-v2', 'schemas/order.v2.schema.json'],
+    ['python-producer', 'python-producer/produce_orders.py'],
+    ['rust-service', 'rust-service/src/main.rs'],
+    ['ts-generator', 'ts-client/generate-client.mjs'],
+    ['ts-generated-client', 'ts-client/generated/order-client.mjs'],
+    ['binding-consumer', 'ts-client/generated/binding-manifest.json'],
+  ]
+  for (const [id, relPath] of candidates) {
+    if (fs.existsSync(path.join(root, relPath))) {
+      discovered.push(id)
+    }
+  }
+  const bindingManifestPath = path.join(root, 'ts-client/generated/binding-manifest.json')
+  if (fs.existsSync(bindingManifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(bindingManifestPath, 'utf8')) as {
+        consumers?: { id?: string }[]
+      }
+      for (const consumer of parsed.consumers ?? []) {
+        if (typeof consumer.id === 'string' && consumer.id.length > 0) {
+          discovered.push(consumer.id)
+        }
+      }
+    } catch {
+      // Malformed binding manifest leaves binding consumers undiscovered.
+    }
+  }
+  return Object.freeze(discovered)
+}
+
+function strictTypecheckGeneratedTsClient(
+  scratchDir: string,
+  version: ContractVersion,
+  tsClientSource: string,
+  requireSourceRevisionInConsumer: boolean,
+): { ok: boolean; errors: readonly string[] } {
+  const clientFile = path.join(scratchDir, `order-client.${version}.ts`)
+  const consumerFile = path.join(
+    scratchDir,
+    `order-consumer.${version}.${requireSourceRevisionInConsumer ? 'v2' : 'v1'}.ts`,
+  )
+  fs.writeFileSync(clientFile, tsClientSource, 'utf8')
+  const consumerSource = requireSourceRevisionInConsumer
+    ? `import { parseOrderNdjson, type OrderRecord } from './order-client.${version}'\nexport function readRevs(input: string): string[] {\n  const rows: OrderRecord[] = parseOrderNdjson(input)\n  return rows.map((r) => r.sourceRevision)\n}\n`
+    : `import { parseOrderNdjson, type OrderRecord } from './order-client.${version}'\nexport function readIds(input: string): string[] {\n  const rows: OrderRecord[] = parseOrderNdjson(input)\n  return rows.map((r) => r.orderId)\n}\n`
+  fs.writeFileSync(consumerFile, consumerSource, 'utf8')
+
+  const options: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    skipDefaultLibCheck: true,
+    types: [],
+  }
+  const program = ts.createProgram([clientFile, consumerFile], options)
+  const errors = ts
+    .getPreEmitDiagnostics(program)
+    .filter((d) => d.category === ts.DiagnosticCategory.Error)
+    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'))
+  return { ok: errors.length === 0, errors }
+}
 
 const sha256 = (data: Buffer | string) =>
   createHash('sha256').update(data).digest('hex')
@@ -162,9 +240,11 @@ export async function runOrderContractPilot(
         notice,
       }),
       discoveryComplete: partial?.discoveryComplete ?? false,
+      discoveredOwnerIds: partial?.discoveredOwnerIds ?? [],
       missingOwners: partial?.missingOwners ?? [],
       bindingMetadataConsumers: partial?.bindingMetadataConsumers ?? [],
       generatorInSync: partial?.generatorInSync ?? false,
+      tsClientTypechecked: partial?.tsClientTypechecked ?? false,
       unitTestsPassed: partial?.unitTestsPassed ?? { python: false, rust: false },
       matrix: partial?.matrix ?? [],
       ...(partial?.adapterLegacyToV2 ? { adapterLegacyToV2: partial.adapterLegacyToV2 } : {}),
@@ -199,13 +279,16 @@ export async function runOrderContractPilot(
     ...ownershipRaw.owners.map((o) => o.id),
     ...bindingMetadataConsumers,
   ]
-  const discoveredSet = new Set(input.discoveredOwnerIds ?? expectedOwnerIds)
+  // Perform independent filesystem/binding-metadata graph discovery when not overridden.
+  const discoveredOwnerIds =
+    input.discoveredOwnerIds ?? discoverOrderContractGraph(root)
+  const discoveredSet = new Set(discoveredOwnerIds)
   const missingOwners = expectedOwnerIds.filter((id) => !discoveredSet.has(id))
   if (missingOwners.length > 0) {
     return failReport(
       'inconclusive',
       `Incomplete discovery blocks combined claim; missing owners: ${missingOwners.join(', ')}.`,
-      { discoveryComplete: false, missingOwners, bindingMetadataConsumers },
+      { discoveryComplete: false, discoveredOwnerIds, missingOwners, bindingMetadataConsumers },
     )
   }
 
@@ -215,10 +298,16 @@ export async function runOrderContractPilot(
     generateOrderClientSource: (
       schemaJsonText: string,
       version: string,
-    ) => { clientSource: string; bindingManifest: string; schemaSha256: string }
+    ) => {
+      clientSource: string
+      tsClientSource: string
+      bindingManifest: string
+      schemaSha256: string
+    }
   }
   const schemaV2Text = fs.readFileSync(path.join(root, 'schemas/order.v2.schema.json'), 'utf8')
   const schemaV1Text = fs.readFileSync(path.join(root, 'schemas/order.v1.schema.json'), 'utf8')
+  const regenV1 = genMod.generateOrderClientSource(schemaV1Text, 'v1')
   const regenV2 = genMod.generateOrderClientSource(schemaV2Text, 'v2')
   const checkedInClient = fs.readFileSync(
     path.join(root, 'ts-client/generated/order-client.mjs'),
@@ -229,13 +318,57 @@ export async function runOrderContractPilot(
     return failReport(
       'fail',
       'Checked-in generated TS client is stale compared to pinned schema/generator output.',
-      { discoveryComplete: true, missingOwners: [], bindingMetadataConsumers, generatorInSync: false },
+      {
+        discoveryComplete: true,
+        discoveredOwnerIds,
+        missingOwners: [],
+        bindingMetadataConsumers,
+        generatorInSync: false,
+      },
     )
   }
 
-  // 4. Run Python unittest and offline Rust cargo test + build service binary in isolated target dir
+  // 4. Run Python unittest, strict TypeScript typechecking of generated TS clients, and offline Rust cargo test + build
   const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv08b-order-'))
   try {
+    // 4a. Real strict TypeScript compilation check on generated v1 & v2 .ts clients:
+    // - v1 client + v1 consumer must typecheck cleanly
+    // - v2 client + v2 consumer (requiring sourceRevision) must typecheck cleanly
+    // - v1 client + v2 consumer (requiring sourceRevision) must FAIL typechecking
+    const tsV1Check = strictTypecheckGeneratedTsClient(
+      scratchDir,
+      'v1',
+      regenV1.tsClientSource,
+      false,
+    )
+    const tsV2Check = strictTypecheckGeneratedTsClient(
+      scratchDir,
+      'v2',
+      regenV2.tsClientSource,
+      true,
+    )
+    const tsV1RejectsV2Consumer = strictTypecheckGeneratedTsClient(
+      scratchDir,
+      'v1',
+      regenV1.tsClientSource,
+      true,
+    )
+    const tsClientTypechecked =
+      tsV1Check.ok && tsV2Check.ok && !tsV1RejectsV2Consumer.ok
+    if (!tsClientTypechecked) {
+      return failReport(
+        'fail',
+        `Generated TypeScript client strict typecheck failed: ${[...tsV1Check.errors, ...tsV2Check.errors].join(' | ')}`,
+        {
+          discoveryComplete: true,
+          discoveredOwnerIds,
+          missingOwners: [],
+          bindingMetadataConsumers,
+          generatorInSync: true,
+          tsClientTypechecked: false,
+        },
+      )
+    }
     const pyTest = runExec(pythonBin, ['python-producer/produce_orders.py', '--test'], {
       cwd: root,
     })
@@ -541,9 +674,11 @@ export async function runOrderContractPilot(
           : `Contract matrix mismatch or boundary violation (${truthMismatches.length} truth mismatch(es)).`,
       }),
       discoveryComplete: true,
+      discoveredOwnerIds,
       missingOwners: [],
       bindingMetadataConsumers,
       generatorInSync: true,
+      tsClientTypechecked: true,
       unitTestsPassed: { python: true, rust: true },
       matrix: Object.freeze(matrix),
       ...(adapterLegacyToV2 ? { adapterLegacyToV2 } : {}),

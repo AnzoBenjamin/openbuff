@@ -202,45 +202,124 @@ describe('TV-07 TypeScript public API compatibility pilot (real TypeScript Compi
     expect(brokenBaselineConsumer.result.parserComplete).toBe(false)
   })
 
-  test('packed SDK declaration surface smoke check validates real consumer usage', () => {
-    // Representative declaration surface mirroring sdk/scripts/verify-installed.ts exports
-    const dir = makeTempDir('tv07-sdk-surface-')
-    const sdkDts = `export declare class CodebuffClient {
-  constructor(options: { apiKey?: string; cwd?: string })
-  run(options: { agent: string; prompt: string }): Promise<{ output: unknown }>
-}
-export declare const MAX_AGENT_STEPS_DEFAULT: number
-export declare function loadLocalAgents(options: { agentsPath?: string }): Promise<Record<string, unknown>>
-`
-    fs.writeFileSync(path.join(dir, 'sdk-base.d.ts'), sdkDts, 'utf8')
-    fs.writeFileSync(path.join(dir, 'sdk-cand.d.ts'), sdkDts, 'utf8')
+  test('emitted declaration build digests and byte/config manifest identity change on content or option drift', () => {
+    const dir = makeTempDir('tv07-identity-')
+    fs.writeFileSync(path.join(dir, 'base.ts'), BASELINE_API, 'utf8')
+    fs.writeFileSync(path.join(dir, 'cand.ts'), COMPATIBLE_ADDITION_API, 'utf8')
 
-    const out = runTsPublicApiPilot({
-      planId: 'tv07-sdk-packed-surface',
+    const runA = runTsPublicApiPilot({
+      planId: 'tv07-id',
+      projectRoot: dir,
+      packageName: '@openbuff/demo-pkg',
+      baselineEntryPath: 'base.ts',
+      candidateEntryPath: 'cand.ts',
+      consumers: CONSUMERS,
+      compilerOptions: { strict: true },
+    })
+    expect(runA.declarationDigests?.baselineSha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(runA.declarationDigests?.candidateSha256).toMatch(/^[0-9a-f]{64}$/)
+    expect(runA.declarationDigests?.baselineSha256).not.toBe(
+      runA.declarationDigests?.candidateSha256,
+    )
+
+    // Changing compilerOptions changes manifestHash even with identical files
+    const runB = runTsPublicApiPilot({
+      planId: 'tv07-id',
+      projectRoot: dir,
+      packageName: '@openbuff/demo-pkg',
+      baselineEntryPath: 'base.ts',
+      candidateEntryPath: 'cand.ts',
+      consumers: CONSUMERS,
+      compilerOptions: { strict: true, exactOptionalPropertyTypes: true },
+    })
+    expect(runB.result.inputManifestHash).not.toBe(runA.result.inputManifestHash)
+
+    // Changing file bytes in place changes manifestHash
+    fs.writeFileSync(
+      path.join(dir, 'cand.ts'),
+      `${COMPATIBLE_ADDITION_API}\nexport const EXTRA_FLAG = true\n`,
+      'utf8',
+    )
+    const runC = runTsPublicApiPilot({
+      planId: 'tv07-id',
+      projectRoot: dir,
+      packageName: '@openbuff/demo-pkg',
+      baselineEntryPath: 'base.ts',
+      candidateEntryPath: 'cand.ts',
+      consumers: CONSUMERS,
+      compilerOptions: { strict: true },
+    })
+    expect(runC.result.inputManifestHash).not.toBe(runA.result.inputManifestHash)
+  })
+
+  test('real built @openbuff/sdk dist/index.d.ts consumer check (passes on noop, fails on removed export)', () => {
+    const repoRoot = path.resolve(import.meta.dir, '../../../../../..')
+    const builtSdkDts = path.join(repoRoot, 'sdk/dist/index.d.ts')
+    if (!fs.existsSync(builtSdkDts)) {
+      throw new Error(
+        `Missing built SDK declarations at ${builtSdkDts}; run 'bun run --cwd sdk build' before TV-07 real SDK consumer verification.`,
+      )
+    }
+
+    const dir = makeTempDir('tv07-real-sdk-')
+    const baselineDts = path.join(dir, 'sdk-baseline.d.ts')
+    const candidateDts = path.join(dir, 'sdk-candidate-broken.d.ts')
+    const realContent = fs.readFileSync(builtSdkDts, 'utf8')
+    fs.writeFileSync(baselineDts, realContent, 'utf8')
+    // Plant a breaking removal of VERIFICATION_STORE_SCHEMA_VERSION in candidate copy
+    const brokenContent = realContent.replace(
+      /export\s+declare\s+const\s+VERIFICATION_STORE_SCHEMA_VERSION[^\n]*\n/,
+      '',
+    )
+    expect(brokenContent).not.toBe(realContent)
+    fs.writeFileSync(candidateDts, brokenContent, 'utf8')
+
+    const sdkConsumers: readonly TsConsumerFixture[] = [
+      {
+        name: 'real-sdk-installed-consumer',
+        primarySymbol: 'VERIFICATION_STORE_SCHEMA_VERSION',
+        source: `import { OpenbuffClient, VERIFICATION_STORE_SCHEMA_VERSION, loadLocalAgents } from '@openbuff/sdk'
+
+const client = new OpenbuffClient({ cwd: '.' })
+export const storeVersion: number = VERIFICATION_STORE_SCHEMA_VERSION
+export const runFn = client.run
+export const loadFn = loadLocalAgents
+`,
+      },
+    ]
+
+    const noop = runTsPublicApiPilot({
+      planId: 'tv07-real-sdk-noop',
       projectRoot: dir,
       packageName: '@openbuff/sdk',
-      baselineEntryPath: 'sdk-base.d.ts',
-      candidateEntryPath: 'sdk-cand.d.ts',
-      consumers: [
-        {
-          name: 'sdk-installed-smoke-consumer',
-          source: `import { CodebuffClient, MAX_AGENT_STEPS_DEFAULT, loadLocalAgents } from '@openbuff/sdk'
-
-const client = new CodebuffClient({ cwd: '.' })
-export const steps: number = MAX_AGENT_STEPS_DEFAULT
-export const runPromise = client.run({ agent: 'base2', prompt: 'hi' })
-export const agentsPromise = loadLocalAgents({})
-`,
-        },
-      ],
+      baselineEntryPath: 'sdk-baseline.d.ts',
+      candidateEntryPath: 'sdk-baseline.d.ts',
+      consumers: sdkConsumers,
+      compilerOptions: { skipLibCheck: true, moduleResolution: 100 },
     })
+    expect(noop.result.outcome).toBe('pass')
+    expect(noop.baselineExports.length).toBeGreaterThan(20)
+    expect(noop.consumerChecks[0]?.passed).toBe(true)
 
-    expect(out.result.outcome).toBe('pass')
-    expect(out.baselineExports.map((e) => e.symbol)).toEqual([
-      'CodebuffClient',
-      'loadLocalAgents',
-      'MAX_AGENT_STEPS_DEFAULT',
-    ])
-    expect(out.consumerChecks[0]?.passed).toBe(true)
-  })
+    const broken = runTsPublicApiPilot({
+      planId: 'tv07-real-sdk-broken',
+      projectRoot: dir,
+      packageName: '@openbuff/sdk',
+      baselineEntryPath: 'sdk-baseline.d.ts',
+      candidateEntryPath: 'sdk-candidate-broken.d.ts',
+      consumers: sdkConsumers,
+      compilerOptions: { skipLibCheck: true, moduleResolution: 100 },
+    })
+    expect(broken.result.outcome).toBe('fail')
+    expect(broken.recommendedSemver).toBe('major')
+    expect(broken.consumerChecks[0]?.passed).toBe(false)
+    expect(broken.result.payload.kind).toBe('compatibility')
+    if (broken.result.payload.kind === 'compatibility') {
+      expect(
+        broken.result.payload.breakingChanges.some(
+          (b) => b.consumer === 'real-sdk-installed-consumer',
+        ),
+      ).toBe(true)
+    }
+  }, 30_000)
 })

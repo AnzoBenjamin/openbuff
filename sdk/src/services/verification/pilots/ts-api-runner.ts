@@ -85,6 +85,8 @@ export type RunTsPublicApiPilotInput = Readonly<{
   compilerOptions?: TsPilotCompilerOptions
   /** Project semver policy (never inferred from diff size). */
   semverPolicy?: TsSemverPolicy
+  /** When true (default for non-.d.ts entries), emit declarations into isolated scratch before comparing. */
+  emitDeclarations?: boolean
 }>
 
 export type TsPublicApiPilotRunOutput = Readonly<{
@@ -94,6 +96,10 @@ export type TsPublicApiPilotRunOutput = Readonly<{
   candidateExports: readonly ExportedSymbolSignature[]
   consumerChecks: readonly ConsumerCheckOutcome[]
   pinnedCompilerVersion: string
+  declarationDigests?: Readonly<{
+    baselineSha256: string
+    candidateSha256: string
+  }>
 }>
 
 const DEFAULT_PINNED_OPTIONS: ts.CompilerOptions = {
@@ -147,6 +153,59 @@ function normalizeSignature(raw: string): string {
  * Extract normalized exported symbol signatures from a TypeScript entry file
  * using the real TypeScript Compiler API with pinned compiler options.
  */
+export function emitDeclarationFile(
+  entryPath: string,
+  outDir: string,
+  compilerOptions?: TsPilotCompilerOptions,
+):
+  | { ok: true; declarationPath: string; declarationSha256: string }
+  | { ok: false; reason: string; diagnostics: readonly string[] } {
+  const resolvedEntry = path.resolve(entryPath)
+  if (!fs.existsSync(resolvedEntry)) {
+    return {
+      ok: false,
+      reason: `Entry file does not exist: ${resolvedEntry}`,
+      diagnostics: [],
+    }
+  }
+  fs.mkdirSync(outDir, { recursive: true })
+  const options: ts.CompilerOptions = {
+    ...DEFAULT_PINNED_OPTIONS,
+    ...(compilerOptions as Partial<ts.CompilerOptions> | undefined),
+    noEmit: false,
+    declaration: true,
+    emitDeclarationOnly: true,
+    outDir,
+  }
+  const host = createCachedCompilerHost(options)
+  const program = ts.createProgram([resolvedEntry], options, host)
+  const emitResult = program.emit()
+  const diagnostics = ts
+    .getPreEmitDiagnostics(program)
+    .concat(emitResult.diagnostics)
+    .filter((d) => d.category === ts.DiagnosticCategory.Error)
+  if (diagnostics.length > 0 || emitResult.emitSkipped) {
+    return {
+      ok: false,
+      reason: `Declaration emit failed for "${path.basename(resolvedEntry)}" (${diagnostics.length} error(s)).`,
+      diagnostics: diagnostics.map(formatDiagnostic),
+    }
+  }
+  const baseName = path.basename(resolvedEntry).replace(/\.[^.]+$/, '.d.ts')
+  const declarationPath = path.join(outDir, baseName)
+  if (!fs.existsSync(declarationPath)) {
+    return {
+      ok: false,
+      reason: `Expected declaration file was not emitted: ${declarationPath}`,
+      diagnostics: [],
+    }
+  }
+  const declarationSha256 = createHash('sha256')
+    .update(fs.readFileSync(declarationPath))
+    .digest('hex')
+  return { ok: true, declarationPath, declarationSha256 }
+}
+
 export function extractPublicApiExports(
   entryPath: string,
   compilerOptions?: TsPilotCompilerOptions,
@@ -321,13 +380,32 @@ export function runTsPublicApiPilot(
   const compilerVersion = `typescript ${ts.version}`
   const basePath = path.resolve(input.projectRoot, input.baselineEntryPath)
   const candPath = path.resolve(input.projectRoot, input.candidateEntryPath)
+  const hashFileOrMissing = (filePath: string): string => {
+    try {
+      return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+    } catch {
+      return 'missing'
+    }
+  }
+  const effectiveOptions = {
+    ...DEFAULT_PINNED_OPTIONS,
+    ...(input.compilerOptions as Partial<ts.CompilerOptions> | undefined),
+  }
   const manifestHash = createHash('sha256')
     .update(
       JSON.stringify({
         packageName: input.packageName,
         basePath,
+        baseBytesSha256: hashFileOrMissing(basePath),
         candPath,
-        consumers: input.consumers.map((c) => ({ name: c.name, source: c.source })),
+        candBytesSha256: hashFileOrMissing(candPath),
+        consumers: input.consumers.map((c) => ({
+          name: c.name,
+          primarySymbol: c.primarySymbol ?? null,
+          sourceSha256: createHash('sha256').update(c.source, 'utf8').digest('hex'),
+        })),
+        compilerOptions: effectiveOptions,
+        semverPolicy: input.semverPolicy ?? null,
         compilerVersion,
       }),
     )
@@ -368,100 +446,163 @@ export function runTsPublicApiPilot(
     pinnedCompilerVersion: compilerVersion,
   })
 
-  const baseExtracted = extractPublicApiExports(basePath, input.compilerOptions)
-  if (!baseExtracted.ok) {
-    return makeInconclusive(
-      `Baseline API extraction failed: ${baseExtracted.reason} ${baseExtracted.diagnostics.join(' | ')}`.trim(),
-    )
-  }
+  const emitScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tv07-dts-'))
+  try {
+    let effectiveBasePath = basePath
+    let effectiveCandPath = candPath
+    let declarationDigests:
+      | Readonly<{ baselineSha256: string; candidateSha256: string }>
+      | undefined
 
-  const candExtracted = extractPublicApiExports(candPath, input.compilerOptions)
-  if (!candExtracted.ok) {
-    return makeInconclusive(
-      `Candidate API extraction failed: ${candExtracted.reason} ${candExtracted.diagnostics.join(' | ')}`.trim(),
-      baseExtracted.exports,
-    )
-  }
+    const shouldEmitBase =
+      (input.emitDeclarations ?? true) && !basePath.endsWith('.d.ts')
+    const shouldEmitCand =
+      (input.emitDeclarations ?? true) && !candPath.endsWith('.d.ts')
 
-  // Compile every named consumer fixture against BOTH baseline and candidate.
-  // If a consumer fails against baseline, the fixture setup itself is invalid -> inconclusive.
-  const consumerChecks: ConsumerCheckOutcome[] = []
-  for (const consumer of input.consumers) {
-    const baseCompile = compileConsumerAgainstEntry({
-      consumer,
-      packageName: input.packageName,
-      entryPath: basePath,
-      compilerOptions: input.compilerOptions,
-    })
-    if (!baseCompile.passed) {
+    let baseDeclSha = hashFileOrMissing(basePath)
+    let candDeclSha = hashFileOrMissing(candPath)
+
+    if (shouldEmitBase) {
+      const emitted = emitDeclarationFile(
+        basePath,
+        path.join(emitScratch, 'base'),
+        input.compilerOptions,
+      )
+      if (!emitted.ok) {
+        return makeInconclusive(
+          `Baseline declaration emit failed: ${emitted.reason} ${emitted.diagnostics.join(' | ')}`.trim(),
+        )
+      }
+      effectiveBasePath = emitted.declarationPath
+      baseDeclSha = emitted.declarationSha256
+    }
+
+    if (shouldEmitCand) {
+      const emitted = emitDeclarationFile(
+        candPath,
+        path.join(emitScratch, 'cand'),
+        input.compilerOptions,
+      )
+      if (!emitted.ok) {
+        return makeInconclusive(
+          `Candidate declaration emit failed: ${emitted.reason} ${emitted.diagnostics.join(' | ')}`.trim(),
+        )
+      }
+      effectiveCandPath = emitted.declarationPath
+      candDeclSha = emitted.declarationSha256
+    }
+
+    if (baseDeclSha !== 'missing' && candDeclSha !== 'missing') {
+      declarationDigests = Object.freeze({
+        baselineSha256: baseDeclSha,
+        candidateSha256: candDeclSha,
+      })
+    }
+
+    const baseExtracted = extractPublicApiExports(
+      effectiveBasePath,
+      input.compilerOptions,
+    )
+    if (!baseExtracted.ok) {
       return makeInconclusive(
-        `Consumer fixture "${consumer.name}" failed to compile against baseline: ${baseCompile.errors.join(' | ')}`,
-        baseExtracted.exports,
-        candExtracted.exports,
-        consumerChecks,
+        `Baseline API extraction failed: ${baseExtracted.reason} ${baseExtracted.diagnostics.join(' | ')}`.trim(),
       )
     }
 
-    const candCompile = compileConsumerAgainstEntry({
-      consumer,
-      packageName: input.packageName,
-      entryPath: candPath,
-      compilerOptions: input.compilerOptions,
-    })
-    consumerChecks.push(
-      Object.freeze({
-        consumer: consumer.name,
-        symbol: candCompile.inferredSymbol,
-        passed: candCompile.passed,
-        ...(candCompile.passed ? {} : { error: candCompile.errors.join(' | ') }),
-      }),
+    const candExtracted = extractPublicApiExports(
+      effectiveCandPath,
+      input.compilerOptions,
     )
+    if (!candExtracted.ok) {
+      return makeInconclusive(
+        `Candidate API extraction failed: ${candExtracted.reason} ${candExtracted.diagnostics.join(' | ')}`.trim(),
+        baseExtracted.exports,
+      )
+    }
+
+    // Compile every named consumer fixture against BOTH baseline and candidate declarations.
+    // If a consumer fails against baseline, the fixture setup itself is invalid -> inconclusive.
+    const consumerChecks: ConsumerCheckOutcome[] = []
+    for (const consumer of input.consumers) {
+      const baseCompile = compileConsumerAgainstEntry({
+        consumer,
+        packageName: input.packageName,
+        entryPath: effectiveBasePath,
+        compilerOptions: input.compilerOptions,
+      })
+      if (!baseCompile.passed) {
+        return makeInconclusive(
+          `Consumer fixture "${consumer.name}" failed to compile against baseline: ${baseCompile.errors.join(' | ')}`,
+          baseExtracted.exports,
+          candExtracted.exports,
+          consumerChecks,
+        )
+      }
+
+      const candCompile = compileConsumerAgainstEntry({
+        consumer,
+        packageName: input.packageName,
+        entryPath: effectiveCandPath,
+        compilerOptions: input.compilerOptions,
+      })
+      consumerChecks.push(
+        Object.freeze({
+          consumer: consumer.name,
+          symbol: candCompile.inferredSymbol,
+          passed: candCompile.passed,
+          ...(candCompile.passed ? {} : { error: candCompile.errors.join(' | ') }),
+        }),
+      )
+    }
+
+    const report = compareTypeScriptPublicApi({
+      baseline: baseExtracted.exports,
+      candidate: candExtracted.exports,
+      consumerChecks,
+    })
+
+    const recommendedSemver = computeSemverRecommendation(
+      report.breakingChanges.length,
+      report.compatibleAdditions,
+      input.semverPolicy,
+    )
+
+    const outcome: VerificationResult['outcome'] =
+      report.breakingChanges.length > 0 ? 'fail' : 'pass'
+
+    const result: VerificationResult = Object.freeze({
+      schemaVersion: TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
+      resultId: `tsapi-${randomUUID().slice(0, 8)}`,
+      planId: input.planId,
+      adapterId: 'ts-public-api-pilot',
+      adapterVersion: '1.0.0',
+      toolchainVersion: compilerVersion,
+      projectRoot: input.projectRoot,
+      scope: input.packageName,
+      inputManifestHash: manifestHash,
+      outcome,
+      freshness: 'fresh',
+      claimKind: 'check',
+      parserComplete: true,
+      payload: Object.freeze({
+        kind: 'compatibility' as const,
+        breakingChanges: report.breakingChanges,
+        compatibleAdditions: report.compatibleAdditions,
+      }),
+      evidenceRefs: Object.freeze([]),
+      notice: `Recommended semver bump (policy): ${recommendedSemver}. Checked ${input.consumers.length} named consumer fixture(s) for "${input.packageName}" against declarations (not universal consumer compatibility).`,
+    })
+
+    return Object.freeze({
+      result,
+      recommendedSemver,
+      baselineExports: baseExtracted.exports,
+      candidateExports: candExtracted.exports,
+      consumerChecks: Object.freeze(consumerChecks),
+      pinnedCompilerVersion: compilerVersion,
+      ...(declarationDigests ? { declarationDigests } : {}),
+    })
+  } finally {
+    fs.rmSync(emitScratch, { recursive: true, force: true })
   }
-
-  const report = compareTypeScriptPublicApi({
-    baseline: baseExtracted.exports,
-    candidate: candExtracted.exports,
-    consumerChecks,
-  })
-
-  const recommendedSemver = computeSemverRecommendation(
-    report.breakingChanges.length,
-    report.compatibleAdditions,
-    input.semverPolicy,
-  )
-
-  const outcome: VerificationResult['outcome'] =
-    report.breakingChanges.length > 0 ? 'fail' : 'pass'
-
-  const result: VerificationResult = Object.freeze({
-    schemaVersion: TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
-    resultId: `tsapi-${randomUUID().slice(0, 8)}`,
-    planId: input.planId,
-    adapterId: 'ts-public-api-pilot',
-    adapterVersion: '1.0.0',
-    toolchainVersion: compilerVersion,
-    projectRoot: input.projectRoot,
-    scope: input.packageName,
-    inputManifestHash: manifestHash,
-    outcome,
-    freshness: 'fresh',
-    claimKind: 'check',
-    parserComplete: true,
-    payload: Object.freeze({
-      kind: 'compatibility' as const,
-      breakingChanges: report.breakingChanges,
-      compatibleAdditions: report.compatibleAdditions,
-    }),
-    evidenceRefs: Object.freeze([]),
-    notice: `Recommended semver bump (policy): ${recommendedSemver}. Checked ${input.consumers.length} named consumer fixture(s) for "${input.packageName}" (not universal consumer compatibility).`,
-  })
-
-  return Object.freeze({
-    result,
-    recommendedSemver,
-    baselineExports: baseExtracted.exports,
-    candidateExports: candExtracted.exports,
-    consumerChecks: Object.freeze(consumerChecks),
-    pinnedCompilerVersion: compilerVersion,
-  })
 }

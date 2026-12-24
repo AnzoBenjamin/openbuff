@@ -20,8 +20,10 @@ describe('TV-08B cross-language polyglot contract repair pilot', () => {
 
     expect(report.result.outcome).toBe('pass')
     expect(report.discoveryComplete).toBe(true)
+    expect(report.discoveredOwnerIds).toContain('binding-only-analytics-reader')
     expect(report.bindingMetadataConsumers).toContain('binding-only-analytics-reader')
     expect(report.generatorInSync).toBe(true)
+    expect(report.tsClientTypechecked).toBe(true)
     expect(report.unitTestsPassed).toEqual({ python: true, rust: true })
     expect(report.matrix).toHaveLength(8)
 
