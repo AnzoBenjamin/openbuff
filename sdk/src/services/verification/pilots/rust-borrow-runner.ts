@@ -82,14 +82,19 @@ function runCargoCommand(
   }
 
   try {
+    const childEnv = getChildProcessEnv()
+    const rustupHome =
+      childEnv.RUSTUP_HOME ??
+      (childEnv.HOME ? path.join(childEnv.HOME, '.rustup') : undefined)
     const stdout = execFileSync(cargoBin, args, {
       cwd: opts.crateDir,
       encoding: 'utf8',
       timeout: opts.timeoutMs ?? 60_000,
       env: {
-        PATH: getChildProcessEnv().PATH ?? '/usr/bin:/bin',
+        PATH: childEnv.PATH ?? '/usr/bin:/bin',
         HOME: opts.targetDir,
         CARGO_HOME: path.join(opts.targetDir, 'cargo-home'),
+        ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
         CARGO_TERM_COLOR: 'never',
       },
       stdio: ['ignore', 'pipe', 'pipe'],

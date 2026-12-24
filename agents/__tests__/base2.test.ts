@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { afterAll, describe, expect, test } from 'bun:test'
 
@@ -9840,7 +9840,19 @@ describe('base2 structured validation diagnostic handoff', () => {
     const { bindHostFileSystem } = await import('../../sdk/src/services/host-filesystem')
     const { createHostReadPolicy } = await import('@codebuff/common/util/project-path-containment')
     const fileSystem = bindHostFileSystem(createNodeFileSystem(), createHostReadPolicy(fixture.root, [], value => value))
-    const host = createTerminalExecutionFixture({ projectRoot: fixture.root, environment: { CARGO_NET_OFFLINE: 'true' } })
+    const cargoPath = Bun.which('cargo')
+    const cargoBinDir = cargoPath ? dirname(cargoPath) : undefined
+    const rustupHome = process.env.RUSTUP_HOME ?? (process.env.HOME ? join(process.env.HOME, '.rustup') : undefined)
+    const cargoHome = process.env.CARGO_HOME ?? (process.env.HOME ? join(process.env.HOME, '.cargo') : undefined)
+    const host = createTerminalExecutionFixture({
+      projectRoot: fixture.root,
+      environment: {
+        CARGO_NET_OFFLINE: 'true',
+        ...(cargoBinDir ? { PATH: `${cargoBinDir}:/usr/bin:/bin` } : {}),
+        ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
+        ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
+      },
+    })
     try {
       const manifestRoot = location === 'nested' ? join(fixture.root, validationRoot) : fixture.root
       writeFileSync(join(manifestRoot, 'Cargo.toml'), '[package]\nname="base2_cargo_join"\nversion="0.1.0"\nedition="2021"\n')

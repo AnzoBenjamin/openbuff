@@ -2288,7 +2288,7 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 | Approvals | `/permissions` (`/approvals`) |
 | Conversation history | `/undo`, `/redo`, `/new` (`/n`, `/clear`, `/c`, `/reset`), `/history` (`/chats`), `/prompts` (`/prompt-search`) |
 | Durable plans | `/interview`, `/resume-plan` (`/rp`), `/update-plan` (`/up`), `/plan-status` (`/ps`), `/lessons` (`/lesson`), `/plans` (`/plan-ls`), `/plan-use` (`/plan-active`, `/use-plan`), `/plan-timeline` (`/tl`), `/plan-artifact` |
-| Review and repository | `/review`, `/diff`, `/changes`, `/git-status`, `/captured-changes`, `/bash` (`/!`) |
+| Review and repository | `/review`, `/verify`, `/diff`, `/changes`, `/git-status`, `/captured-changes`, `/bash` (`/!`) |
 | Agent shortcut | `/agent:general` (inserts `@general-agent `) |
 | Feedback and media | `/feedback` (`/bug`, `/report`), `/image` (`/img`) |
 | Mode switching | `/mode:default` (`/model:default`), `/mode:plan` (`/model:plan`), `/mode:execute_plan` (`/model:execute_plan`) |

@@ -112,7 +112,7 @@ export function runGhcTypedHoleCheck(input: {
   try {
     version = execFileSync(ghcBin, ['--version'], {
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout: 15_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim()
   } catch {

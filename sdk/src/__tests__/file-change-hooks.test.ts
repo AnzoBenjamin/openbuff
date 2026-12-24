@@ -1160,8 +1160,20 @@ describe('runFileChangeHooks', () => {
       writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ packageManager: runner, devDependencies: { typescript: '*' } }))
       writeFileSync(path.join(cwd, 'tsconfig.json'), '{"compilerOptions":{"skipLibCheck":true}}')
       writeFileSync(path.join(cwd, 'src/index.ts'), 'const value: number = "bad";\n')
+      const toolDirs = Array.from(
+        new Set(
+          [
+            path.dirname(process.execPath),
+            Bun.which('npx') ? path.dirname(Bun.which('npx')!) : undefined,
+            Bun.which('node') ? path.dirname(Bun.which('node')!) : undefined,
+            Bun.which('bunx') ? path.dirname(Bun.which('bunx')!) : undefined,
+            '/usr/bin',
+            '/bin',
+          ].filter((dir): dir is string => Boolean(dir)),
+        ),
+      )
       const captured = createTerminalExecutionFixture({ projectRoot: cwd, environment: {
-        PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, npm_config_offline: 'true',
+        PATH: toolDirs.join(path.delimiter), npm_config_offline: 'true',
       } })
       executionHosts.push(captured)
       const out = await runFileChangeHooks({

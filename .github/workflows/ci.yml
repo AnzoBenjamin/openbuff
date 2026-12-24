@@ -630,8 +630,8 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build SDK dist for CLI integration tests
-        if: matrix.package == 'cli'
+      - name: Build SDK dist for CLI and SDK integration tests
+        if: matrix.package == 'cli' || matrix.package == 'sdk'
         run: cd sdk && bun run build
 
       - name: Prebuild CLI agents

@@ -9,7 +9,7 @@
 
 ## Compiler-guided repairs & JVM binary upgrade rehearsal (TV-09, TV-30)
 
-- `pilots/compiler-guided-adapters.ts` (TV-09) runs real GHC typed-hole checks (`runGhcTypedHoleCheck` with `-fno-code -fno-defer-type-errors -fno-defer-typed-holes -fshow-valid-hole-fits` and automatic `-dynamic` retry for dynamic-only Linux distros) and normalizes Swift 6 `Sendable`, Roslyn C#, and OCaml/Elm/Gleam strict exhaustiveness diagnostics (`decodeCompilerGuidedDiagnostics`).
+- `pilots/compiler-guided-adapters.ts` (TV-09) runs real GHC typed-hole checks (`runGhcTypedHoleCheck` with `-fno-code -fno-defer-type-errors -fno-defer-typed-holes -fshow-valid-hole-fits`, 15s probe timeout, and automatic `-dynamic` retry for dynamic-only Linux distros) and normalizes Swift 6 `Sendable`, Roslyn C#, and OCaml/Elm/Gleam strict exhaustiveness diagnostics (`decodeCompilerGuidedDiagnostics`).
 - `pilots/jvm-binary-compat-runner.ts` (TV-30) builds real baseline/candidate Kotlin JARs with `kotlinc`, compiles Kotlin and Java consumers once against baseline, hashes consumer bytecode before and after substituting only the candidate JAR on an isolated runtime classpath (catching `java.lang.NoSuchMethodError` and bytecode tampering), and separately recompiles source consumers to report binary vs. source compatibility independently.
 
 ## Shared investigation engines — temporal, concurrency, structural, Datalog (TV-25, TV-26, TV-28, TV-29)
@@ -28,7 +28,7 @@
 
 ## End-to-end verification pilots & qualification (TV-06, TV-07, TV-08, TV-08B, TV-20a)
 
-- `pilots/rust-borrow-runner.ts` (TV-06) runs real offline `cargo check --message-format=json --offline` + `cargo test --offline` inside TV-22 bounded investigation, staging each candidate in private scratch, recording named executed tests in `payload.caseIds`, leaving live checkouts untouched, and reporting `unavailable` when Cargo is absent.
+- `pilots/rust-borrow-runner.ts` (TV-06) runs real offline `cargo check --message-format=json --offline` + `cargo test --offline` inside TV-22 bounded investigation (preserving `RUSTUP_HOME` alongside isolated `HOME`/`CARGO_HOME`), staging each candidate in private scratch, recording named executed tests in `payload.caseIds`, leaving live checkouts untouched, and reporting `unavailable` when Cargo is absent.
 - `pilots/ts-api-runner.ts` (TV-07) uses the real `typescript` Compiler API with pinned `CompilerOptions` and cached default lib files to extract normalized public exports, compile named consumer fixtures identically against both baseline and candidate, report policy-driven semver advice (never inferred from diff size), and mark extraction or baseline consumer failures `inconclusive`.
 - `pilots/hdl-vcd-runner.ts` (TV-08) adds policy-aware VCD first-divergence comparison (clock rising-edge sampling, reset masking, timescale assertion, `strict`/`ignore-x-z`/`mismatch-on-x` unknown-value policies, signal-to-source mapping), TV-04 bounded artifact window navigation (`navigateVcdArtifactWindow`) executing zero code on open, and fail-closed `unavailable` reporting when requested HDL simulators (`verilator`/`iverilog`) are not installed.
 - `pilots/polyglot-contract-runner.ts` (TV-08B) exercises real fixtures under `test/fixtures/polyglot/` (`order-contract` Python->Rust->generated TS client 8-cell matrix + binding-metadata consumer discovery + versioned ingress adapter; `c-python-abi` isolated C shared library build + Python `ctypes` ABI/layout verification with compilers and C sources denied to consumer and host-observed SHA-256 digest binding).

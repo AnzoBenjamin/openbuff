@@ -21,7 +21,19 @@ function fixture(signal?: AbortSignal) {
   writeFileSync(path.join(cwd, 'Cargo.toml'), manifest)
   mkdirSync(path.join(cwd, 'src'))
   writeFileSync(path.join(cwd, 'src/lib.rs'), 'pub fn broken() -> u32 { "wrong" }\n')
-  const host = createTerminalExecutionFixture({ projectRoot: cwd, signal, environment: { CARGO_NET_OFFLINE: 'true' } })
+  const cargoBinDir = Bun.which('cargo') ? path.dirname(Bun.which('cargo')!) : undefined
+  const rustupHome = process.env.RUSTUP_HOME ?? (process.env.HOME ? path.join(process.env.HOME, '.rustup') : undefined)
+  const cargoHome = process.env.CARGO_HOME ?? (process.env.HOME ? path.join(process.env.HOME, '.cargo') : undefined)
+  const host = createTerminalExecutionFixture({
+    projectRoot: cwd,
+    signal,
+    environment: {
+      CARGO_NET_OFFLINE: 'true',
+      ...(cargoBinDir ? { PATH: `${cargoBinDir}:/usr/bin:/bin` } : {}),
+      ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
+      ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
+    },
+  })
   const manifestPath = path.join(cwd, 'Cargo.toml')
   const target = { src_path: path.join(cwd, 'src/lib.rs') }
   const metadata = {
