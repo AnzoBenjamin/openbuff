@@ -519,6 +519,9 @@ async function main(): Promise<void> {
     run,
     verifyDiscover,
     verifyInspect,
+    verifyCheck,
+    verifyCompare,
+    verifyInvestigate,
     reviewRuntime,
     replay,
     dash,
@@ -640,6 +643,24 @@ async function main(): Promise<void> {
   if (verifyInspect) {
     const { runVerifyInspectCommand } = await import('./commands/verify-command')
     process.exitCode = await runVerifyInspectCommand(verifyInspect)
+    return
+  }
+
+  if (verifyCheck) {
+    const { runVerifyCheckCommand } = await import('./commands/verify-command')
+    process.exitCode = await runVerifyCheckCommand(verifyCheck)
+    return
+  }
+
+  if (verifyCompare) {
+    const { runVerifyCompareCommand } = await import('./commands/verify-command')
+    process.exitCode = await runVerifyCompareCommand(verifyCompare)
+    return
+  }
+
+  if (verifyInvestigate) {
+    const { runVerifyInvestigateCommand } = await import('./commands/verify-command')
+    process.exitCode = await runVerifyInvestigateCommand(verifyInvestigate)
     return
   }
 

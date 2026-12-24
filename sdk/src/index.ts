@@ -804,10 +804,12 @@ export type {
   VerificationEvidenceStoreOptions,
 } from './services/verification/sqlite-evidence-store'
 export {
+  createHostProposalDispatchInterceptor,
   createProposalProfileGuard,
   verifyAndMaterializePatchProposal,
 } from './services/verification/patch-proposal'
 export type {
+  ProposalDispatchDenial,
   VerifiedPatchProposal,
   VerifiedPatchProposalEdit,
   VerifyPatchProposalResult,
@@ -916,6 +918,7 @@ export type {
   TsPublicApiPilotRunOutput,
   TsSemverPolicy,
 } from './services/verification/pilots/ts-api-runner'
+export { parseVcdWaveform } from './services/verification/pilots/hdl-vcd-pilot'
 export {
   checkHdlSimulatorAvailability,
   compareVcdWithPolicy,

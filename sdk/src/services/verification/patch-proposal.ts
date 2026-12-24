@@ -7,6 +7,7 @@ import { createTwoFilesPatch } from 'diff'
 import {
   evaluateProposalProfileToolCall,
   normalizeProposalPath,
+  PROPOSAL_PROFILE_ALLOWED_TOOLS,
   validatePatchProposal,
   type PatchProposal,
   type PatchProposalLimits,
@@ -116,6 +117,102 @@ export function createProposalProfileGuard(options: Readonly<{
   return Object.freeze({
     admitToolCall,
     stats: () => Object.freeze({ toolCalls, bytesRead, maxToolCalls, maxReadBytes }),
+  })
+}
+
+export type ProposalDispatchDenial = Readonly<{
+  toolName: string
+  code: string
+  reason: string
+  requestedPaths: readonly string[]
+}>
+
+function extractRequestedPaths(input: Record<string, unknown> | undefined): string[] {
+  if (!input) return []
+  const out: string[] = []
+  const pushIfString = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) out.push(v)
+  }
+  for (const key of ['path', 'file_path', 'filePath', 'targetPath']) {
+    pushIfString(input[key])
+  }
+  for (const key of ['paths', 'files', 'filePaths']) {
+    const val = input[key]
+    if (Array.isArray(val)) {
+      for (const item of val) pushIfString(item)
+    }
+  }
+  return out
+}
+
+/**
+ * TV-05b host-side PatchProposal spawn and dispatch enforcer.
+ * - `filterSpawnTools`: strips all mutation, terminal, and delegation tools at child spawn time.
+ * - `dispatchTool`: intercepts every tool call before execution, enforces the read-only
+ *   proposal profile, blocks nested delegation and out-of-scope reads, and records denials
+ *   without invoking the underlying tool handler.
+ */
+export function createHostProposalDispatchInterceptor(options: Readonly<{
+  approvedReadPaths: readonly string[]
+  maxToolCalls?: number
+  maxReadBytes?: number
+}>) {
+  const guard = createProposalProfileGuard(options)
+  const deniedCalls: ProposalDispatchDenial[] = []
+
+  const filterSpawnTools = (requestedTools: readonly string[]): readonly string[] =>
+    Object.freeze(
+      requestedTools.filter((tool) => PROPOSAL_PROFILE_ALLOWED_TOOLS.has(tool)),
+    )
+
+  const dispatchTool = async <TResult>(
+    call: Readonly<{
+      toolName: string
+      input?: Record<string, unknown>
+      nestedDelegation?: boolean
+      estimatedReadBytes?: number
+    }>,
+    handler: () => Promise<TResult> | TResult,
+  ): Promise<
+    | Readonly<{ allowed: true; result: TResult }>
+    | Readonly<{ allowed: false; code: string; reason: string }>
+  > => {
+    const requestedPaths = extractRequestedPaths(call.input)
+    const isNested =
+      call.nestedDelegation === true ||
+      call.toolName === 'spawn_agents' ||
+      call.toolName === 'spawn_agent_inline' ||
+      call.toolName === 'spawn_agent'
+    const decision = guard.admitToolCall({
+      toolName: call.toolName,
+      nestedDelegation: isNested,
+      requestedPaths: requestedPaths.length > 0 ? requestedPaths : undefined,
+      estimatedReadBytes: call.estimatedReadBytes,
+    })
+    if (!decision.allowed) {
+      deniedCalls.push(
+        Object.freeze({
+          toolName: call.toolName,
+          code: decision.code,
+          reason: decision.reason,
+          requestedPaths: Object.freeze(requestedPaths),
+        }),
+      )
+      return Object.freeze({
+        allowed: false,
+        code: decision.code,
+        reason: decision.reason,
+      })
+    }
+    const result = await handler()
+    return Object.freeze({ allowed: true, result })
+  }
+
+  return Object.freeze({
+    filterSpawnTools,
+    dispatchTool,
+    stats: guard.stats,
+    deniedCalls: () => Object.freeze([...deniedCalls]),
   })
 }
 

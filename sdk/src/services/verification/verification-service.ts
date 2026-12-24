@@ -580,7 +580,77 @@ export function createToolchainVerificationService(
     sessionId: string
     currentManifestHash?: string
     currentToolchainVersion?: string
-  }) => evidenceStore.readAuthorized(input)
+  }) => {
+    const sqliteRead = getSqliteStore().readAuthorized({
+      resultId: input.resultId,
+      scope: {
+        worktreeScope: input.worktreeScope,
+        sessionId: input.sessionId,
+        purpose: 'inspect',
+      },
+      currentManifestHash: input.currentManifestHash,
+      currentToolchainVersion: input.currentToolchainVersion,
+    })
+    if (sqliteRead.ok || sqliteRead.code === 'UNAUTHORIZED_SCOPE') {
+      return sqliteRead
+    }
+    return evidenceStore.readAuthorized(input)
+  }
+
+  /**
+   * TV-05b unified programmatic `verify_project` entrypoint.
+   * Accepts a registered adapter/recipe + host-scoped basis and executes the
+   * caller-provided registered runner, deduplicating fresh basis-matching results
+   * in the SQLite evidence store so readers never trigger duplicate checks unless
+   * `forceFresh: true` (e.g. mandatory post-apply live validation).
+   */
+  const verifyProject = async (input: {
+    adapterId: string
+    basisHash: string
+    toolchainVersion: string
+    scope: VerificationAccessScope
+    existingResultId?: string
+    forceFresh?: boolean
+    run: () => Promise<VerificationResult> | VerificationResult
+  }): Promise<
+    Readonly<{
+      result: VerificationResult
+      reusedFromStore: boolean
+      advisoryOnly: true
+    }>
+  > => {
+    if (!input.forceFresh && input.existingResultId) {
+      const existing = getSqliteStore().readAuthorized({
+        resultId: input.existingResultId,
+        scope: input.scope,
+        currentManifestHash: input.basisHash,
+        currentToolchainVersion: input.toolchainVersion,
+      })
+      if (
+        existing.ok &&
+        existing.effectiveFreshness === 'fresh' &&
+        !existing.downgradedForMissingArtifact &&
+        existing.record.result.adapterId === input.adapterId
+      ) {
+        return Object.freeze({
+          result: existing.record.result,
+          reusedFromStore: true,
+          advisoryOnly: true,
+        })
+      }
+    }
+
+    const freshResult = await input.run()
+    getSqliteStore().save({
+      scope: input.scope,
+      result: freshResult,
+    })
+    return Object.freeze({
+      result: freshResult,
+      reusedFromStore: false,
+      advisoryOnly: true,
+    })
+  }
 
   const captureRunAdvisory = (resultId: string): VerificationAdvisoryReference | undefined => {
     const scope = options.resolveAdvisoryScope?.(resultId)
@@ -631,6 +701,7 @@ export function createToolchainVerificationService(
   }
 
   return {
+    verifyProject,
     verifyCandidates,
     captureRunAdvisory,
     readVerificationResult,

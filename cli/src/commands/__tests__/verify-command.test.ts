@@ -12,7 +12,10 @@ import { createSqliteVerificationEvidenceStore } from '@openbuff/sdk'
 import { parseCliArgs, isRendererCommand } from '../../cli-args'
 import {
   handleVerifyCommandBlocks,
+  runVerifyCheckCommand,
+  runVerifyCompareCommand,
   runVerifyInspectCommand,
+  runVerifyInvestigateCommand,
   VERIFY_CLI_EXIT_CODES,
 } from '../verify-command'
 
@@ -231,5 +234,148 @@ describe('TV-05b openbuff verify inspect CLI and /verify TUI command', () => {
     expect(inspectResult.blocks[0]?.type).toBe('text')
     expect(inspectResult.content).toContain('Verification inspection: satisfied')
     expect(inspectResult.content).toContain('No tools executed')
+  })
+
+  test('parses and runs `openbuff verify check`, `compare`, and `investigate` in CLI and /verify TUI', async () => {
+    const dir = makeTempDir('openbuff-cli-verify-ops-')
+    const evidenceDir = path.join(dir, 'evidence')
+
+    // 1. CLI argument parsing outside renderer mode
+    const parsedCheck = parseCliArgs(
+      ['bun', 'openbuff', 'verify', 'check', 'ts-public-api', '--baseline', 'a.ts', '--candidate', 'b.ts', '--json'],
+      { version: '0.0.0-test', exitOverride: true },
+    )
+    expect(isRendererCommand(parsedCheck)).toBe(false)
+    expect(parsedCheck.verifyCheck?.profile).toBe('ts-public-api')
+
+    const parsedCompare = parseCliArgs(
+      ['bun', 'openbuff', 'verify', 'compare', 'r1', 'r2', '--evidence-dir', evidenceDir, '--worktree-scope', dir, '--session-id', 's1', '--json'],
+      { version: '0.0.0-test', exitOverride: true },
+    )
+    expect(isRendererCommand(parsedCompare)).toBe(false)
+    expect(parsedCompare.verifyCompare?.baselineResultId).toBe('r1')
+
+    const parsedInv = parseCliArgs(
+      ['bun', 'openbuff', 'verify', 'investigate', 'spec.json', '--json'],
+      { version: '0.0.0-test', exitOverride: true },
+    )
+    expect(isRendererCommand(parsedInv)).toBe(false)
+    expect(parsedInv.verifyInvestigate?.specPath).toBe('spec.json')
+
+    // 2. `verify check ts-public-api` pass + fail + persistence
+    fs.writeFileSync(path.join(dir, 'base.ts'), 'export function hi(x: string): string { return x }\n')
+    fs.writeFileSync(path.join(dir, 'ok.ts'), 'export function hi(x: string): string { return x }\nexport const V = 2\n')
+    fs.writeFileSync(path.join(dir, 'break.ts'), 'export function hi(x: number): string { return String(x) }\n')
+
+    let checkPassOut = ''
+    const checkPassCode = await runVerifyCheckCommand(
+      {
+        profile: 'ts-public-api',
+        projectRoot: dir,
+        baselinePath: 'base.ts',
+        candidatePath: 'ok.ts',
+        packageName: 'demo',
+        evidenceDir,
+        worktreeScope: dir,
+        sessionId: 'sess-ops',
+        json: true,
+      },
+      { write: (s) => { checkPassOut += s } },
+    )
+    expect(checkPassCode).toBe(VERIFY_CLI_EXIT_CODES.satisfied)
+    const passBody = JSON.parse(checkPassOut)
+    expect(passBody.advisoryOnly).toBe(true)
+    expect(passBody.resultId).toBeTruthy()
+
+    let checkFailOut = ''
+    const checkFailCode = await runVerifyCheckCommand(
+      {
+        profile: 'ts-public-api',
+        projectRoot: dir,
+        baselinePath: 'base.ts',
+        candidatePath: 'break.ts',
+        packageName: 'demo',
+        evidenceDir,
+        worktreeScope: dir,
+        sessionId: 'sess-ops',
+        json: true,
+      },
+      { write: (s) => { checkFailOut += s } },
+    )
+    expect(checkFailCode).toBe(VERIFY_CLI_EXIT_CODES.failed)
+    const failBody = JSON.parse(checkFailOut)
+
+    // 3. `verify compare` (fail -> pass = improved => exit 0; pass -> fail = regressed => exit 1; cross-session => exit 3)
+    let cmpImprovedOut = ''
+    const cmpImprovedCode = await runVerifyCompareCommand(
+      {
+        baselineResultId: failBody.resultId,
+        candidateResultId: passBody.resultId,
+        evidenceDir,
+        worktreeScope: dir,
+        sessionId: 'sess-ops',
+        json: true,
+      },
+      { write: (s) => { cmpImprovedOut += s } },
+    )
+    expect(cmpImprovedCode).toBe(VERIFY_CLI_EXIT_CODES.satisfied)
+    expect(JSON.parse(cmpImprovedOut).executed).toBe(false)
+
+    let cmpRefusedOut = ''
+    const cmpRefusedCode = await runVerifyCompareCommand(
+      {
+        baselineResultId: failBody.resultId,
+        candidateResultId: passBody.resultId,
+        evidenceDir,
+        worktreeScope: dir,
+        sessionId: 'wrong-session',
+        json: true,
+      },
+      { write: (s) => { cmpRefusedOut += s } },
+    )
+    expect(cmpRefusedCode).toBe(VERIFY_CLI_EXIT_CODES.refused)
+
+    // 4. `verify investigate` deterministic model-free spec
+    const specPath = path.join(dir, 'inv-spec.json')
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify({
+        taskId: 'cli-inv-1',
+        basisId: 'c'.repeat(64),
+        failureSignature: 'E0382',
+        candidates: [
+          { candidateId: 'cand-1', hypothesis: 'bad attempt', postimageKey: 'p1', outcome: 'fail', diagnosticCode: 'E0502' },
+          { candidateId: 'cand-2', hypothesis: 'narrow borrow', postimageKey: 'p2', outcome: 'pass' },
+        ],
+      }),
+    )
+    let invOut = ''
+    const invCode = await runVerifyInvestigateCommand(
+      { specPath, json: true },
+      { write: (s) => { invOut += s } },
+    )
+    expect(invCode).toBe(VERIFY_CLI_EXIT_CODES.satisfied)
+    const invBody = JSON.parse(invOut)
+    expect(invBody.details.winnerCandidateId).toContain('cand-2')
+    expect(invBody.advisoryOnly).toBe(true)
+
+    // 5. `/verify` TUI parity for check, compare, and investigate
+    const tuiCheck = await handleVerifyCommandBlocks(
+      'check ts-public-api --baseline base.ts --candidate ok.ts --package-name demo',
+      { projectRoot: dir, sessionId: 'sess-ops' },
+    )
+    expect(tuiCheck.content).toContain('Verification check: satisfied')
+
+    const tuiCompare = await handleVerifyCommandBlocks(
+      `compare ${failBody.resultId} ${passBody.resultId} --evidence-dir evidence`,
+      { projectRoot: dir, sessionId: 'sess-ops' },
+    )
+    expect(tuiCompare.content).toContain('Verification compare: satisfied')
+
+    const tuiInv = await handleVerifyCommandBlocks('investigate inv-spec.json', {
+      projectRoot: dir,
+      sessionId: 'sess-ops',
+    })
+    expect(tuiInv.content).toContain('Verification investigate: satisfied')
   })
 })

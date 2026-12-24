@@ -10,11 +10,19 @@ import {
   type PatchProposal,
 } from '@codebuff/common/types/patch-proposal'
 
+import {
+  TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
+  type VerificationResult,
+} from '@codebuff/common/types/toolchain-verification'
+
+import { createVerificationAdapterRegistry } from '../adapter-registry'
 import { captureInputManifest } from '../candidate-staging'
 import {
+  createHostProposalDispatchInterceptor,
   createProposalProfileGuard,
   verifyAndMaterializePatchProposal,
 } from '../patch-proposal'
+import { createToolchainVerificationService } from '../verification-service'
 
 const tempDirs: string[] = []
 const makeTempDir = (prefix = 'openbuff-tv05b-proposal-') => {
@@ -275,5 +283,162 @@ describe('TV-05b read-only proposal profile and PatchProposal verification', () 
         scratchRoot: scratch,
       }),
     ).toMatchObject({ ok: false, code: 'PREIMAGE_MISMATCH' })
+  })
+
+  test('host proposal dispatch interceptor strips mutation tools at spawn and blocks writes/terminal/delegation/out-of-scope calls before execution', async () => {
+    const interceptor = createHostProposalDispatchInterceptor({
+      approvedReadPaths: ['src/lib.rs', 'Cargo.toml'],
+      maxToolCalls: 4,
+      maxReadBytes: 2048,
+    })
+
+    // 1. Spawn-time roster filtering strips all mutating/terminal/delegation tools
+    const allowedAtSpawn = interceptor.filterSpawnTools([
+      'read_files',
+      'read_verification_result',
+      'write_file',
+      'str_replace',
+      'run_terminal_command',
+      'spawn_agents',
+      'spawn_agent_inline',
+      'verify_project',
+    ])
+    expect(allowedAtSpawn).toEqual(['read_files', 'read_verification_result'])
+
+    // 2. Approved read executes handler
+    let readCalls = 0
+    const okRead = await interceptor.dispatchTool(
+      { toolName: 'read_files', input: { paths: ['src/lib.rs'] }, estimatedReadBytes: 120 },
+      () => {
+        readCalls++
+        return 'pub fn ok() {}'
+      },
+    )
+    expect(okRead).toEqual({ allowed: true, result: 'pub fn ok() {}' })
+    expect(readCalls).toBe(1)
+
+    // 3. Denied calls never invoke the underlying handler
+    let forbiddenCalls = 0
+    const bump = () => {
+      forbiddenCalls++
+      return 'should-not-run'
+    }
+    const writeDeny = await interceptor.dispatchTool(
+      { toolName: 'write_file', input: { path: 'src/lib.rs' } },
+      bump,
+    )
+    const termDeny = await interceptor.dispatchTool(
+      { toolName: 'run_terminal_command', input: { command: 'cargo test' } },
+      bump,
+    )
+    const nestedDeny = await interceptor.dispatchTool(
+      { toolName: 'spawn_agent_inline', input: { agent_type: 'editor' } },
+      bump,
+    )
+    const scopeDeny = await interceptor.dispatchTool(
+      { toolName: 'read_files', input: { paths: ['secrets/.env'] } },
+      bump,
+    )
+
+    expect(writeDeny).toMatchObject({ allowed: false, code: 'WRITE_DENIED' })
+    expect(termDeny).toMatchObject({ allowed: false, code: 'TERMINAL_DENIED' })
+    expect(nestedDeny).toMatchObject({ allowed: false, code: 'DELEGATION_DENIED' })
+    expect(scopeDeny).toMatchObject({ allowed: false, code: 'PATH_OUT_OF_SCOPE' })
+    expect(forbiddenCalls).toBe(0)
+    expect(interceptor.deniedCalls()).toHaveLength(4)
+  })
+
+  test('verifyProject deduplicates fresh basis-matching checks, honors forceFresh, and readVerificationResult enforces scope', async () => {
+    const dir = makeTempDir('openbuff-tv05b-svc-')
+    const evidenceDir = path.join(dir, 'evidence')
+    const scratchRoot = path.join(dir, 'scratch')
+    const service = createToolchainVerificationService({
+      registry: createVerificationAdapterRegistry(),
+      evidenceDir,
+      scratchRoot,
+      supportedProfiles: ['native-sandbox'],
+    })
+
+    const basisHash = 'd'.repeat(64)
+    const scope = { worktreeScope: dir, sessionId: 'sess-1' }
+    let executions = 0
+    const makeRes = (id: string): VerificationResult => ({
+      schemaVersion: TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
+      resultId: id,
+      planId: 'plan-tv05b',
+      adapterId: 'ts-public-api-pilot',
+      adapterVersion: '1.0.0',
+      toolchainVersion: 'typescript 5.8.0',
+      projectRoot: dir,
+      scope: 'pkg',
+      inputManifestHash: basisHash,
+      outcome: 'pass',
+      freshness: 'fresh',
+      claimKind: 'check',
+      parserComplete: true,
+      payload: { kind: 'diagnostics', items: [], truncated: false },
+      evidenceRefs: [],
+    })
+
+    try {
+      // 1. Initial run executes once and persists
+      const first = await service.verifyProject({
+        adapterId: 'ts-public-api-pilot',
+        basisHash,
+        toolchainVersion: 'typescript 5.8.0',
+        scope,
+        run: () => makeRes(`res-${++executions}`),
+      })
+      expect(first.reusedFromStore).toBe(false)
+      expect(executions).toBe(1)
+
+      // 2. Reader/second call on same basis reuses persisted result without duplicate execution
+      const second = await service.verifyProject({
+        adapterId: 'ts-public-api-pilot',
+        basisHash,
+        toolchainVersion: 'typescript 5.8.0',
+        scope,
+        existingResultId: first.result.resultId,
+        run: () => makeRes(`res-${++executions}`),
+      })
+      expect(second.reusedFromStore).toBe(true)
+      expect(second.result.resultId).toBe(first.result.resultId)
+      expect(executions).toBe(1)
+
+      // 3. Mandatory post-apply live check with forceFresh=true runs fresh
+      const freshLive = await service.verifyProject({
+        adapterId: 'ts-public-api-pilot',
+        basisHash,
+        toolchainVersion: 'typescript 5.8.0',
+        scope,
+        existingResultId: first.result.resultId,
+        forceFresh: true,
+        run: () => makeRes(`res-${++executions}`),
+      })
+      expect(freshLive.reusedFromStore).toBe(false)
+      expect(executions).toBe(2)
+
+      // 4. Authorized reader succeeds; cross-session reader with only resultId is refused
+      const authorizedRead = service.readVerificationResult({
+        resultId: first.result.resultId,
+        worktreeScope: dir,
+        sessionId: 'sess-1',
+        currentManifestHash: basisHash,
+        currentToolchainVersion: 'typescript 5.8.0',
+      })
+      expect(authorizedRead.ok).toBe(true)
+
+      const unauthorizedRead = service.readVerificationResult({
+        resultId: first.result.resultId,
+        worktreeScope: dir,
+        sessionId: 'sess-other',
+      })
+      expect(unauthorizedRead.ok).toBe(false)
+      if (!unauthorizedRead.ok) {
+        expect(unauthorizedRead.code).toBe('UNAUTHORIZED_SCOPE')
+      }
+    } finally {
+      service.close()
+    }
   })
 })
