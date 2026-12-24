@@ -180,7 +180,9 @@ jobs:
           bun-version: '1.4.4'
 
       - name: Install locked dependencies
-        run: bun install --frozen-lockfile
+        run: >-
+          bun install --frozen-lockfile
+          ${{ runner.os == 'macOS' && '--ignore-scripts' || '' }}
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.99.1

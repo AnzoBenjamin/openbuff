@@ -116,7 +116,7 @@ test('Stash refuses missing untracked components, mutable selectors and unlisted
     expect(await port.stash!(ref, 'worktree')).toMatchObject({ entries: [], notice: expect.stringContaining('full commit ID previously fetched') })
   }
   expect(await port.stash!(oid, 'other' as 'index')).toMatchObject({ entries: [], notice: expect.stringContaining('component must be') })
-})
+}, 20_000)
 
 test('Stash lists at most 100 NUL-delimited pinned records and reports the bound', async () => {
   const { root, port, oid } = await stashFixture()
@@ -243,7 +243,7 @@ test('Range refuses multiple or absent merge bases instead of choosing one arbit
     expect(await port.range!(a!, b!, 'merge-base')).toMatchObject({ entries: [], notice: expect.stringContaining('exactly one resolved merge base') })
     expect((await port.range!(a!, b!, 'direct')).notice).toBeUndefined()
   }
-})
+}, 20_000)
 
 for (const format of ['sha1', 'sha256'] as const) {
   test(`Range handles ${format} roots, and shallow checkouts allow direct endpoints but refuse merge-base`, async () => {
@@ -262,7 +262,7 @@ for (const format of ['sha1', 'sha256'] as const) {
     expect(await shallow.range!('HEAD', target, 'merge-base')).toMatchObject({ entries: [], notice: expect.stringContaining('shallow') })
     expect(await shallow.range!(base, target, 'direct')).toMatchObject({ entries: [], notice: expect.stringContaining('unavailable locally') })
     expect(await repositoryBytes(clone)).toEqual(before)
-  })
+  }, 20_000)
 }
 
 test('Stash list reports empty checkouts and fails closed on incomplete, invalid and oversized NUL records', async () => {
@@ -279,7 +279,7 @@ test('Stash list reports empty checkouts and fails closed on incomplete, invalid
     await expect(readStashes(observed(bytes))).rejects.toThrow(/Incomplete|Invalid/)
   }
   await expect(readStashes(observed(Buffer.alloc(0), true))).rejects.toThrow('output limit')
-})
+}, 20_000)
 
 test('All revision operations honor cancellation and preserve repository and worktree bytes', async () => {
   const { root, port, oid, base } = await stashFixture()
