@@ -6,6 +6,7 @@ import path from 'node:path'
 
 import ts from 'typescript'
 
+import { getChildProcessEnv } from '../../../env'
 import {
   TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
   type VerificationResult,
@@ -387,7 +388,7 @@ export async function runOrderContractPilot(
     const rustTest = runExec(
       cargoBin,
       ['test', '--offline', '--target-dir', rustTargetDir],
-      { cwd: rustDir, env: { ...process.env, CARGO_TERM_COLOR: 'never' } },
+      { cwd: rustDir, env: { ...getChildProcessEnv(), CARGO_TERM_COLOR: 'never' } },
     )
     if (!rustTest.ok) {
       return failReport('fail', `Rust service tests failed: ${rustTest.stderr || rustTest.stdout}`, {
@@ -402,7 +403,7 @@ export async function runOrderContractPilot(
     const rustBuild = runExec(
       cargoBin,
       ['build', '--offline', '--target-dir', rustTargetDir],
-      { cwd: rustDir, env: { ...process.env, CARGO_TERM_COLOR: 'never' } },
+      { cwd: rustDir, env: { ...getChildProcessEnv(), CARGO_TERM_COLOR: 'never' } },
     )
     if (!rustBuild.ok) {
       return failReport('fail', `Rust service build failed: ${rustBuild.stderr}`, {

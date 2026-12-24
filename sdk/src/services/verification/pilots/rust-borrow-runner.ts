@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { getChildProcessEnv } from '../../../env'
 import {
   TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
   type VerificationResult,
@@ -86,7 +87,7 @@ function runCargoCommand(
       encoding: 'utf8',
       timeout: opts.timeoutMs ?? 60_000,
       env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        PATH: getChildProcessEnv().PATH ?? '/usr/bin:/bin',
         HOME: opts.targetDir,
         CARGO_HOME: path.join(opts.targetDir, 'cargo-home'),
         CARGO_TERM_COLOR: 'never',

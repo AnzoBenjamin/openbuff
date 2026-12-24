@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+
+import { getSystemProcessEnv } from '../../env'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -32,7 +34,7 @@ export function createProfileKillSwitch(options?: {
   for (const id of options?.initialDisabled ?? []) {
     disabled.set(id, 'initial-configuration')
   }
-  const envStr = options?.envVar ?? process.env.OPENBUFF_VERIFY_DISABLE_PROFILES ?? ''
+  const envStr = options?.envVar ?? getSystemProcessEnv().OPENBUFF_VERIFY_DISABLE_PROFILES ?? ''
   for (const raw of envStr.split(',')) {
     const id = raw.trim()
     if (id) disabled.set(id, 'env:OPENBUFF_VERIFY_DISABLE_PROFILES')

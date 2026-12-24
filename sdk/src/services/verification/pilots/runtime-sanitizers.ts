@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { getChildProcessEnv } from '../../../env'
 import {
   TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
   type VerificationDiagnostic,
@@ -139,7 +140,7 @@ export function runCAddressUndefinedSanitizer(input: {
         encoding: 'utf8',
         timeout: input.timeoutMs ?? 15_000,
         env: {
-          ...process.env,
+          ...getChildProcessEnv(),
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1',
           UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1',
         },
@@ -284,7 +285,7 @@ export function runGoRaceCheck(input: {
         cwd: scratch,
         encoding: 'utf8',
         timeout: input.timeoutMs ?? 45_000,
-        env: { ...process.env, CGO_ENABLED: '1' },
+        env: { ...getChildProcessEnv(), CGO_ENABLED: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
       })
     } catch (error) {
