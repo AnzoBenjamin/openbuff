@@ -32,6 +32,7 @@ export type ParsedValidationFailure = {
   range?: ValidationDiagnosticRange
   sourceVersion?: string
   validationRoot?: string
+  validationRootIdentity?: ValidationDiagnosticRootIdentity
   diagnosticSource?: string
   pathProvenance?: ValidationDiagnosticPathProvenance
   configuredCommand?: string
@@ -44,7 +45,7 @@ export type ValidationDiagnosticRootIdentity = {
 
 export type ValidationDiagnosticPathProvenance = {
   version: 1
-  basis: 'absolute-project'
+  basis: 'absolute-project' | 'host-cargo-json'
   sourceRoot: string
   rootIdentity: ValidationDiagnosticRootIdentity
 }
@@ -70,6 +71,7 @@ export type StructuredValidationHookFailure = {
   hasStructuredDiagnostics: boolean
   diagnostics?: unknown
   validationRoot?: unknown
+  validationRootIdentity?: unknown
   configuredCommand?: unknown
   failureText: string
 }
@@ -112,6 +114,13 @@ function boundedDiagnosticText(value: unknown, maximum = 2_000): value is string
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)
 }
 
+function validDiagnosticRootIdentity(value: unknown): value is ValidationDiagnosticRootIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const identity = value as Record<string, unknown>
+  return typeof identity.dev === 'string' && /^\d{1,32}$/.test(identity.dev) &&
+    typeof identity.ino === 'string' && /^\d{1,32}$/.test(identity.ino)
+}
+
 function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagnosticPathProvenance {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const provenance = value as Record<string, unknown>
@@ -119,7 +128,7 @@ function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagn
   if (!identity || typeof identity !== 'object' || Array.isArray(identity)) return false
   const rootIdentity = identity as Record<string, unknown>
   return provenance.version === 1 &&
-    provenance.basis === 'absolute-project' &&
+    (provenance.basis === 'absolute-project' || provenance.basis === 'host-cargo-json') &&
     typeof provenance.sourceRoot === 'string' && provenance.sourceRoot.length <= 1_024 &&
     !/[\\:\u0000-\u001f\u007f]/.test(provenance.sourceRoot) &&
     provenance.sourceRoot.split('/').every(part => part !== '.' && part !== '..') &&
@@ -136,10 +145,13 @@ function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagn
 export function resolveValidationDiagnosticSource(params: {
   file: unknown
   validationRoot?: unknown
+  validationRootIdentity?: unknown
   pathProvenance?: unknown
   observeSourceVersion: (file: string) => string
 }): ResolvedValidationDiagnosticSource | undefined {
-  const { file, validationRoot, pathProvenance, observeSourceVersion } = params
+  const { file, validationRoot, validationRootIdentity, pathProvenance, observeSourceVersion } = params
+  if ((validationRoot !== undefined || validationRootIdentity !== undefined) &&
+    !validDiagnosticRootIdentity(validationRootIdentity)) return undefined
   if (!boundedDiagnosticText(file, 1_024) || !validDiagnosticPathProvenance(pathProvenance)) return undefined
   let root: string | undefined
   if (validationRoot !== undefined) {
@@ -171,6 +183,7 @@ function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): 
     finding.source,
     finding.configuredCommand ?? '',
     finding.validationRoot ?? '',
+    finding.validationRootIdentity ?? null,
     finding.pathProvenance,
     finding.file,
     finding.range,
@@ -189,7 +202,7 @@ function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): 
  */
 export function collectStructuredValidationFailures(
   hookFailures: readonly StructuredValidationHookFailure[],
-  resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown) => ResolvedValidationDiagnosticSource | undefined,
+  resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown, validationRootIdentity?: unknown) => ResolvedValidationDiagnosticSource | undefined,
 ): {
   findings: StructuredValidationFailure[]
   legacyFailures: string[]
@@ -205,6 +218,7 @@ export function collectStructuredValidationFailures(
     }
     if (!Array.isArray(hook.diagnostics) || hook.diagnostics.length > 200 ||
       !boundedDiagnosticText(hook.hookName, 256) || !boundedDiagnosticText(hook.command, 4_000) ||
+      ((hook.validationRoot !== undefined || hook.validationRootIdentity !== undefined) && !validDiagnosticRootIdentity(hook.validationRootIdentity)) ||
       (hook.configuredCommand !== undefined && (typeof hook.configuredCommand !== 'string' || !/^[a-f0-9]{64}$/.test(hook.configuredCommand)))) {
       blockers.push(`Validation hook "${hook.hookName.slice(0, 256)}" supplied malformed structured diagnostics.`)
       continue
@@ -234,7 +248,7 @@ export function collectStructuredValidationFailures(
         malformed++
         continue
       }
-      const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance)
+      const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance, hook.validationRootIdentity)
       if (!resolved) {
         unusable++
         continue
@@ -251,6 +265,7 @@ export function collectStructuredValidationFailures(
         diagnosticSource: diagnostic.source,
         pathProvenance: resolved.pathProvenance,
         ...(hook.configuredCommand ? { configuredCommand: hook.configuredCommand } : {}),
+        ...(validDiagnosticRootIdentity(hook.validationRootIdentity) ? { validationRootIdentity: { dev: hook.validationRootIdentity.dev, ino: hook.validationRootIdentity.ino } } : {}),
         ...(resolved.validationRoot ? { validationRoot: resolved.validationRoot } : {}),
         locationKey: JSON.stringify([
           hook.hookName, hook.configuredCommand ?? hook.command, resolved.validationRoot ?? '', resolved.file, diagnostic.range,

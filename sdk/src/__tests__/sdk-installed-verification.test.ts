@@ -243,5 +243,7 @@ test('installed verifier help does not build or install', () => setup(root => {
   expect(result.error).toBeUndefined()
   expect(result.status).toBe(0)
   expect(result.stdout).toContain('--npm-cache')
+  expect(result.stdout).toContain('--require-packed-cargo-lifecycle')
+  expect(result.stdout).toContain('--host-only')
   expect(existsSync(join(root, 'node_modules'))).toBe(false)
 }))

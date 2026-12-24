@@ -122,6 +122,8 @@ jobs:
         with:
           node-version-file: .node-version
       - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
       - name: Download all five revision-matched native SDK asset sets
         uses: actions/download-artifact@v8
         with:
@@ -141,6 +143,8 @@ jobs:
           done
       - name: Prepare offline lifecycle namespaces
         run: |
+          # Resolve proxies before the verifier replaces HOME and clears the environment.
+          echo "$(rustc --print sysroot)/bin" >> "$GITHUB_PATH"
           command -v ip
           if ! command -v bwrap; then
             sudo apt-get update
@@ -161,7 +165,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(bun -e 'console.log(require("./package.json").version)')" = "$SDK_VERSION"
           candidate_dir="$RUNNER_TEMP/sdk-candidate"
-          bun --no-env-file --no-install run scripts/verify.ts --require-packed-lifecycle --candidate-dir "$candidate_dir"
+          bun --no-env-file --no-install run scripts/verify.ts --require-packed-cargo-lifecycle --candidate-dir "$candidate_dir"
           digest="$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' "$candidate_dir/verification.json")"
           printf 'directory=%s\nsha256=%s\n' "$candidate_dir" "$digest" >> "$GITHUB_OUTPUT"
 
@@ -174,7 +178,7 @@ jobs:
           env -i PATH="$PATH" HOME="$RUNNER_TEMP" DO_NOT_TRACK=1 OPENBUFF_TELEMETRY=0 \
             bun --no-env-file --no-install run scripts/verify-installed.ts \
             --candidate-dir "$SDK_CANDIDATE_DIR" --sha256 "$SDK_CANDIDATE_SHA256" \
-            --require-pinned-node --fetch-locked-cache
+            --require-pinned-node --fetch-locked-cache --require-packed-cargo-lifecycle
       - name: Retain unqualified SDK candidate for independent qualification
         uses: actions/upload-artifact@v7
         with:

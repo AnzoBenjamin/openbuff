@@ -371,6 +371,24 @@ export type Base2ActiveWorkState = Base2GateState & {
     fileMarkers?: Record<string, string>
   }>
   lastValidationSummary: string
+  /**
+   * Bounded source citations retained when validation repair made no correlated
+   * mutation. Historical navigation only: these never authorize reads/writes,
+   * clear a finding, certify freshness or replace a new hook result.
+   */
+  unresolvedValidationFindings?: Array<{
+    id: string
+    file: string
+    line?: number
+    column?: number
+    hook: string
+    code?: string | null
+    message: string
+    sourceVersion?: string
+    snapshotFingerprint: string
+    repairReceiptId?: string
+    disposition: 'no-confirmed-mutation' | 'uncorrelated-mutation'
+  }>
   nextRequiredAction: string
   lastPinnedStateMessage: string
   workflowTodoProgress?: Base2WorkflowTodoProgress

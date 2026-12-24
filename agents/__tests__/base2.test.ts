@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   statSync,
   rmSync,
   symlinkSync,
@@ -319,6 +320,7 @@ function repairSpawnReport(params: {
   findingsAddressed: string[]
   requestedValidation?: string[]
   value?: Record<string, unknown>
+  output?: unknown
 }) {
   const agentReceipt = {
     schemaVersion: 1,
@@ -327,6 +329,7 @@ function repairSpawnReport(params: {
     changedFiles: params.changedFiles,
     findingsAddressed: params.findingsAddressed,
     requestedValidation: params.requestedValidation ?? [],
+    ...(params.output !== undefined ? { output: params.output } : {}),
   }
   return {
     toolResult: [
@@ -9728,18 +9731,22 @@ describe('base2 structured validation diagnostic handoff', () => {
     validationRoot,
   })
 
-  function startFixture() {
+  function startFixture(targetFile = selectedFile, initialContent = 'pub fn selected_crate() {}\n', verificationRepair = false) {
     const root = makeProjectTempDir('structured-rust-')
     mkdirSync(join(root, 'src'), { recursive: true })
     mkdirSync(join(root, validationRoot, 'src'), { recursive: true })
     writeFileSync(join(root, 'src/lib.rs'), 'pub fn repository_root() {}\n')
     writeFileSync(join(root, selectedFile), 'pub fn selected_crate() {}\n')
+    writeFileSync(join(root, targetFile), initialContent)
+    const nestedStat = statSync(join(root, validationRoot), { bigint: true })
+    const validationRootIdentity = { dev: String(nestedStat.dev), ino: String(nestedStat.ino) }
     const rootStat = statSync(root, { bigint: true })
     const rootIdentity = { dev: String(rootStat.dev), ino: String(rootStat.ino) }
     const capturedWorkspace = captureGateWorkspace(root)
     if (!capturedWorkspace) throw new Error('Expected an admitted test workspace')
     const gateWorkspace = {
       ...capturedWorkspace,
+      verificationRepair,
       requestFingerprint: 'structured-rust-fixture',
       observeComparisonBasis: () => 'a'.repeat(40),
     }
@@ -9763,17 +9770,18 @@ describe('base2 structured validation diagnostic handoff', () => {
     expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
     expect(gen.next(status()).value).toMatchObject({ toolName: 'spawn_agent_inline' })
     expect(gen.next().value).toBe('STEP')
-    expect(gen.next(finishStepWithToolResult(editReceipt(selectedFile))).value).toMatchObject({ toolName: 'git_status' })
-    expect(gen.next(status([selectedFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
+    expect(gen.next(finishStepWithToolResult(editReceipt(targetFile))).value).toMatchObject({ toolName: 'git_status' })
+    expect(gen.next(status([targetFile])).value).toMatchObject({ toolName: 'run_file_change_hooks' })
     return {
       root,
+      validationRootIdentity,
       state,
       gen,
       get hookCalls() { return hookCalls },
       feedHooks(rows: unknown[]) {
         hookCalls++
         return gen.next(feedJson(rows.map((row) => {
-          const hook = row as ReturnType<typeof cargoHook>
+          const hook = { validationRootIdentity, ...row as ReturnType<typeof cargoHook> }
           return Array.isArray(hook.diagnostics) ? {
             ...hook,
             diagnostics: hook.diagnostics.map((item) => item?.pathProvenance ? {
@@ -9787,6 +9795,32 @@ describe('base2 structured validation diagnostic handoff', () => {
     }
   }
 
+  test('opted-in Cargo repair uses private verification; refusal never spawns the writable repair editor', () => {
+    const fixture = startFixture(selectedFile, undefined, true)
+    const request = fixture.feedHooks([cargoHook()]).value as any
+    expect(request).toMatchObject({ toolName: 'verify_project', input: { findings: [{ file: selectedFile, code: 'E0308' }] } })
+    expect(JSON.stringify(request)).not.toContain('private raw output')
+    const next = fixture.gen.next(feedJson({ status: 'refused', changedFiles: [] }))
+    expect(next.done).toBe(true)
+    expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+    expect(fixture.hookCalls).toBe(1)
+  })
+
+  test('verified publication still requires a new live hook run on the confirmed postimage', async () => {
+    const { createHash } = await import('node:crypto')
+    const fixture = startFixture(selectedFile, undefined, true)
+    expect(fixture.feedHooks([cargoHook()]).value).toMatchObject({ toolName: 'verify_project' })
+    const after = 'pub fn fixed() {}\n'
+    writeFileSync(join(fixture.root, selectedFile), after)
+    const postimageSha256 = createHash('sha256').update(after).digest('hex')
+    const next = fixture.gen.next(feedJson({ status: 'verified', liveResultId: 'live',
+      changedFiles: [{ path: selectedFile, postimageSha256 }] }))
+    expect(next.value).toMatchObject({ toolName: 'git_status' })
+    expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({
+      toolName: 'run_file_change_hooks', input: { files: [selectedFile] },
+    })
+  })
+
   function repairFinding(call: any) {
     expect(call).toMatchObject({
       toolName: 'spawn_agents',
@@ -9795,11 +9829,65 @@ describe('base2 structured validation diagnostic handoff', () => {
     return call.input.agents[0].handoff.findings[0]
   }
 
+  test.skipIf(!Bun.which('cargo') || !Bun.which('cargo-clippy')).each(['root', 'nested'] as const)('real inferred %s Cargo producer survives schema and serialization into the Base2 repair handoff', async location => {
+    const targetFile = location === 'root' ? 'src/lib.rs' : selectedFile
+    const source = `pub fn broken() -> u32 { "wrong" } // ${'compiler-only-context '.repeat(400)}\n`
+    const fixture = startFixture(targetFile, source)
+    const { createTerminalExecutionFixture } = await import('../../sdk/src/__tests__/fixtures/b19-terminal-execution')
+    const { runFileChangeHooks, clearFileChangeHooksCache } = await import('../../sdk/src/tools/file-change-hooks')
+    const { runFileChangeHooksParams } = await import('@codebuff/common/tools/params/tool/run-file-change-hooks')
+    const { createNodeFileSystem } = await import('../../sdk/src/tools/node-filesystem')
+    const { bindHostFileSystem } = await import('../../sdk/src/services/host-filesystem')
+    const { createHostReadPolicy } = await import('@codebuff/common/util/project-path-containment')
+    const fileSystem = bindHostFileSystem(createNodeFileSystem(), createHostReadPolicy(fixture.root, [], value => value))
+    const host = createTerminalExecutionFixture({ projectRoot: fixture.root, environment: { CARGO_NET_OFFLINE: 'true' } })
+    try {
+      const manifestRoot = location === 'nested' ? join(fixture.root, validationRoot) : fixture.root
+      writeFileSync(join(manifestRoot, 'Cargo.toml'), '[package]\nname="base2_cargo_join"\nversion="0.1.0"\nedition="2021"\n')
+      if (location === 'nested') {
+        writeFileSync(join(fixture.root, 'Cargo.toml'), '[package]\nname="repository_root"\nversion="0.1.0"\nedition="2021"\n')
+        writeFileSync(join(fixture.root, 'package.json'), '{"scripts":{"typecheck":"must-not-run-for-nested-rust"}}')
+      }
+      const raw = await runFileChangeHooks({
+        cwd: fixture.root, files: [targetFile], fileSystem, executionContext: host.context,
+        capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
+        terminalShell: { executable: '/bin/bash', args: ['-c'] },
+        getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
+      })
+      const serialized = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(raw)))
+      const rows = serialized[0].value
+      const clippy = rows.find(row => 'command' in row && row.command.startsWith('cargo clippy'))
+      expect(clippy).toBeDefined()
+      if (!clippy || !('diagnostics' in clippy)) throw new Error('Native compiler diagnostics missing')
+      expect(clippy.diagnostics?.some(diagnostic => diagnostic.code === 'E0308' && diagnostic.pathProvenance?.basis === 'host-cargo-json')).toBe(true)
+      expect('stdout' in clippy ? clippy.stdout : undefined).toEndWith('…[truncated]')
+      expect(rows).toHaveLength(3)
+      if (location === 'nested') expect(clippy).toMatchObject({ validationRoot,
+        validationRootIdentity: fixture.validationRootIdentity, diagnostics: [{ file: selectedFile }] })
+      const repair = fixture.gen.next({ toolResult: serialized } as any).value as any
+      const handoff = repair.input.agents[0].handoff
+      expect(handoff.permissions.writablePaths).toEqual([targetFile])
+      expect(handoff.findings.some((finding: any) => finding.diagnostic.code === 'E0308' &&
+        finding.diagnostic.pathProvenance.basis === 'host-cargo-json')).toBe(true)
+      const actualFinding = handoff.findings[0]
+      expect(actualFinding.diagnostic.sourceVersion).toBe(buildContentMarker(join(fixture.root, targetFile)))
+      expect(handoff.permissions.writablePaths).not.toContain(location === 'root' ? selectedFile : 'src/lib.rs')
+      if (location === 'nested') expect(readFileSync(join(fixture.root, 'src/lib.rs'), 'utf8')).toBe('pub fn repository_root() {}\n')
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      fixture.gen.return(undefined as never)
+      host.dispose()
+      clearFileChangeHooksCache()
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   test('uses only the nested span, preserves structured identity, and rechecks once', () => {
     const fixture = startFixture()
     try {
       const repair = fixture.feedHooks([cargoHook([cargoDiagnostic(), cargoDiagnostic()])]).value as any
       const handoff = repair.input.agents[0].handoff
+      fixture.state.base2ActiveWork.unresolvedValidationFindings = [{ id: 'historical', file: selectedFile }]
       const finding = repairFinding(repair)
       expect(handoff.findings).toHaveLength(1)
       expect(finding.id).toMatch(/^VF-[a-f0-9]{16}$/)
@@ -9812,6 +9900,7 @@ describe('base2 structured validation diagnostic handoff', () => {
           code: 'E0308',
           source: 'cargo',
           validationRoot,
+          validationRootIdentity: fixture.validationRootIdentity,
           range: { start: { line: 7, column: 5 }, end: { line: 7, column: 8 } },
           sourceVersion: buildContentMarker(join(fixture.root, selectedFile)),
         },
@@ -9839,6 +9928,7 @@ describe('base2 structured validation diagnostic handoff', () => {
         }
         if (call?.toolName === 'spawn_agents' && call.input.agents[0]?.agent_type === 'code-reviewer') {
           expect(fixture.hookCalls).toBe(2)
+          expect(fixture.state.base2ActiveWork.unresolvedValidationFindings).toEqual([])
           expect(call.input.agents[0].prompt).toContain('Configured file-change hooks passed: cargo-check.')
           return
         }
@@ -9873,6 +9963,81 @@ describe('base2 structured validation diagnostic handoff', () => {
       rmSync(fixture.root, { recursive: true, force: true })
     }
   })
+
+  test.each([undefined, null, {}, [], { dev: 1, ino: '2' }, { dev: '1', ino: 'invalid' }].map(identity => ({ identity })))(
+    'rejects missing or malformed hook root identity %j', ({ identity }) => {
+      const fixture = startFixture()
+      try {
+        const blocked = fixture.feedHooks([{ ...cargoHook(), validationRootIdentity: identity }])
+        expect(blocked.value).toMatchObject({ toolName: 'add_message' })
+        expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+        expect(fixture.hookCalls).toBe(1)
+        expect(fixture.state.base2GateVerification).toBeUndefined()
+      } finally {
+        rmSync(fixture.root, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test('rejects a nested directory replaced before the hook result despite identical source bytes', () => {
+    const fixture = startFixture()
+    try {
+      const bytes = readFileSync(join(fixture.root, selectedFile))
+      renameSync(join(fixture.root, validationRoot), join(fixture.root, 'original-nested'))
+      mkdirSync(join(fixture.root, validationRoot, 'src'), { recursive: true })
+      writeFileSync(join(fixture.root, selectedFile), bytes)
+      const blocked = fixture.feedHooks([cargoHook()])
+      expect(blocked.value).toMatchObject({ toolName: 'add_message' })
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(fixture.hookCalls).toBe(1)
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['unchanged', 'replaced', 'symlink-alias', 'symlink-escape'] as const)(
+    'reobserves nested root after debugger yield: %s', mode => {
+      const fixture = startFixture()
+      try {
+        fixture.state.base2ActiveWork.repairRoundCount = 1
+        const diagnosis = fixture.feedHooks([cargoHook()])
+        expect(diagnosis.value).toMatchObject({
+          toolName: 'spawn_agents', input: { agents: [{ agent_type: 'debugger' }] },
+        })
+        if (mode !== 'unchanged') {
+          const bytes = readFileSync(join(fixture.root, selectedFile))
+          const nested = join(fixture.root, validationRoot)
+          const old = join(fixture.root, 'original-nested')
+          renameSync(nested, old)
+          if (mode === 'symlink-alias') symlinkSync(old, nested)
+          else if (mode === 'symlink-escape') symlinkSync(join(fixture.root, '..'), nested)
+          else {
+            mkdirSync(join(nested, 'src'), { recursive: true })
+            writeFileSync(join(fixture.root, selectedFile), bytes)
+          }
+        }
+        let next = fixture.gen.next({ toolResult: [] } as any)
+        if (mode === 'unchanged') {
+          const finding = repairFinding(next.value)
+          expect(finding.diagnostic.validationRootIdentity).toEqual(fixture.validationRootIdentity)
+          return
+        }
+        for (let index = 0; index < 12 && !next.done; index++) {
+          const call = next.value as any
+          expect(call?.toolName).not.toBe('run_file_change_hooks')
+          expect(call?.toolName).not.toBe('spawn_agents')
+          next = fixture.gen.next()
+        }
+        expect(next.done).toBe(true)
+        expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+        expect(fixture.hookCalls).toBe(1)
+        expect(fixture.state.base2GateVerification).toBeUndefined()
+      } finally {
+        rmSync(fixture.root, { recursive: true, force: true })
+      }
+    },
+  )
 
   test('rejects structured evidence when scope bytes changed during the hook', () => {
     const fixture = startFixture()
@@ -9915,6 +10080,14 @@ describe('base2 structured validation diagnostic handoff', () => {
           ? []
           : [{ path: 'src/lib.rs', mutationReceiptId: 'unrelated-root-mutation' }],
         findingsAddressed: [finding.id],
+        output: {
+          type: 'structuredOutput',
+          value: {
+            completionKind: outcome === 'no-op' ? 'noop' : 'changed',
+            findingOutcomes: [{ id: finding.id, status: 'already_satisfied',
+              evidence: [`${selectedFile}:7:5 at ${finding.diagnostic.sourceVersion}`] }],
+          },
+        },
         value: {
           completionKind: outcome === 'no-op' ? 'noop' : 'changed',
           findingOutcomes: [{ id: finding.id, status: 'already_satisfied' }],
@@ -9923,8 +10096,18 @@ describe('base2 structured validation diagnostic handoff', () => {
       expect(result.done).toBe(true)
       expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
       expect(fixture.hookCalls).toBe(1)
+      const restored = JSON.parse(JSON.stringify(fixture.state))
+      expect(restored.base2ActiveWork.unresolvedValidationFindings).toEqual([{
+        id: finding.id, file: selectedFile, line: 7, column: 5,
+        hook: 'cargo-check', code: 'E0308', message: 'mismatched types',
+        sourceVersion: finding.diagnostic.sourceVersion,
+        snapshotFingerprint: finding.snapshotFingerprint,
+        repairReceiptId: `repair-${outcome}`,
+        disposition: outcome === 'no-op' ? 'no-confirmed-mutation' : 'uncorrelated-mutation',
+      }])
       if (outcome === 'no-op') {
         expect(fixture.state.base2ActiveWork.latestWorkSummary).toContain(finding.id)
+        expect(fixture.state.base2ActiveWork.latestWorkSummary).toContain(selectedFile)
       }
       expect(fixture.state.base2GateVerification).toBeUndefined()
     } finally {
@@ -9964,6 +10147,83 @@ describe('base2 structured validation diagnostic handoff', () => {
       expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
       expect(fixture.hookCalls).toBe(2)
       expect(fixture.state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  test('does not automatically clear a surviving sibling finding after a correlated repair', () => {
+    const fixture = startFixture()
+    try {
+      const first = cargoDiagnostic({
+        range: { start: { line: 7, column: 5 }, end: { line: 7, column: 8 } },
+        code: 'E0308',
+        message: 'mismatched types',
+      })
+      const sibling = cargoDiagnostic({
+        range: { start: { line: 12, column: 9 }, end: { line: 12, column: 14 } },
+        code: 'E0425',
+        message: 'cannot find value in this scope',
+      })
+      const repair = fixture.feedHooks([cargoHook([first, sibling])]).value as any
+      const findings = repair.input.agents[0].handoff.findings
+      expect(findings).toHaveLength(2)
+      expect(findings[0].id).not.toBe(findings[1].id)
+      const [firstFinding, siblingFinding] = findings
+
+      // Even if repair-editor edits the file and claims to address both IDs,
+      // parent reruns hooks and only fresh hook evidence may clear a finding.
+      expect(
+        fixture.gen.next(
+          completedRepairReceipt([firstFinding.id, siblingFinding.id], [selectedFile]) as any,
+        ).value,
+      ).toMatchObject({ toolName: 'git_status' })
+      expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({
+        toolName: 'run_file_change_hooks',
+      })
+
+      // Fresh validation resolves the first error, but the sibling still fails.
+      // Base2 does not automatically clear the sibling finding or grant gate credit.
+      const blocked = fixture.feedHooks([cargoHook([sibling])])
+      expect(fixture.hookCalls).toBe(2)
+      expect(fixture.state.base2GateVerification).toBeUndefined()
+      expect(fixture.state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(blocked.value).toMatchObject({
+        toolName: 'add_message',
+        input: {
+          content: expect.stringContaining('repair-incomplete: round 1; 1 failure(s) remain'),
+        },
+      })
+      const blockedContent = String((blocked.value as any).input.content)
+      expect(blockedContent).not.toContain('private raw output')
+
+      // When a subsequent round re-validates the still-failing sibling, its exact
+      // stable finding ID and range survive intact while the fixed finding is gone.
+      let step = fixture.gen.next()
+      for (let i = 0; i < 6 && !step.done && step.value !== 'STEP'; i++) {
+        step = fixture.gen.next({ toolResult: [] } as any)
+      }
+      expect(step.value).toBe('STEP')
+      expect(
+        fixture.gen.next(finishStepWithToolResult(editReceipt(selectedFile))).value,
+      ).toMatchObject({ toolName: 'git_status' })
+      expect(fixture.gen.next(fixture.status([selectedFile])).value).toMatchObject({
+        toolName: 'run_file_change_hooks',
+      })
+      const diagnosis = fixture.feedHooks([cargoHook([sibling])])
+      expect(fixture.hookCalls).toBe(3)
+      expect(diagnosis.value).toMatchObject({
+        toolName: 'spawn_agents',
+        input: { agents: [{ agent_type: 'debugger' }] },
+      })
+      const secondRepair = fixture.gen.next({ toolResult: [] } as any)
+      const remainingFindings = (secondRepair.value as any).input.agents[0].handoff.findings
+      expect(remainingFindings).toHaveLength(1)
+      expect(remainingFindings[0].id).toBe(siblingFinding.id)
+      expect(remainingFindings[0].diagnostic).toMatchObject({
+        code: 'E0425',
+        range: { start: { line: 12, column: 9 }, end: { line: 12, column: 14 } },
+      })
     } finally {
       rmSync(fixture.root, { recursive: true, force: true })
     }

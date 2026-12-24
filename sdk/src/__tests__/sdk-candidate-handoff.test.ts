@@ -156,14 +156,12 @@ onPosix(
       chmodSync(build, 0o600)
       const receipt = JSON.parse(readFileSync(build, 'utf8'))
       const sdkEsmSha256 = '1'.repeat(64)
-      writeFileSync(
-        build,
-        JSON.stringify({
-          ...receipt,
-          lifecycle: 'packed-esm-loopback-passed',
-          members: { 'dist/index.mjs': sdkEsmSha256 },
-        }),
-      )
+      const packed = {
+        ...receipt,
+        lifecycle: 'packed-esm-loopback-passed',
+        members: { 'dist/index.mjs': sdkEsmSha256 },
+      }
+      writeFileSync(build, JSON.stringify(packed))
       const args = [
         '--require-installed',
         '--candidate-dir',
@@ -173,7 +171,8 @@ onPosix(
         '--version',
         version,
       ]
-      expect(check(root, args).stderr).toContain(sdkInstalledReceipt)
+      expect(check(root, args).stderr).toContain('packed Cargo lifecycle')
+      writeFileSync(build, JSON.stringify({ ...packed, cargoLifecycle: 'packed-esm-loopback-passed' }))
       const inputs = pinnedSdkInstallInputs()
       const attestation = {
         schemaVersion: 1,
@@ -193,8 +192,14 @@ onPosix(
         probes: 'passed',
         nodePinMatched: true,
         lifecycle: 'packed-esm-loopback-passed',
+        cargoLifecycle: 'installed-esm-loopback-passed',
       }
       const installed = join(directory, sdkInstalledReceipt)
+      expect(check(root, args).stderr).toContain(sdkInstalledReceipt)
+      for (const cargoLifecycle of [undefined, 'not-run', 'packed-esm-loopback-passed']) {
+        writeFileSync(installed, JSON.stringify({ ...attestation, cargoLifecycle }))
+        expect(check(root, args).stderr).toContain('SDK release requires packed and clean-installed Cargo lifecycle evidence')
+      }
       writeFileSync(
         installed,
         JSON.stringify({
@@ -203,7 +208,7 @@ onPosix(
         }),
       )
       expect(check(root, args).stderr).toContain(
-        'requires clean installed verification of this exact candidate',
+        'SDK release requires packed and clean-installed Cargo lifecycle evidence',
       )
       writeFileSync(
         installed,
@@ -212,8 +217,13 @@ onPosix(
       expect(check(root, args).stderr).toContain(
         'stale for the current Node pin or dependency locks',
       )
+      // Renaming a local receipt must not make it eligible for promotion.
+      writeFileSync(installed, JSON.stringify({ ...attestation, scope: 'host-only' }))
+      expect(check(root, args).status).not.toBe(0)
       writeFileSync(installed, JSON.stringify(attestation))
       expect(check(root, args).status).toBe(0)
+      writeFileSync(build, JSON.stringify({ ...packed, scope: 'host-only' }))
+      expect(check(root, args).stderr).toContain('host-only')
     }),
 )
 

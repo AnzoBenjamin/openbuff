@@ -32,7 +32,8 @@ import {
   docs,
   filesBelow,
   repo,
-  requiredMembers,
+  baseRequiredMembers,
+  requiredMembers as releaseMembers,
   rgCells,
   rgMember,
   runSdkConsumerProbes,
@@ -50,7 +51,7 @@ import {
   sha512Integrity,
   validateSdkInstallLock,
 } from './sdk-install-lock'
-import { sdkNativePackageMembers } from './package-native'
+import { sdkNativeManifest, sdkNativePackageMembers } from './package-native'
 import type {
   InstallHost,
   InstallLockInput,
@@ -159,6 +160,8 @@ async function verifyInstalled(
   expectedSha: string,
   sourceCache: string | undefined,
   requirePinnedNode: boolean,
+  requirePackedCargoLifecycle = false,
+  hostOnly = false,
 ) {
   assert(
     /^[a-f0-9]{64}$/.test(expectedSha),
@@ -180,6 +183,12 @@ async function verifyInstalled(
     'SDK candidate handoff does not match the requested archive SHA-256',
   )
 
+  if (hostOnly) {
+    assert(requirePinnedNode && requirePackedCargoLifecycle && receipt.scope === 'host-only' &&
+      receipt.build === 'prebuilt-dist' && receipt.cargoLifecycle === 'packed-esm-loopback-passed',
+      'Host-only verification requires the pinned Node and packed Cargo gates on a host-only archive')
+  } else assert(receipt.scope !== 'host-only', 'Host-only archive requires --host-only; not a release candidate')
+
   const fixtureManifest = readFileSync(join(fixture, 'package.json'))
   const fixtureLock = readFileSync(join(fixture, 'package-lock.json'))
   const bunLock = readFileSync(join(repo, 'bun.lock'))
@@ -188,6 +197,7 @@ async function verifyInstalled(
   )
   const nodePin = `v${readFileSync(join(repo, '.node-version'), 'utf8').trim()}`
   const evidence = {
+    ...(hostOnly && { scope: 'host-only' }),
     candidateSha256: expectedSha, candidateReceiptSha256: receiptSha,
     npmLockSha256: sha256(fixtureLock), fixtureManifestSha256: sha256(fixtureManifest),
     bunLockSha256: sha256(bunLock), dependencyProvenanceSha256: sha256(provenance),
@@ -268,6 +278,11 @@ async function verifyInstalled(
     assert.equal(sdk.name, receipt.name)
     assert.equal(sdk.version, receipt.version)
     const members = Object.keys(receipt.members).sort()
+    // This verifier admits only linux-x64 GNU above. The local layout uses a
+    // sibling executable; the production layout still requires all five cells.
+    const requiredMembers = hostOnly
+      ? [...baseRequiredMembers, `dist/${sdkNativeManifest}`, 'dist/openbuff-intelligence']
+      : releaseMembers
     const allowed = new Set([
       ...requiredMembers,
       ...docs,
@@ -367,7 +382,7 @@ async function verifyInstalled(
         receipt.members[file],
         `npm changed SDK member ${file}`,
       )
-    await sdkNativePackageMembers(join(sdkPackage, 'dist'), true)
+    await sdkNativePackageMembers(join(sdkPackage, 'dist'), !hostOnly)
     result.sdkEsmSha256 = receipt.members['dist/index.mjs']
     const bundledRipgrep = members.includes(rgMember('x64-linux'))
     cpSync(
@@ -379,13 +394,19 @@ async function verifyInstalled(
       work,
       consumer,
       bundledRipgrep,
+      requireProductionNative: !hostOnly,
       runNode: sdkNodeInCleanNamespace(work, consumer, realpathSync(node), env),
     })
     // The checked-in harness owns the network namespace. Reuse the existing
     // generated agent bundle; do not rebuild this candidate or shared dist.
     run(
       'bash',
-      ['scripts/run-offline-base2.sh', '--packed-consumer', consumer],
+      [
+        'scripts/run-offline-base2.sh',
+        ...(requirePackedCargoLifecycle ? ['--cargo'] : []),
+        '--packed-consumer',
+        consumer,
+      ],
       repo,
     )
     assert.equal(
@@ -408,6 +429,9 @@ async function verifyInstalled(
       probes: 'passed',
       ...observations,
       lifecycle: 'packed-esm-loopback-passed',
+      cargoLifecycle: requirePackedCargoLifecycle
+        ? 'installed-esm-loopback-passed'
+        : 'not-run',
       ripgrep: bundledRipgrep ? 'passed' : 'skipped-not-in-archive',
     }
     const completed = {
@@ -422,7 +446,7 @@ async function verifyInstalled(
       // This is a separate, one-shot attestation of the exact handoff. Never
       // overwrite an existing install result or update the build receipt.
       writeFileSync(
-        join(retained, sdkInstalledReceipt),
+        join(retained, hostOnly ? 'host-installed-verification.json' : sdkInstalledReceipt),
         JSON.stringify(completed, null, 2) + '\n',
         { mode: 0o400, flag: 'wx' },
       )
@@ -452,12 +476,14 @@ if (import.meta.main) {
       'npm-cache': { type: 'string' },
       'fetch-locked-cache': { type: 'boolean' },
       'require-pinned-node': { type: 'boolean' },
+      'host-only': { type: 'boolean' },
+      'require-packed-cargo-lifecycle': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
   if (values.help) {
     console.log(
-      'Usage: bun --no-env-file --no-install sdk/scripts/verify-installed.ts --candidate-dir <abs-dir> --sha256 <tested-sha256> (--npm-cache <abs-read-only-cache> | --fetch-locked-cache) [--require-pinned-node]',
+      'Usage: bun --no-env-file --no-install sdk/scripts/verify-installed.ts --candidate-dir <abs-dir> --sha256 <tested-sha256> (--npm-cache <abs-read-only-cache> | --fetch-locked-cache) [--require-pinned-node] [--require-packed-cargo-lifecycle] [--host-only]',
     )
     console.log(
       'Linux x64 GNU only. Default cache mode has no network; explicit cache setup fetches only digest-pinned official tarballs. No builds, lifecycle scripts or publishing.',
@@ -474,6 +500,8 @@ if (import.meta.main) {
       values.sha256,
       values['npm-cache'],
       values['require-pinned-node'] === true,
+      values['require-packed-cargo-lifecycle'] === true,
+      values['host-only'] === true,
     )
   }
 }

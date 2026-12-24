@@ -31,6 +31,7 @@ const INLINE_HELPER_NAMES = [
   'validDiagnosticPosition',
   'validDiagnosticRange',
   'boundedDiagnosticText',
+  'validDiagnosticRootIdentity',
   'validDiagnosticPathProvenance',
   'resolveValidationDiagnosticSource',
   'structuredFindingId',
@@ -175,6 +176,7 @@ describe('structured validation diagnostics', () => {
     hasStructuredDiagnostics: true,
     diagnostics,
     validationRoot,
+    validationRootIdentity: { dev: '1', ino: '3' },
     failureText: '- cargo-check failed (exit 101):\nclipped raw output',
   })
 
@@ -189,9 +191,10 @@ describe('structured validation diagnostics', () => {
     for (const hooks of cases) {
       const run = (helpers: GateRepairHelpers) => helpers.collectStructuredValidationFailures(
         hooks,
-        (file, validationRoot, pathProvenance) => helpers.resolveValidationDiagnosticSource({
+        (file, validationRoot, pathProvenance, validationRootIdentity) => helpers.resolveValidationDiagnosticSource({
           file,
           validationRoot,
+          validationRootIdentity,
           pathProvenance,
           observeSourceVersion: () => sourceVersion,
         }),
@@ -207,9 +210,10 @@ describe('structured validation diagnostics', () => {
 
     const resolved = collectStructuredValidationFailures(
       [hook([diagnostic(), diagnostic()])],
-      (file, validationRoot, pathProvenance) => resolveValidationDiagnosticSource({
+      (file, validationRoot, pathProvenance, validationRootIdentity) => resolveValidationDiagnosticSource({
         file,
         validationRoot,
+        validationRootIdentity,
         pathProvenance,
         observeSourceVersion: () => sourceVersion,
       }),
@@ -227,6 +231,55 @@ describe('structured validation diagnostics', () => {
     })
   })
 
+  test('root identity participates in stable finding IDs while project-root hooks remain compatible', () => {
+    for (const helpers of [{ resolveValidationDiagnosticSource, collectStructuredValidationFailures }, loadInlineGateRepairHelpers()]) {
+      const collect = (row: StructuredValidationHookFailure) => helpers.collectStructuredValidationFailures(
+        [row],
+        (file, validationRoot, pathProvenance, validationRootIdentity) => helpers.resolveValidationDiagnosticSource({
+          file, validationRoot, pathProvenance, validationRootIdentity, observeSourceVersion: () => sourceVersion,
+        }),
+      ).findings
+      const original = collect(hook([diagnostic()]))[0]
+      expect(original.validationRootIdentity).toEqual({ dev: '1', ino: '3' })
+      expect(collect({ ...hook([diagnostic()]), validationRootIdentity: { dev: '1', ino: '4' } })[0].id).not.toBe(original.id)
+      expect(collect({ ...hook([diagnostic()]), validationRoot: undefined, validationRootIdentity: undefined })).toHaveLength(1)
+    }
+  })
+
+  test('host Cargo provenance remains project-relative and preserves canonical/serialized parity', () => {
+    for (const helpers of [{ resolveValidationDiagnosticSource, collectStructuredValidationFailures }, loadInlineGateRepairHelpers()]) {
+      const row = hook([{ ...diagnostic(), pathProvenance: { ...provenance, basis: 'host-cargo-json' } }])
+      const result = helpers.collectStructuredValidationFailures([row],
+        (file, validationRoot, pathProvenance, validationRootIdentity) => helpers.resolveValidationDiagnosticSource({
+          file, validationRoot, pathProvenance, validationRootIdentity, observeSourceVersion: () => sourceVersion,
+        }))
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].pathProvenance.basis).toBe('host-cargo-json')
+      expect(result.findings[0].file).toBe('crates/nested/src/lib.rs')
+      expect(result.blockers).toEqual([])
+    }
+  })
+
+  test('missing and malformed nested identities fail closed in canonical and serialized helpers', () => {
+    for (const helpers of [{ resolveValidationDiagnosticSource, collectStructuredValidationFailures }, loadInlineGateRepairHelpers()]) {
+      for (const identity of [undefined, null, [], {}, { dev: 1, ino: '3' }, { dev: '1', ino: '../3' }]) {
+        const result = helpers.collectStructuredValidationFailures(
+          [{ ...hook([diagnostic()]), validationRootIdentity: identity }],
+          (file, validationRoot, pathProvenance, validationRootIdentity) => helpers.resolveValidationDiagnosticSource({
+            file, validationRoot, pathProvenance, validationRootIdentity, observeSourceVersion: () => sourceVersion,
+          }),
+        )
+        expect(result.findings).toEqual([])
+        expect(result.legacyFailures).toEqual([])
+        expect(result.blockers.length).toBeGreaterThan(0)
+        expect(helpers.resolveValidationDiagnosticSource({
+          file: diagnostic().file, validationRoot: 'crates/nested', pathProvenance: provenance,
+          validationRootIdentity: identity, observeSourceVersion: () => sourceVersion,
+        })).toBeUndefined()
+      }
+    }
+  })
+
   test('rejects unsafe origins and unavailable source versions', () => {
     const cases: Array<{ file: unknown; validationRoot?: unknown; marker?: string }> = [
       { file: 'src/lib.rs', validationRoot: '../outside' },
@@ -240,6 +293,7 @@ describe('structured validation diagnostics', () => {
       expect(resolveValidationDiagnosticSource({
         file: item.file,
         validationRoot: item.validationRoot,
+        validationRootIdentity: { dev: '1', ino: '3' },
         pathProvenance: provenance,
         observeSourceVersion: () => item.marker ?? sourceVersion,
       })).toBeUndefined()
@@ -247,6 +301,7 @@ describe('structured validation diagnostics', () => {
     expect(resolveValidationDiagnosticSource({
       file: 'crates/nested/src/lib.rs',
       validationRoot: 'crates/nested',
+      validationRootIdentity: { dev: '1', ino: '3' },
       pathProvenance: provenance,
       observeSourceVersion: () => sourceVersion,
     })).toEqual({

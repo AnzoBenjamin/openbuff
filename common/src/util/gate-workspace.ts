@@ -64,7 +64,18 @@ export type GateChangeDelta =
     }
 
 /** Host-owned runtime capability, never part of a model or restored template input. */
+export type GateVerificationRepair = Readonly<{
+  status: 'verified' | 'refused' | 'blocked'
+  changedFiles: { path: string; postimageSha256: string }[]
+  liveResultId?: string
+  claimBoundary?: 'compile-only' | 'compile-and-test'
+  reason?: string
+}>
+
 export type GateWorkspace = Readonly<{
+  /** Generator sees the opt-in only. Dispatch re-resolves the host function. */
+  verificationRepair?: boolean
+  verifyProject?(request: unknown, signal: AbortSignal): Promise<GateVerificationRepair>
   identity: string
   observe(path: string): GateFileObservation
   matchesCheckout(canonicalRoot: string): boolean
