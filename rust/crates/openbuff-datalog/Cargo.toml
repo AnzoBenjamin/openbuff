@@ -1,0 +1,10 @@
+[package]
+name = "openbuff-datalog"
+version = "0.1.0"
+edition = "2021"
+description = "TV-29 authored stratified Datalog rules and Rust indexed incremental derivation engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
