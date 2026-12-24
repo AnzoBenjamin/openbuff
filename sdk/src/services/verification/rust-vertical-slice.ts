@@ -27,6 +27,7 @@ import {
   type QualifiedCargoRecipePreparationInput,
 } from './cargo-recipe'
 import {
+  createHostProposalDispatchInterceptor,
   createProposalProfileGuard,
   verifyAndMaterializePatchProposal,
   type VerifiedPatchProposal,
@@ -37,6 +38,9 @@ import {
 } from './verification-service'
 
 export type ProposalProfileGuard = ReturnType<typeof createProposalProfileGuard>
+export type HostProposalDispatchInterceptor = ReturnType<
+  typeof createHostProposalDispatchInterceptor
+>
 
 export type RustVerticalSliceProposalRequest = Readonly<{
   basisId: string
@@ -46,6 +50,8 @@ export type RustVerticalSliceProposalRequest = Readonly<{
   baselineDiagnostics: readonly VerificationDiagnostic[]
   /** Host-enforced read-only guard that must gate every proposal-phase tool call. */
   proposalGuard: ProposalProfileGuard
+  /** Host-enforced spawn-roster filter and dispatch-time interceptor for editor delegations. */
+  proposalInterceptor: HostProposalDispatchInterceptor
   baselineResultId: string
   readFile(path: string): Readonly<{ text: string; sha256: string }> | undefined
   readVerificationResult(id: string): readonly VerificationDiagnostic[] | undefined
@@ -99,6 +105,9 @@ export type QualifiedRustVerticalSliceInput = Readonly<{
   /** Stable host-owned key for resuming an interrupted investigation on the same admitted request. */
   investigationKey?: string
   maxCandidates?: number
+  maxDelegations?: number
+  maxTokens?: number
+  maxCostUsd?: number
   maxProposalToolCalls?: number
   maxProposalReadBytes?: number
   wallClockMs?: number
@@ -259,6 +268,8 @@ export async function runQualifiedRustVerticalSlice(
   if (manifest.manifestHash !== basisId) return fail('Baseline changed before proposal generation.')
   const proposalGuard = createProposalProfileGuard({ approvedReadPaths: editablePaths,
     maxToolCalls: input.maxProposalToolCalls ?? 24, maxReadBytes: input.maxProposalReadBytes ?? 2 * 1024 * 1024 })
+  const proposalInterceptor = createHostProposalDispatchInterceptor({ approvedReadPaths: editablePaths,
+    maxToolCalls: input.maxProposalToolCalls ?? 24, maxReadBytes: input.maxProposalReadBytes ?? 2 * 1024 * 1024 })
   const investigationKey = input.investigationKey ?? randomUUID()
   const investigationId = `inv-${createHash('sha256').update(JSON.stringify([scope.worktreeScope, scope.sessionId, investigationKey, basisId])).digest('hex').slice(0, 32)}`
   const stateFilePath = path.join(evidenceDir, 'investigations', `${createHash('sha256').update(investigationId).digest('hex')}.json`)
@@ -279,7 +290,9 @@ export async function runQualifiedRustVerticalSlice(
       protectedOraclePaths: protectedPaths, authorizedPaths: editablePaths,
       baselineFailureSignature: baselineDiagnostics.find(d => d.severity === 'error')?.code,
       objective: { primary: 'pass-required-checks', surfaceTies: true }, assumptions: [recipe.toolchainVersion, 'offline locked Cargo'] },
-    budgets: { maxRounds, maxCandidates, maxDelegations: maxRounds, wallClockMs: investigationWallClockMs,
+    budgets: { maxRounds, maxCandidates, maxDelegations: input.maxDelegations ?? maxRounds, wallClockMs: investigationWallClockMs,
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.maxCostUsd !== undefined ? { maxCostUsd: input.maxCostUsd } : {}),
       maxProcesses: 1 + maxCandidates * (repeats + Number(runtime)), repeatConfirmations: repeats },
     observeCurrentBasisId() {
       try { assertPreparedCargoClosure(recipe, scratchRoot); return basisId } catch { return '' }
@@ -292,7 +305,7 @@ export async function runQualifiedRustVerticalSlice(
         proposalGuard.admitToolCall({ toolName, estimatedReadBytes, requestedPaths }).allowed
       let raw: readonly unknown[]
       try {
-        raw = await generateProposals({ basisId, projectRoot, editablePaths, protectedPaths, proposalGuard,
+        raw = await generateProposals({ basisId, projectRoot, editablePaths, protectedPaths, proposalGuard, proposalInterceptor,
           round: context.round, signal: roundSignal, baselineResultId: baseline.resultId,
           baselineDiagnostics: structuredClone(baselineDiagnostics.slice(0, 64)),
           newDiagnostics: context.newDiagnosticsFromLastRound.slice(0, 64),

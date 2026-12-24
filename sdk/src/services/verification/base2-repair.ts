@@ -8,10 +8,11 @@ import { runQualifiedRustVerticalSlice, type QualifiedRustVerticalSliceInput, ty
 
 /** The host supplies an editor inference port, not an agent with an inherited tool roster. */
 export type VerificationRepairHost = Pick<QualifiedRustVerticalSliceInput,
-  'cargo' | 'publicationHost' | 'reviewLiveResult' | 'evidenceDir' | 'maxCandidates' | 'maxProposalReadBytes' |
-  'maxProposalToolCalls' | 'wallClockMs' | 'maxRounds' | 'requiredTests' | 'verifyRuntimeTests' | 'repeatConfirmations'> & {
+  'cargo' | 'publicationHost' | 'reviewLiveResult' | 'evidenceDir' | 'maxCandidates' | 'maxDelegations' |
+  'maxTokens' | 'maxCostUsd' | 'maxProposalReadBytes' | 'maxProposalToolCalls' | 'wallClockMs' | 'maxRounds' |
+  'requiredTests' | 'verifyRuntimeTests' | 'repeatConfirmations'> & {
   learningEnabled?: boolean
-  propose(request: Omit<RustVerticalSliceProposalRequest, 'proposalGuard' | 'projectRoot' | 'protectedPaths'>): Promise<readonly unknown[]> | readonly unknown[]
+  propose(request: Omit<RustVerticalSliceProposalRequest, 'proposalGuard' | 'proposalInterceptor' | 'projectRoot' | 'protectedPaths'>): Promise<readonly unknown[]> | readonly unknown[]
 }
 
 const requestSchema = z.object({ findings: z.array(z.object({
@@ -66,7 +67,7 @@ export function createVerificationRepair(options: {
         investigationKey, maxRounds: host.maxRounds ?? 4,
         cargo: { ...host.cargo, editablePaths: [...new Set(findings.map(f => f.file.slice(prefix.length)))] },
         learning: host.learningEnabled ? { enabled: true, source: options.source, prefix } : undefined,
-        generateProposals({ proposalGuard: _guard, projectRoot: _root, protectedPaths: _protected, ...packet }) {
+        generateProposals({ proposalGuard: _guard, proposalInterceptor: _interceptor, projectRoot: _root, protectedPaths: _protected, ...packet }) {
           if (!current() || !findings.every(f => packet.baselineDiagnostics.some(d =>
             d.severity === 'error' && d.code === f.code && prefix + d.file === f.file && d.line === f.line))) return []
           return host.propose(Object.freeze(packet))
