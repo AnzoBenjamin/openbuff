@@ -93,6 +93,54 @@ wall-clock **741.584445 ms**, warm **759.005157 ms**, with target peak RSS
 **22,308 KiB** cold and **22,076 KiB** warm and equal output SHA-256. These are bounded example observations,
 not CI timings, speedup claims, or cross-machine performance guarantees.
 
+## Restricted Cargo compiler preparation
+
+The internal host-only `prepareQualifiedCargoRecipe` increment admits one standalone,
+dependency-free root library with a protected existing lockfile and conventional test
+targets. It runs fixed offline/locked metadata and `cargo check --lib --tests` commands
+through the registered executor. Selected Cargo/rustc hashes, host-target sysroot and
+explicit runtime files are observed before and after execution. Only explicitly reviewed
+`src/*.rs` paths are editable; the rest of the captured package is protected.
+
+This is a conservative supported-source subset, not a general Rust parser or read tracer.
+Compile-time include/env/path/assembly/visualizer and experimental-feature selector
+tokens are refused even in strings/comments, including in fully materialized candidates.
+The locally exercised compiler identity does not qualify other releases automatically.
+Pure compiler-output decoding is nonauthoritative. Actual eligible execution and the
+canonical reducer are required for a compiler claim. Test compilation is **not test
+execution**. This increment grants no publication, live-write, full repair-workflow or
+release acceptance authority; it does not seal compiler-child executables or certify
+continuous runtime immutability.
+
+The deny-network seccomp v2 filter adds anonymous Unix sequenced-packet pairs needed by
+Rust's fork/exec error channel, not ordinary Unix sockets or datagram pairs. Deny-filter
+hash mismatch refuses before prepare/entry; old deny artifacts must be rebuilt/reselected.
+The inherit-filter bytes are unchanged. Compiler resource executions additionally select
+ABI2 Landlock `REFER` for their **single private writable scratch directory**, allowing
+intra-tree atomic rename/link. `/tmp`, `/dev`, inputs, runtimes and caches do not acquire
+REFER. Both monitor and SDK require the exact fully enforced report before entry;
+ABI1-only/unsupported/partial enforcement refuses this operation without a fallback.
+
+Startup failure observations remain separate from target execution. The trusted waiter
+can send a bounded, tuple-authenticated failure diagnostic; it cannot establish prepare,
+commit or target entry. When no more specific cause survives, missing-target-wait notices
+retain wrapper exit/signal and startup-phase observations. A wrapper's successful exit
+is never a genuine target wait. Diagnostic delivery is best-effort within the existing
+bounded control flush and cleanup window; missing reports stay unavailable/ineligible,
+without automatic retries. The native integration lane changes only a fixture-owned
+executable to check real checksum refusal, no target entry and confirmed cleanup.
+
+The explicit compiler lane includes both native resource controls and the Cargo
+compiler-positive/adversarial cases. Missing opt-in/tools or skipped cases make the
+selected lane incomplete, never a successful release receipt:
+
+```sh
+cargo build --offline --locked --manifest-path rust/Cargo.toml -p openbuff-native
+OPENBUFF_TEST_QUALIFIED_NATIVE=1 \
+  bun --no-env-file --no-install scripts/verify-integration.ts \
+  --profile qualified-cargo-compiler --json
+```
+
 ## Validation commands
 
 Build the pinned native engine and opt into its host-local Linux fixtures. No

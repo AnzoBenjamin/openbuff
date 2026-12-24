@@ -1,9 +1,9 @@
 # CLI Package Knowledge
 
 
-## Model-free verification discovery
+## Model-free verification discovery and read-only inspection (TV-05b)
 
-- `verify discover` is routed before SDK session/renderer setup and accepts only a path plus a registered operation. It performs no command execution, model request, tool probing, or mutation. The JSON projection excludes manifest text and recipe commands; it reports discovery-only coverage and stable exit classes.
+- `verify discover` and `verify inspect` are routed before SDK session/renderer setup, and `/verify` exposes the same model-free discovery and read-only inspection in the TUI. Neither launches project commands or grants apply authority (`executed: false`, `advisoryOnly: true`). `verify inspect` separates human output from `--json`, enforces worktree/session scope, exposes redacted artifact digests, and uses stable exit codes (`0` satisfied, `1` failed, `2` unavailable/incomplete, `3` refused/ambiguous, `4` invalid, `130` cancelled).
 
 ## Structured verification evidence (TV-21)
 

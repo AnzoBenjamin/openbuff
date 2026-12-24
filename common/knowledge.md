@@ -1,6 +1,26 @@
 # Common Package Knowledge
 
 
+## Portable witness and regression contract (TV-32)
+
+- `common/src/types/verification-witness.ts` defines `PortableWitness`, `WitnessAction`, `WitnessReductionReport`, `WitnessReplayResult`, and `FrozenRegressionTest`, explicitly distinguishing independent oracles from rejected `candidate-output` self-fulfilling oracles and preserving source links back to originating traces.
+
+## Verification support matrix (TV-20a)
+
+- `common/src/util/verification-support-matrix.ts` publishes `VERIFICATION_SUPPORT_MATRIX` (`VERIFICATION_SUPPORT_MATRIX_VERSION = 1`) and `getVerificationSupportRow` containing the 4 language-selection answers, package, owner, platforms, host requirements, effect class, isolation coverage, required predicates, resource budgets, CI invocation, receipt location, exclusions, and rollback command for TV-06, TV-07, TV-08, and TV-08B.
+
+## Repository intelligence and learning bridge (TV-23)
+
+- `common/src/types/verification-learning.ts` defines `VerificationRelationEdge` (with explicit `scratch` vs `live` scopes), `VerificationLearningEpisode`, `VerificationOutboxEntry`, and `VerificationPlanningPacket` (bounded, advisory-only, with explicit `indexed` vs `degraded` mode and abstention reasons).
+
+## Adaptive bounded investigation (TV-22)
+
+- `common/src/types/verification-investigation.ts` defines the versioned `InvestigationSnapshot`, `FrozenInvestigationBasis`, `HypothesisProposal`, `InvestigationAttemptRecord`, `FailureGroup`, `InvestigationSelection`, `InvestigationStopReason`, and canonical `InvestigationTerminalEvent` contracts shared between Base2 and model-free scripted investigations.
+
+## Read-only proposal contract (TV-05b)
+
+- `common/src/types/patch-proposal.ts` defines the versioned `PatchProposal` contract, strict read-only `PROPOSAL_PROFILE_ALLOWED_TOOLS`, `evaluateProposalProfileToolCall` (denying writes, terminal, nested delegation/child escape, implicit execution, tool expansion, and out-of-scope paths), and `validatePatchProposal` (enforcing basis match, authorized/protected path boundaries, non-overlapping edits, and byte/count limits).
+
 ## Verification evidence decisions and qualified execution (TV-01, TV-02 and TV-21)
 
 - Admission preserves deadline-specific refusals while a deferred host decision settles.

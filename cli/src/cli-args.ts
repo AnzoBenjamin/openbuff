@@ -1,6 +1,7 @@
 import { Command, InvalidArgumentError, Option } from 'commander'
 import { VERIFICATION_TARGET_LIST } from '@codebuff/common/util/verification-targets'
 import type { VerifyDiscoverArgs } from './commands/verify-discover-command'
+import type { VerifyInspectArgs } from './commands/verify-command'
 import { parseExtArgs } from './commands/ext-command-args'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
@@ -94,6 +95,7 @@ export type ParsedArgs = {
   }
   /** Operator-selected check; there is no provider or renderer on this path. */
   verifyDiscover?: VerifyDiscoverArgs
+  verifyInspect?: VerifyInspectArgs
   reviewRuntime?: { cwd?: string; command: string; timeoutSeconds: number; expectedSnapshotId?: string }
   /**
    * Populated ONLY when the `dash` subcommand ran (undefined otherwise).
@@ -141,6 +143,7 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.run &&
     !args.reviewRuntime &&
     !args.verifyDiscover &&
+    !args.verifyInspect &&
     !args.replay &&
     !args.dash
   )
@@ -408,10 +411,11 @@ export function parseCliArgs(
 
   if (userArgs[0] === 'verify') {
     const program = new Command().name('openbuff verify')
-      .description('Discover verification targets without executing project commands')
+      .description('Discover verification targets or inspect recorded verification evidence without executing project commands')
       .allowExcessArguments(false)
     if (options.exitOverride) program.exitOverride()
     let verifyDiscover: VerifyDiscoverArgs | undefined
+    let verifyInspect: VerifyInspectArgs | undefined
     program.command('discover')
       .description('Inspect a target’s registered owner and toolchain requirements')
       .argument('<relative-path>')
@@ -424,9 +428,47 @@ export function parseCliArgs(
         if (opts.cwd !== undefined && (!opts.cwd.trim() || opts.cwd.includes('\0'))) program.error('--cwd requires a non-empty project root.')
         verifyDiscover = { targetPath, operation: opts.operation, cwd: opts.cwd, json: opts.json === true }
       })
+    program.command('inspect')
+      .description('Read-only inspection of a recorded verification result and redacted evidence links (launches nothing)')
+      .argument('<result-id>')
+      .requiredOption('--evidence-dir <dir>', 'Directory holding the private verification evidence store')
+      .requiredOption('--worktree-scope <scope>', 'Authorized worktree scope for this result')
+      .requiredOption('--session-id <id>', 'Authorized session ID for this result')
+      .option('--manifest-hash <sha256>', 'Current 64-hex input manifest hash for staleness check')
+      .option('--toolchain-version <version>', 'Current toolchain version for staleness check')
+      .option('--json', 'Print one structured inspection result')
+      .allowExcessArguments(false)
+      .action((resultId: string, opts: {
+        evidenceDir: string
+        worktreeScope: string
+        sessionId: string
+        manifestHash?: string
+        toolchainVersion?: string
+        json?: boolean
+      }) => {
+        if (!resultId.trim() || resultId.includes('\0')) program.error('<result-id> must be non-empty.')
+        if (!opts.evidenceDir.trim() || opts.evidenceDir.includes('\0')) program.error('--evidence-dir requires a non-empty directory.')
+        if (opts.manifestHash !== undefined && !/^[a-f0-9]{64}$/.test(opts.manifestHash)) {
+          program.error('--manifest-hash must be a 64-character lowercase hex SHA-256 digest.')
+        }
+        verifyInspect = {
+          resultId,
+          evidenceDir: opts.evidenceDir,
+          worktreeScope: opts.worktreeScope,
+          sessionId: opts.sessionId,
+          currentManifestHash: opts.manifestHash,
+          currentToolchainVersion: opts.toolchainVersion,
+          json: opts.json === true,
+        }
+      })
     program.parse([argv[0], argv[1], ...userArgs.slice(1)])
-    if (!verifyDiscover) program.error('Expected `verify discover <relative-path> --operation <operation>`.')
-    return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyDiscover }
+    if (verifyDiscover) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyDiscover }
+    }
+    if (verifyInspect) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyInspect }
+    }
+    program.error('Expected `verify discover <relative-path> --operation <operation>` or `verify inspect <result-id> ...`.')
   }
 
   if (userArgs[0] === 'review-runtime') {

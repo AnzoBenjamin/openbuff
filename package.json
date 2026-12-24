@@ -34,6 +34,9 @@
     "check:model-catalog": "bun scripts/generate-model-capability-catalog.ts --check",
     "check-doc-defaults": "bun scripts/check-doc-defaults.ts",
     "check:ci-local": "bun scripts/check-ci-local.ts",
+    "verify:conformance": "bun scripts/verify-conformance.ts",
+    "verify:integration": "bun scripts/verify-integration.ts",
+    "verify:bench": "bun scripts/verify-bench.ts",
     "install:pre-push": "bun scripts/install-pre-push-hook.ts"
   },
   "dependencies": {

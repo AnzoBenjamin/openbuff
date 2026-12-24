@@ -249,6 +249,34 @@ Swift, and Godot. Compiler and linter output is normalized into structured
 diagnostics (`file`, range, severity, code, message, command, source) while the
 original bounded stdout/stderr remains available for recovery.
 
+For changed Rust sources under that opt-in, Cargo ownership is resolved per
+invocation from the nearest observed `Cargo.toml` along each changed path—not
+from a `packages/` directory name or the repository's JavaScript scripts. The
+bounded lookup admits at most 64 changed Rust paths, 32 ancestor levels, 256
+unique directory probes and 16 package roots. It does not recursively discover
+all packages. An unreadable, oversized, aliased or indeterminate nearest
+manifest, missing owner, exhausted budget or unsupported filesystem view makes the
+batch unavailable instead of falling back to a parent check. Discovery's manifest
+reader uses no-follow/nonblocking descriptors, verifies a regular file's captured
+generation and reads at most the admitted bytes, checking cancellation between
+chunks. Bounded physical reads are selected only for the known Node process
+view; custom/decorated or strict project-only views remain unavailable rather
+than being bypassed. Root
+and nested Cargo families run separately when both own changed files.
+
+Before queued work starts, and around execution, inferred package/root and
+manifest identities plus nearer-manifest absence witnesses are rechecked.
+Adapter observations must agree with the physical execution view; discovery is
+not write or execution authority. Only the existing metadata-confirmed,
+single-package compile-only clippy stdout path can supply relative Cargo
+provenance. The strict versioned repair handoff carries the observed validation-root
+directory identity and this narrow provenance basis; those fields are descriptive
+transport, not authority. Base2 still rechecks source/root freshness and derives
+the exact writable paths from its admitted gate scope. Workspace-child ambiguity,
+configured/copied lookalikes, runtime-test output and stderr remain display-only
+for this basis. This hook path is ordinary admitted live validation, not the
+separate qualified candidate sandbox or packaged lifecycle acceptance.
+
 - Automated security/test/doc auxiliary agents have explicit lifecycle handling. Their done flags are written only after successful completion; crashes and blocking security verdicts persist as blockers. Test/doc writers run automatically only when the user request explicitly includes those deliverables, and mixed-package test targets are routed to package-specific commands.
 - Configured file-change hooks and terminal commands default to no local time cap. Explicit `timeoutSeconds`/`timeout_seconds`, captured `terminalTimeoutPolicy` defaults/caps and finite parent/run deadlines still apply. Manual `/bash` has no hidden ten-minute cutoff. Host/config timeout policies are validated and captured before setup, apply at admission and execution, and cannot be replaced by tool input or untrusted include replay. The remaining safeguards include user cancellation, cost/token budgets, spawn-depth limits, and context compaction; observational poll bounds (`check_job`, `check_background_agent`) and network/lock timeouts are unchanged. Gate repair and reviewer/specialist no-verdict retries are unlimited by default (finite caps only via `OPENBUFF_MAX_*` env or `createBase2` options); reviewer crashes retry once, and repeated no-verdict outputs keep re-prompting the reviewer instead of parking. Repeated reviewer crashes require the explicit user phrase `bypass reviewer gate` before finalization can continue.
 - Root-orchestrator mutating/control gate operations such as Git-status observation, file-change hooks, and structural inventory are model-hidden programmatic tools. Their results are injected when needed after edits, so the harness remains active without paying for those schemas on every provider request. The orchestrator must **not** treat basher typechecks or `run_targeted_validation` as gate substitutes — only the runtime-owned hooks→reviewer cycle clears the gate. The read-only `get_change_review_bundle` tool remains model-visible so an orchestrator can refresh a stale reviewer snapshot after compaction. Fresh greetings and simple gratitude prompts take a narrow conversational fast path only when no pending work or reviewer blocker exists.

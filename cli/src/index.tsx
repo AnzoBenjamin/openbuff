@@ -518,6 +518,7 @@ async function main(): Promise<void> {
     ext,
     run,
     verifyDiscover,
+    verifyInspect,
     reviewRuntime,
     replay,
     dash,
@@ -633,6 +634,12 @@ async function main(): Promise<void> {
   if (verifyDiscover) {
     const { runVerifyDiscoverCommand } = await import('./commands/verify-discover-command')
     process.exitCode = await runVerifyDiscoverCommand(verifyDiscover)
+    return
+  }
+
+  if (verifyInspect) {
+    const { runVerifyInspectCommand } = await import('./commands/verify-command')
+    process.exitCode = await runVerifyInspectCommand(verifyInspect)
     return
   }
 

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": "v2",
+  "schemaSha256": "03817b665e918d44fedcc8c2190a984d29976b9a2f9ada91fd67f03075431f8f",
+  "generatedModule": "ts-client/generated/order-client.mjs",
+  "consumers": [
+    {
+      "id": "binding-only-analytics-reader",
+      "discoverableVia": "binding-metadata",
+      "requiresFields": [
+        "orderId",
+        "amountCents",
+        "currency",
+        "sourceRevision"
+      ]
+    }
+  ]
+}

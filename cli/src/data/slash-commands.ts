@@ -81,6 +81,12 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     aliases: ['mem'],
   },
   {
+    id: 'verify',
+    label: 'verify',
+    description:
+      'Discover verification targets or inspect recorded verification evidence (read-only)',
+  },
+  {
     id: 'help',
     label: 'help',
     description: 'Display keyboard shortcuts and the local command directory',

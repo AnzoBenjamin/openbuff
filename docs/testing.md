@@ -231,6 +231,24 @@ recalls the exact archived result after restart. The concurrent control holds
 two editor replies, cancels one owner, and proves the other still validates
 and finishes without carrying the cancelled run's effects.
 The SDK verifier adds the extracted ESM lane with `--require-packed-lifecycle`.
+An additional installed-Cargo control is explicit, not a universal compiler
+prerequisite for the existing lifecycle lane:
+
+```sh
+bash scripts/run-offline-base2.sh --cargo
+# Build/pack/extract locally and exercise the same 24 cases:
+bun --no-env-file --no-install sdk/scripts/verify.ts --require-packed-cargo-lifecycle
+```
+
+The Cargo option requires `cargo` and `cargo-clippy` in the sandbox's system
+PATH and refuses missing tools. It exercises a nested crate's clipped clippy
+failure, exact diagnostic write scope, correlated repair and fresh hooks/review,
+a source-cited no-op with no rerun, and an actual denied root-source write.
+The protected Cargo test executes only after the repair. These are ordinary live
+hooks, not qualified candidate/runtime-test evidence. The extracted lane uses
+existing workspace dependency links and remains separate from clean installed
+consumer and release acceptance. Every selected case must run without skips.
+
 The CLI release lane instead accepts an exact built Linux x64 tarball:
 
 ```sh
