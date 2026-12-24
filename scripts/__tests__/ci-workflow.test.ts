@@ -360,8 +360,8 @@ describe('CI sdk dist build gating', () => {
           "matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'agents' || matrix.package == 'packages/code-map'",
       },
       {
-        name: 'Build SDK dist for CLI integration tests',
-        condition: "matrix.package == 'cli'",
+        name: 'Build SDK dist for CLI and SDK integration tests',
+        condition: "matrix.package == 'cli' || matrix.package == 'sdk'",
       },
     ]
     for (const [position, index] of buildIndexes.entries()) {

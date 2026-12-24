@@ -635,7 +635,7 @@ jobs:
         run: cd sdk && bun run build
 
       - name: Prebuild CLI agents
-        if: matrix.package == 'cli'
+        if: matrix.package == 'cli' || matrix.package == 'sdk'
         run: cd cli && bun run prebuild:agents
 
       - name: Identify required Linux tmux capability on the runner image
