@@ -366,6 +366,28 @@ fn configure_peer(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()
 }
 
 #[cfg(unix)]
+fn acquire_daemon_lock(
+    lock: &std::fs::File,
+    socket: &Path,
+    timeout: Duration,
+) -> Result<bool, String> {
+    use std::os::unix::net::UnixStream;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if lock.try_lock().is_ok() {
+            return Ok(true);
+        }
+        if socket.exists() && UnixStream::connect(socket).is_ok() {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
 fn daemon(directory: PathBuf) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -387,7 +409,7 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())?;
-    if lock.try_lock().is_err() {
+    if !acquire_daemon_lock(&lock, &socket, Duration::from_secs(5))? {
         return Ok(());
     }
     let db = Arc::new(Mutex::new(open(&directory)?));
@@ -489,7 +511,11 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
+    drop(listener);
+    drop(v2_engine);
+    drop(db);
     let _ = std::fs::remove_file(socket);
+    drop(lock);
     Ok(())
 }
 
@@ -711,6 +737,65 @@ mod tests {
         .unwrap();
         assert_eq!(result["results"][0]["path"], "src/hello.ts");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_daemon_lock_waits_for_exiting_holder_and_bails_when_socket_live() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ob-intel-lock-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("service.lock");
+        let socket_path = dir.join("service.sock");
+
+        // Case 1: Exiting daemon unlinked socket but still holds lock briefly while closing SQLite.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(holder);
+        });
+        assert_eq!(
+            acquire_daemon_lock(&contender, &socket_path, Duration::from_secs(2)).unwrap(),
+            true
+        );
+        releaser.join().unwrap();
+
+        // Case 2: Live daemon holds both lock and listening socket; contender exits immediately.
+        let _listener = UnixListener::bind(&socket_path).unwrap();
+        let second_contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            acquire_daemon_lock(&second_contender, &socket_path, Duration::from_secs(2)).unwrap(),
+            false
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        drop(_listener);
+        drop(contender);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
