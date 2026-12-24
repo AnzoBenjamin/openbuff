@@ -78,6 +78,9 @@ pub struct NativePlan {
     pub symlinks: Vec<(String, String)>,
     pub network: String,
     pub landlock: String,
+    /// Exact qualified private scratch requiring intra-tree link/rename (ABI2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_refer: Option<String>,
     #[serde(deserialize_with = "required_option")]
     pub expiry_ns: Option<String>,
     pub deadlines: serde_json::Value,
@@ -192,6 +195,17 @@ impl NativePlan {
                 || self.output_limits.authority != "host-spool"
         }) {
             return Err("invalid qualified sealed executable selection".into());
+        }
+        if let Some(scratch) = &self.scratch_refer {
+            let writable: Vec<_> = self.mounts.iter().filter(|mount| mount.write).collect();
+            if self.sealed_executable_sha256.is_none()
+                || self.landlock == "disabled"
+                || writable.len() != 1
+                || writable[0].destination != *scratch
+                || !absolute_path(scratch)
+            {
+                return Err("scratch REFER requires the single qualified writable mount and Landlock".into());
+            }
         }
         let mut keys = BTreeSet::new();
         for (key, value) in &self.env {

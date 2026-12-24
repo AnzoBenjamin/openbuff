@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 pub const PROTOCOL: &str = "openbuff.exec.v1";
 pub const FRAME_LIMIT: usize = 64 * 1024;
 pub const PLAN_LIMIT: usize = 1024 * 1024;
+pub const MAX_CAUSE_CHARS: usize = 1024;
 const TURN_BYTES: usize = 64 * 1024;
 const QUEUE_LIMIT: usize = 2 * PLAN_LIMIT;
 
@@ -28,6 +29,12 @@ pub struct TargetUsage {
     deny_unknown_fields
 )]
 pub enum PeerOutput {
+    StubFailed {
+        nonce: String,
+        plan_digest: String,
+        artifact_sha256: String,
+        cause: String,
+    },
     StubPrepared {
         nonce: String,
         plan_digest: String,
@@ -84,6 +91,28 @@ pub enum PeerOutput {
         signal: Option<i32>,
         usage: TargetUsage,
     },
+}
+
+/// Build a failure-only report from the tuple saved after prepare verification.
+pub fn stub_failed(
+    nonce: &str,
+    plan_digest: &str,
+    artifact_sha256: &str,
+    cause: &str,
+) -> Option<PeerOutput> {
+    if nonce.is_empty()
+        || nonce.len() > 128
+        || !valid_digest(plan_digest)
+        || !valid_digest(artifact_sha256)
+    {
+        return None;
+    }
+    Some(PeerOutput::StubFailed {
+        nonce: nonce.into(),
+        plan_digest: plan_digest.into(),
+        artifact_sha256: artifact_sha256.into(),
+        cause: cause.chars().take(MAX_CAUSE_CHARS).collect(),
+    })
 }
 
 pub fn monotonic_ns() -> u64 {
@@ -391,6 +420,45 @@ mod tests {
         assert!(channel
             .enqueue(&serde_json::json!({"payload":"x".repeat(FRAME_LIMIT)}))
             .is_err());
+    }
+    #[test]
+    fn stub_failure_is_bounded_and_keeps_the_verified_tuple() {
+        let digest = "a".repeat(64);
+        let sha = "b".repeat(64);
+        let cause = "é".repeat(MAX_CAUSE_CHARS + 1);
+        let failure = stub_failed("nonce", &digest, &sha, &cause).unwrap();
+        let bytes = serde_json::to_vec(&failure).unwrap();
+        let parsed: PeerOutput = strict_json(&bytes).unwrap();
+        let value = serde_json::to_value(parsed).unwrap();
+        assert_eq!(value["type"], "stub-failed");
+        assert_eq!(value["nonce"], "nonce");
+        assert_eq!(value["planDigest"], digest);
+        assert_eq!(value["artifactSha256"], sha);
+        assert_eq!(
+            value["cause"].as_str().unwrap().chars().count(),
+            MAX_CAUSE_CHARS
+        );
+        assert_eq!(value.as_object().unwrap().len(), 5);
+        assert!(stub_failed("", &digest, &sha, "failure").is_none());
+        assert!(stub_failed(&"n".repeat(129), &digest, &sha, "failure").is_none());
+        assert!(stub_failed("nonce", "invalid", &sha, "failure").is_none());
+        assert!(stub_failed("nonce", &digest, "invalid", "failure").is_none());
+    }
+    #[test]
+    fn stub_failure_schema_rejects_missing_repeated_and_extra_fields() {
+        let failure = stub_failed("nonce", &"a".repeat(64), &"b".repeat(64), "failure").unwrap();
+        let value = serde_json::to_value(failure).unwrap();
+        for field in ["type", "nonce", "planDigest", "artifactSha256", "cause"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(strict_json::<PeerOutput>(&serde_json::to_vec(&missing).unwrap()).is_err());
+            let original = serde_json::to_string(&value).unwrap();
+            let repeated = format!("{{\"{field}\":{},{}", value[field], &original[1..]);
+            assert!(strict_json::<PeerOutput>(repeated.as_bytes()).is_err());
+        }
+        let mut extra = value;
+        extra["targetLocalPid"] = serde_json::json!(1);
+        assert!(strict_json::<PeerOutput>(&serde_json::to_vec(&extra).unwrap()).is_err());
     }
     #[test]
     fn expired_hash_budget_is_not_renewed() {

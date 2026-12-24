@@ -37,6 +37,7 @@ import {
   type CandidateClaimDecision,
   type CandidateCompilerRecipe,
 } from './candidate-claim'
+import { assertPreparedCargoClosure, assertPreparedCargoSources, decodePreparedCargoExecution, preparedCargoContext } from './cargo-recipe'
 import {
   captureCandidatePublicationWorkspace,
   createCandidatePublication,
@@ -58,6 +59,27 @@ import {
   type RankedCandidatesResult,
 } from './evidence-and-ranking'
 import {
+  createSqliteVerificationEvidenceStore,
+  type VerificationAccessScope,
+  type VerificationEvidenceStoreOptions,
+} from './sqlite-evidence-store'
+import {
+  compareTwoRevisionResults,
+  runTwoRevisionComparison,
+} from './two-revision-runner'
+import {
+  runVerificationSchedule,
+} from './verification-scheduler'
+import {
+  finalizeInvestigationOutcome,
+  loadInvestigationSnapshot,
+  runBoundedInvestigation,
+} from './investigation-engine'
+import {
+  createVerificationIntelligenceBridge,
+  type IntelligenceLearningBridgeOptions,
+} from './intelligence-learning-bridge'
+import {
   executeQualifiedVerification,
   type IsolationProfileKind,
 } from './qualified-executor'
@@ -73,7 +95,7 @@ const INPUT_LIMITS = Object.freeze({ maxFiles: 4096, maxBytesPerFile: 8 * 1024 *
 const digest = (value: Buffer | string) => createHash('sha256').update(value).digest('hex')
 
 /** Do not read arbitrary checkout paths through the legacy staging helper. */
-function captureCandidateInput(projectRoot: string, declaredInputs: readonly string[], scratchRoot: string, guardSource: boolean): {
+export function captureCandidateInput(projectRoot: string, declaredInputs: readonly string[], scratchRoot: string, guardSource: boolean): {
   manifest: InputManifest
   sourceGuard?: QualifiedSourceGuard
 } {
@@ -135,6 +157,16 @@ export type VerificationServiceOptions = Readonly<{
   compositeAdapters?: Readonly<Record<string, CompositeAdapter>>
   /** Default off. This trusted host must prove the disk closure and ask the operator separately. */
   candidatePublication?: CandidatePublicationHost
+  /**
+   * Default off. Explicit host opt-in to permit guarded TV-03 publication for a
+   * prepared compile-only Cargo recipe; callers must still perform fresh live
+   * validation and independent review after publication.
+   */
+  allowCargoCompilerPublication?: boolean
+  /** Optional TV-04 SQLite evidence store settings (bounded retention, TTL, artifacts, events). */
+  sqliteEvidenceStore?: Omit<VerificationEvidenceStoreOptions, 'storageDir'>
+  /** Optional TV-23 intelligence and learning bridge settings (kept outside indexed inputs). */
+  intelligenceBridge?: Omit<IntelligenceLearningBridgeOptions, 'storageDir'>
 }>
 
 /**
@@ -151,13 +183,42 @@ export function createToolchainVerificationService(
     observeCurrentBasisIds: options.observeCurrentEvidenceBases,
   })
   const evidenceStore = createVerificationEvidenceStore(options.evidenceDir)
+  let sqliteStore: ReturnType<typeof createSqliteVerificationEvidenceStore> | undefined
+  const getSqliteStore = () => {
+    if (!sqliteStore) {
+      sqliteStore = createSqliteVerificationEvidenceStore({
+        storageDir: options.evidenceDir,
+        ...options.sqliteEvidenceStore,
+      })
+    }
+    return sqliteStore
+  }
+  let intelligenceBridge:
+    | ReturnType<typeof createVerificationIntelligenceBridge>
+    | undefined
+  const getIntelligenceBridge = () => {
+    if (!intelligenceBridge) {
+      intelligenceBridge = createVerificationIntelligenceBridge({
+        storageDir: options.evidenceDir,
+        ...options.intelligenceBridge,
+      })
+    }
+    return intelligenceBridge
+  }
   fs.mkdirSync(options.scratchRoot, { recursive: true, mode: 0o700 })
   const scratchRoot = fs.realpathSync(options.scratchRoot)
+  const qualifiedHost = options.qualifiedHost
+  const supportedProfiles = Object.freeze([...options.supportedProfiles])
+  const originalCandidateRecipe = options.candidateCompilerRecipe
+  const cargoContext = originalCandidateRecipe && preparedCargoContext(originalCandidateRecipe)
   const candidateRecipe = options.candidateCompilerRecipe && Object.freeze({
     ...options.candidateCompilerRecipe,
     args: Object.freeze([...options.candidateCompilerRecipe.args]),
     inputs: Object.freeze([...options.candidateCompilerRecipe.inputs]),
     protectedInputs: Object.freeze({ ...options.candidateCompilerRecipe.protectedInputs }),
+    ...(options.candidateCompilerRecipe.supportingToolchain && {
+      supportingToolchain: Object.freeze({ ...options.candidateCompilerRecipe.supportingToolchain }),
+    }),
   })
   const publicationHost = options.candidatePublication && Object.freeze({
     writer: options.candidatePublication.writer,
@@ -178,6 +239,7 @@ export function createToolchainVerificationService(
     args?: readonly string[]
     wasm?: QualifiedWasmSelection
     requiredProfile: IsolationProfileKind
+    signal?: AbortSignal
     candidates: readonly {
       candidateId: string
       patches: readonly CandidatePatchFile[]
@@ -188,12 +250,14 @@ export function createToolchainVerificationService(
         manifestHash: string
         ranking: RankedCandidatesResult
         claimDecisions: Readonly<Record<string, CandidateClaimDecision>>
+        /** Stored observations from this invocation only; failures confer no gate credit. */
+        observations: Readonly<Record<string, VerificationResult>>
         /** Verification ranks a scratch candidate. It grants no live-write authority. */
         applyWinner: (approval: CandidateApplyApproval) => CandidateApplyResult
         /** Separate host-only approval and publication for the exact ranked winner, when supported. */
         publication?: CandidatePublication
       }
-    | { ok: false; reason: string }
+    | { ok: false; reason: string; refused?: boolean }
   > => {
     const candidates: typeof input.candidates = input.candidates
     const planValid = validateVerificationPlan(input.plan)
@@ -231,10 +295,16 @@ export function createToolchainVerificationService(
       })),
     }
     const { plan, declaredInputs, worktreeScope, sessionId } = frozen
-    if (!options.qualifiedHost) return { ok: false, reason: 'Candidate verification requires a registered native host.' }
+    if (!qualifiedHost) return { ok: false, reason: 'Candidate verification requires a registered native host.' }
     if (!candidateRecipe || frozen.requiredProfile !== 'native-sandbox' || frozen.wasm ||
       !admitsCandidateCompilerRecipe({ recipe: candidateRecipe, plan, declaredInputs, executable: frozen.executable, args: frozen.args })) {
       return { ok: false, reason: 'No host-reviewed compiler recipe matches this exact candidate verification plan.' }
+    }
+    if (candidateRecipe.adapterId === 'rust-cargo-compiler' && (!cargoContext || cargoContext.host !== qualifiedHost)) {
+      return { ok: false, reason: 'Cargo compiler verification requires the original prepared recipe and registered host.' }
+    }
+    if (cargoContext && publicationHost && !options.allowCargoCompilerPublication) {
+      return { ok: false, reason: 'Cargo compiler preparation does not authorize live publication.' }
     }
     const adapter = options.registry.get(plan.adapterId)
     if (!adapter || adapter.version !== plan.adapterVersion || adapter.effectClass !== plan.effectClass ||
@@ -258,7 +328,13 @@ export function createToolchainVerificationService(
     let manifest: InputManifest
     let sourceGuard: QualifiedSourceGuard | undefined
     try {
-      ({ manifest, sourceGuard } = captureCandidateInput(plan.projectRoot, declaredInputs, scratchRoot, Boolean(publicationWorkspace)))
+      if (cargoContext && originalCandidateRecipe) {
+        assertPreparedCargoClosure(originalCandidateRecipe, scratchRoot)
+      }
+      ;({ manifest, sourceGuard } = captureCandidateInput(plan.projectRoot, declaredInputs, scratchRoot, Boolean(publicationWorkspace)))
+      if (cargoContext && manifest.manifestHash !== cargoContext.baselineDigest) {
+        return { ok: false, reason: 'Cargo baseline changed while capturing the candidate inputs.' }
+      }
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : 'Candidate input capture failed.' }
     }
@@ -277,6 +353,7 @@ export function createToolchainVerificationService(
 
     const evaluations: CandidateEvaluation[] = []
     const publicationPatches = new Map<string, MaterializedCandidate['patches']>()
+    const observations: Record<string, VerificationResult> = Object.create(null)
     const claimDecisions: Record<string, CandidateClaimDecision> = Object.create(null)
     const rejected: { candidateId: string; reason: string }[] = []
     const stagingRoot = fs.mkdtempSync(path.join(scratchRoot, 'candidates-'))
@@ -284,6 +361,7 @@ export function createToolchainVerificationService(
     let uncertainCleanup = false
     try {
       for (const cand of frozen.candidates) {
+        if (frozen.signal?.aborted) return { ok: false, reason: 'Candidate verification cancelled.' }
         const remaining = Math.floor(plan.budgets.wallClockMs - (performance.now() - startedAt))
         if (remaining < 1) {
           rejected.push({ candidateId: cand.candidateId, reason: 'Verification wall-clock budget exhausted.' })
@@ -307,30 +385,39 @@ export function createToolchainVerificationService(
           bytes: patches.get(file.relativePath)?.bytes ?? file.bytes,
           sha256: patches.get(file.relativePath)?.postimageSha256 ?? file.sha256,
         }))
+        if (cargoContext && originalCandidateRecipe) {
+          try { assertPreparedCargoSources(originalCandidateRecipe, expectedFiles) }
+          catch (error) {
+            rejected.push({ candidateId: cand.candidateId, reason: error instanceof Error ? error.message : 'Unsupported Cargo source profile.' })
+            continue
+          }
+        }
         const expectedInputDigest = digestQualifiedInputFiles(expectedFiles)
         const execRes = await executeQualifiedVerification({
           cwd: scratchDir,
           inputRoot: scratchDir,
           scratchDir: executionRoot,
           includeFiles: declaredInputs,
-          host: options.qualifiedHost,
+          host: qualifiedHost,
           effectClass: plan.effectClass,
           requiredProfile: 'native-sandbox',
-          supportedProfiles: options.supportedProfiles,
+          supportedProfiles,
           executable: candidateRecipe.executable,
           args: candidateRecipe.args,
           toolchainIdentity: { executableDigest: candidateRecipe.executableSha256 },
+          ...(cargoContext ? { cargoResources: cargoContext.resources } : {}),
+          signal: frozen.signal,
           timeoutMs: remaining,
           maxOutputBytes: plan.budgets.maxOutputBytes,
         })
         if (!execRes.cleanupConfirmed) uncertainCleanup = true
-        if (execRes.status === 'refused') return { ok: false, reason: execRes.reason }
+        if (execRes.status === 'refused') return { ok: false, refused: true, reason: execRes.reason }
         if (execRes.status !== 'completed' || !execRes.eligibleForPropertyAnalysis) {
           rejected.push({ candidateId: cand.candidateId, reason: execRes.notice ?? `Execution ${execRes.status} is not eligible for property analysis.` })
           if (uncertainCleanup) return { ok: false, reason: 'Qualified process cleanup could not be confirmed.' }
           continue
         }
-        const decoded = adapter.decodeOutput({
+        const decodingInput = {
           planId: plan.planId,
           projectRoot: plan.projectRoot,
           scope: candidateRecipe.target,
@@ -338,7 +425,13 @@ export function createToolchainVerificationService(
           stdout: execRes.stdout,
           stderr: execRes.stderr,
           exitCode: execRes.exitCode ?? 1,
-        })
+        }
+        const observation = cargoContext && originalCandidateRecipe
+          ? decodePreparedCargoExecution(originalCandidateRecipe, decodingInput, execRes)
+          : adapter.decodeOutput(decodingInput)
+        // Freshness comes from the actual eligible immutable-input execution,
+        // never from the pure Cargo JSON decoder or a supplied result DTO.
+        const decoded = cargoContext ? { ...observation, freshness: 'fresh' as const } : observation
         const decision = reduceCandidateClaim({
           recipe: candidateRecipe,
           plan,
@@ -369,8 +462,10 @@ export function createToolchainVerificationService(
           }),
         }
         const stored = evidenceStore.save({ worktreeScope, sessionId, result })
+        if (stored.ok) observations[cand.candidateId] = result
         if (!decision || !stored.ok) {
-          rejected.push({ candidateId: cand.candidateId, reason: !stored.ok ? stored.reason : 'No canonical passing compiler claim on the exact candidate basis.' })
+          rejected.push({ candidateId: cand.candidateId, reason: !stored.ok ? stored.reason
+            : `No canonical passing compiler claim on the exact candidate basis.${cargoContext && decoded.notice ? ` ${decoded.notice.slice(0, 1024)}` : ''}` })
           continue
         }
         claimDecisions[result.resultId] = decision
@@ -405,6 +500,7 @@ export function createToolchainVerificationService(
       manifestHash: manifest.manifestHash,
       ...(publication && { publication }),
       ranking: Object.freeze({ ...ranking, rejected: Object.freeze([...rejected, ...ranking.rejected]) }),
+      observations: Object.freeze(observations),
       claimDecisions: Object.freeze(claimDecisions),
       applyWinner: () => ({
         ok: false,
@@ -500,6 +596,40 @@ export function createToolchainVerificationService(
       : undefined
   }
 
+  const readArtifactWindow = (input: {
+    artifactId: string
+    scope: VerificationAccessScope
+    offsetBytes?: number
+    maxBytes?: number
+  }) => getSqliteStore().readArtifactWindow(input)
+
+  const readVerificationEvents = (input: {
+    scope: VerificationAccessScope
+    runId: string
+    afterSeq?: number
+    limit?: number
+  }) => getSqliteStore().readEvents(input)
+
+  const previewEvidenceExport = (input: {
+    resultId: string
+    scope: VerificationAccessScope
+    currentManifestHash?: string
+    currentToolchainVersion?: string
+  }) => getSqliteStore().previewExport(input)
+
+  const runEvidenceMaintenance = () => getSqliteStore().runMaintenance()
+
+  const close = () => {
+    if (sqliteStore) {
+      sqliteStore.close()
+      sqliteStore = undefined
+    }
+    if (intelligenceBridge) {
+      intelligenceBridge.close()
+      intelligenceBridge = undefined
+    }
+  }
+
   return {
     verifyCandidates,
     captureRunAdvisory,
@@ -509,6 +639,19 @@ export function createToolchainVerificationService(
     evaluateClaims: evidenceDecisions.evaluate,
     projectClaims: evidenceDecisions.project,
     evidenceJson: evidenceDecisions.json,
+    compareTwoRevisions: runTwoRevisionComparison,
+    compareTwoRevisionResults,
+    runVerificationSchedule,
+    runBoundedInvestigation,
+    finalizeInvestigationOutcome,
+    loadInvestigationSnapshot,
+    readArtifactWindow,
+    readVerificationEvents,
+    previewEvidenceExport,
+    runEvidenceMaintenance,
+    getSqliteEvidenceStore: getSqliteStore,
+    getIntelligenceBridge,
+    close,
   }
 }
 

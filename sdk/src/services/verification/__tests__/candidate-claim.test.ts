@@ -5,6 +5,7 @@ import type { VerificationPlan, VerificationResult } from '@codebuff/common/type
 
 import {
   admitsCandidateCompilerRecipe,
+  candidateCompilerConfigurationDigest,
   createCandidateClaimReducer,
   type CandidateCompilerRecipe,
 } from '../candidate-claim'
@@ -69,6 +70,26 @@ describe('canonical candidate compiler credit', () => {
     expect(first).toMatchObject({ eligibility: 'admissible', propertyVerdict: 'pass', checkedInputDigest: expectedInputDigest })
     expect(first?.decisionId).toMatch(/^decision:/)
     expect(decide(input)?.decisionId).not.toBe(first?.decisionId)
+  })
+
+  test('Cargo compiler credit binds the selected child-runtime generation and both post-run observations', () => {
+    const decide = createCandidateClaimReducer()
+    const runtime = { rustc: '/reviewed/bin/rustc', rustcSha256: sha('rustc'), supportingFilesDigest: sha('sysroot+runtime') }
+    const cargo = { ...runtime, postRunRustcSha256: runtime.rustcSha256, postRunSupportingFilesDigest: runtime.supportingFilesDigest }
+    expect(candidateCompilerConfigurationDigest({ ...recipe, supportingToolchain: runtime, args: ['--features', 'one'] }))
+      .not.toBe(candidateCompilerConfigurationDigest({ ...recipe, supportingToolchain: runtime, args: ['--features', 'two'] }))
+    const selected = { ...input, recipe: { ...recipe, supportingToolchain: runtime },
+      execution: { ...execution, identity: { ...execution.identity, cargo } } }
+    expect(decide(selected)?.propertyVerdict).toBe('pass')
+    expect(decide({ ...selected, execution })).toBeUndefined()
+    for (const changed of [
+      { rustc: '/unselected/rustc' }, { rustcSha256: sha('other compiler') },
+      { postRunRustcSha256: undefined }, { postRunSupportingFilesDigest: undefined },
+      { supportingFilesDigest: sha('other sysroot') }, { postRunSupportingFilesDigest: sha('other sysroot') },
+    ]) {
+      expect(decide({ ...selected, execution: { ...execution,
+        identity: { ...execution.identity, cargo: { ...cargo, ...changed } } } })).toBeUndefined()
+    }
   })
 
   test('a decoded pass is not credit without matching execution and protected inputs', () => {

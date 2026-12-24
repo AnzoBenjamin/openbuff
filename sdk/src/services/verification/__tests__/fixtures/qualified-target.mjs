@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import dgram from 'node:dgram'
 import net from 'node:net'
 import path from 'node:path'
 
@@ -80,6 +81,25 @@ const step = async () => {
       console.log('outside-write-denied')
       process.exitCode = 42
     }
+    return
+  }
+  if (mode === 'network-namespace') {
+    console.log(fs.readlinkSync('/proc/self/ns/net'))
+    return
+  }
+  if (mode === 'udp-network') {
+    const { port } = JSON.parse(process.argv[3])
+    const socket = dgram.createSocket('udp4')
+    const finish = (allowed) => {
+      clearTimeout(timer)
+      socket.close()
+      console.log(allowed ? 'udp-allowed' : 'udp-denied')
+      process.exitCode = allowed ? 0 : 42
+    }
+    const timer = setTimeout(() => finish(false), 1000)
+    socket.once('message', () => finish(true))
+    socket.once('error', () => finish(false))
+    socket.send(Buffer.from('owned-network-canary'), port, '127.0.0.1')
     return
   }
   if (mode === 'network') {

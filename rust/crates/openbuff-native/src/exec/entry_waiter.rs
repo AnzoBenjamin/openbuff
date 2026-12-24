@@ -268,6 +268,7 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
     let mut nonce = String::new();
     let mut digest = String::new();
     let mut sha = String::new();
+    let mut failure_reported = false;
     let mut child: Option<Child> = None;
     let mut stop: Option<u64> = None;
     let mut term = false;
@@ -297,17 +298,22 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
                         artifact_sha256,
                         plan_json,
                     } if plan.is_none() && stop.is_none() => {
-                        if control::sha256(plan_json.as_bytes()) != d {
+                        if n.is_empty()
+                            || n.len() > 128
+                            || !control::valid_digest(&d)
+                            || !control::valid_digest(&artifact_sha256)
+                            || control::sha256(plan_json.as_bytes()) != d
+                        {
                             return Err("waiter plan digest mismatch".into());
-                        }
-                        let p: NativePlan = control::strict_json(plan_json.as_bytes())?;
-                        p.validate(expires)?;
-                        if p.artifact.sha256 != artifact_sha256 {
-                            return Err("waiter artifact mismatch".into());
                         }
                         nonce = n;
                         digest = d;
                         sha = artifact_sha256;
+                        let p: NativePlan = control::strict_json(plan_json.as_bytes())?;
+                        p.validate(expires)?;
+                        if p.artifact.sha256 != sha {
+                            return Err("waiter artifact mismatch".into());
+                        }
                         if p.mode != "full-access" && p.network == "deny" {
                             linux_sandbox::apply_network_filter().map_err(|e| e.to_string())?;
                         }
@@ -396,7 +402,16 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
             }
             Ok(())
         })();
-        if phase.is_err() || channel.eof {
+        if let Err(cause) = phase {
+            if !failure_reported {
+                if let Some(failure) = control::stub_failed(&nonce, &digest, &sha, &cause) {
+                    failure_reported = true;
+                    let _ = channel.enqueue(&failure);
+                }
+            }
+            stop.get_or_insert(now);
+        }
+        if channel.eof {
             stop.get_or_insert(now);
         }
         if channel.write_turn().is_err() {
@@ -487,7 +502,7 @@ pub fn run(socket: &str, expires: Option<u64>, start: u64) -> ! {
             if c.wait_reported && !channel.pending() {
                 process::exit(if channel.write_failed { 125 } else { 0 });
             }
-        } else if stop.is_some() {
+        } else if stop.is_some() && (!channel.pending() || channel.write_failed) {
             process::exit(125);
         }
         if stop.is_some_and(|s| now >= s.saturating_add(1_400_000_000)) {
