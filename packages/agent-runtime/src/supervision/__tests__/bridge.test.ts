@@ -3523,4 +3523,38 @@ describe('telemetry relay (onRequestContextTrimmed + onCacheDebug* across the br
     expect('cacheDebugUsage' in result).toBe(false)
     expect(result.value).toBe('x')
   })
+
+  it('requestOptionalFile strips oversized non-contract handler bag fields before crossing the bridge', async () => {
+    let seenParams: Record<string, unknown> | undefined
+    const bridge = await startBridge({
+      requestOptionalFile: async (params: unknown) => {
+        seenParams = params as Record<string, unknown>
+        return 'file-contents'
+      },
+      trackEvent: async () => null,
+    })
+    try {
+      const deps = buildBridgedChildDeps(bridge.client)
+      const hugeNonContractBag = {
+        filePath: 'web/src/app/api/v1/chat/completions/_post.ts',
+        executionActor: { role: 'subagent', agentId: 'editor-1' },
+        // Simulate tool handlers spreading `{ ...params, filePath }` where
+        // localAgentTemplates + agentState would otherwise exceed the 16 MiB cap.
+        localAgentTemplates: { giant: 'x'.repeat(18 * 1024 * 1024) },
+        agentState: { messageHistory: [{ role: 'user', content: 'y'.repeat(1024) }] },
+      }
+      const content = await withTimeout(
+        deps.requestOptionalFile(hugeNonContractBag as never),
+        CALL_BUDGET_MS,
+        'requestOptionalFile strips oversized handler bag',
+      )
+      expect(content).toBe('file-contents')
+      expect(seenParams).toEqual({
+        filePath: 'web/src/app/api/v1/chat/completions/_post.ts',
+        executionActor: { role: 'subagent', agentId: 'editor-1' },
+      })
+    } finally {
+      await bridge.teardown()
+    }
+  })
 })

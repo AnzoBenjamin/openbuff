@@ -76,7 +76,6 @@ export async function runAgentOnCommit(
       cwd: process.cwd(),
       env: options.env,
       inheritEnv: executionScope !== 'key_free_environment',
-      durationMs: 60 * 60 * 1000,
     })
   return withEvaluationEnvironment(
     executionScope,
@@ -152,162 +151,153 @@ async function runAgentOnCommitWithEnv({
   let cacheRecallEvalResult: CacheRecallEvalResult | undefined
 
   try {
-    execution = deriveEvaluationExecution(
-      execution,
-      'evaluator.run',
-      60 * 60 * 1000,
-    )
+    execution = deriveEvaluationExecution(execution, 'evaluator.run')
     if (executionScope === 'key_free_environment' && externalAgentType)
       throw new Error(
         'Key-free environment mode requires the injected SDK runner; external CLI environment inheritance is unsupported',
       )
-    const timeoutMs = 60 * 60 * 1000 // 60 minutes
-    await runWithTimeoutSignal(
-      async (timeoutSignal) =>
-        withTestRepo(
-          {
-            repoUrl,
-            parentSha: commit.parentSha,
-            initCommand,
-            env,
-            inheritEnv: false,
-            signal: timeoutSignal,
-            execution,
-          },
-          async (repoDir) => {
-            const resolvedFinalCheckCommands =
-              commit.finalCheckCommands ?? finalCheckCommands
-            const baselineCheckOutputs =
-              baselineFinalChecks &&
-              resolvedFinalCheckCommands &&
-              resolvedFinalCheckCommands.length > 0
-                ? await getBaselineFinalCheckOutputs(
-                    JSON.stringify([
-                      repoUrl,
-                      commit.parentSha,
-                      initCommand ?? null,
-                      resolvedFinalCheckCommands,
-                      env ?? {},
-                    ]),
-                    () =>
-                      runBaselineFinalChecks({
-                        commands: resolvedFinalCheckCommands,
-                        repoDir,
-                        env,
-                        signal: timeoutSignal,
-                        executionScope,
-                        execution,
-                        commitId: commit.id,
-                      }),
-                    (error) =>
-                      console.warn(
-                        `[${commit.id}] Baseline final checks unavailable; failures will clamp as before: ${error instanceof Error ? error.message : String(error)}`,
-                      ),
-                  )
-                : undefined
-
-            // Select the appropriate runner
-            let runner: Runner
-            if (externalAgentType === 'claude') {
-              runner = new ClaudeRunner(repoDir, env)
-            } else if (externalAgentType === 'codex') {
-              runner = new CodexRunner(repoDir, env)
-            } else if (externalAgentType === 'opencode') {
-              runner = new OpenCodeRunner(repoDir, env)
-            } else {
-              runner = new CodebuffRunner({
-                cwd: repoDir,
-                env,
-                client,
-                agentId,
-                localAgentDefinitions,
-                printEvents,
-                commitId: commit.id,
-                parentSha: commit.parentSha,
-                artifactSink,
-                inheritEnv: executionScope !== 'key_free_environment',
-                execution,
-              })
-            }
-
-            console.log(
-              `[${commit.id}] Running agent: ${externalAgentType || 'codebuff'}`,
-            )
-
-            const result = await runner.run(commit.prompt, {
-              signal: timeoutSignal,
-            })
-            trace.push(...result.steps)
-            cost = result.totalCostUsd
-            diff = result.diff
-            error = result.error
-            runOutcome = result.runOutcome
-            costEvidence = result.costEvidence ?? { status: 'unknown' }
-
-            if (cacheRecallEval) {
-              cacheRecallEvalResult = evaluateCacheRecall({
-                config: cacheRecallEval,
-                cacheUsage:
-                  result.cachedInputTokens !== undefined &&
-                  result.inputTokens !== undefined
-                    ? computeCacheUsageMetrics({
-                        cachedInputTokens: result.cachedInputTokens,
-                        inputTokens: result.inputTokens,
-                      })
-                    : undefined,
-                finalMessageHistoryText: result.finalMessageHistoryText,
-              })
-            }
-
-            const contextFilePaths = new Set<string>([
-              ...commit.supplementalFiles,
-              ...commit.fileDiffs.map((fd) => fd.path),
-            ])
-            for (const { status, path } of commit.fileDiffs) {
-              if (status === 'added') {
-                contextFilePaths.delete(path)
-              }
-            }
-
-            contextFiles = await readContextFiles(
-              repoDir,
-              commit.parentSha,
-              [...contextFilePaths],
-              timeoutSignal,
-              env,
-              execution,
-            )
-
-            // Run final check commands if specified
-            if (
-              resolvedFinalCheckCommands &&
-              resolvedFinalCheckCommands.length > 0
-            ) {
-              console.log(
-                `[${commit.id}] Running ${resolvedFinalCheckCommands.length} final check commands...`,
-              )
-              finalCheckOutputs = annotateBaselineFailures(
-                await runFinalCheckCommands(
+    const runSignal = execution?.signal
+    await withTestRepo(
+      {
+        repoUrl,
+        parentSha: commit.parentSha,
+        initCommand,
+        env,
+        inheritEnv: false,
+        signal: runSignal,
+        execution,
+      },
+      async (repoDir) => {
+        const resolvedFinalCheckCommands =
+          commit.finalCheckCommands ?? finalCheckCommands
+        const baselineCheckOutputs =
+          baselineFinalChecks &&
+          resolvedFinalCheckCommands &&
+          resolvedFinalCheckCommands.length > 0
+            ? await getBaselineFinalCheckOutputs(
+                JSON.stringify([
+                  repoUrl,
+                  commit.parentSha,
+                  initCommand ?? null,
                   resolvedFinalCheckCommands,
-                  repoDir,
-                  env,
-                  timeoutSignal,
-                  { executionScope, execution },
-                ),
-                baselineCheckOutputs,
+                  env ?? {},
+                ]),
+                () =>
+                  runBaselineFinalChecks({
+                    commands: resolvedFinalCheckCommands,
+                    repoDir,
+                    env,
+                    signal: runSignal,
+                    executionScope,
+                    execution,
+                    commitId: commit.id,
+                  }),
+                (error) =>
+                  console.warn(
+                    `[${commit.id}] Baseline final checks unavailable; failures will clamp as before: ${error instanceof Error ? error.message : String(error)}`,
+                  ),
               )
-            }
+            : undefined
 
-            if (cacheRecallEvalResult) {
-              finalCheckOutputs = [
-                ...(finalCheckOutputs ?? []),
-                cacheRecallEvalToFinalCheckOutput(cacheRecallEvalResult),
-              ]
-            }
-          },
-        ),
-      timeoutMs,
-      `Agent ${agentId} timed out after ${timeoutMs / 1000} seconds`,
+        // Select the appropriate runner
+        let runner: Runner
+        if (externalAgentType === 'claude') {
+          runner = new ClaudeRunner(repoDir, env)
+        } else if (externalAgentType === 'codex') {
+          runner = new CodexRunner(repoDir, env)
+        } else if (externalAgentType === 'opencode') {
+          runner = new OpenCodeRunner(repoDir, env)
+        } else {
+          runner = new CodebuffRunner({
+            cwd: repoDir,
+            env,
+            client,
+            agentId,
+            localAgentDefinitions,
+            printEvents,
+            commitId: commit.id,
+            parentSha: commit.parentSha,
+            artifactSink,
+            inheritEnv: executionScope !== 'key_free_environment',
+            execution,
+          })
+        }
+
+        console.log(
+          `[${commit.id}] Running agent: ${externalAgentType || 'codebuff'}`,
+        )
+
+        const result = await runner.run(commit.prompt, {
+          signal: runSignal,
+        })
+        trace.push(...result.steps)
+        cost = result.totalCostUsd
+        diff = result.diff
+        error = result.error
+        runOutcome = result.runOutcome
+        costEvidence = result.costEvidence ?? { status: 'unknown' }
+
+        if (cacheRecallEval) {
+          cacheRecallEvalResult = evaluateCacheRecall({
+            config: cacheRecallEval,
+            cacheUsage:
+              result.cachedInputTokens !== undefined &&
+              result.inputTokens !== undefined
+                ? computeCacheUsageMetrics({
+                    cachedInputTokens: result.cachedInputTokens,
+                    inputTokens: result.inputTokens,
+                  })
+                : undefined,
+            finalMessageHistoryText: result.finalMessageHistoryText,
+          })
+        }
+
+        const contextFilePaths = new Set<string>([
+          ...commit.supplementalFiles,
+          ...commit.fileDiffs.map((fd) => fd.path),
+        ])
+        for (const { status, path } of commit.fileDiffs) {
+          if (status === 'added') {
+            contextFilePaths.delete(path)
+          }
+        }
+
+        contextFiles = await readContextFiles(
+          repoDir,
+          commit.parentSha,
+          [...contextFilePaths],
+          runSignal,
+          env,
+          execution,
+        )
+
+        // Run final check commands if specified
+        if (
+          resolvedFinalCheckCommands &&
+          resolvedFinalCheckCommands.length > 0
+        ) {
+          console.log(
+            `[${commit.id}] Running ${resolvedFinalCheckCommands.length} final check commands...`,
+          )
+          finalCheckOutputs = annotateBaselineFailures(
+            await runFinalCheckCommands(
+              resolvedFinalCheckCommands,
+              repoDir,
+              env,
+              runSignal,
+              { executionScope, execution },
+            ),
+            baselineCheckOutputs,
+          )
+        }
+
+        if (cacheRecallEvalResult) {
+          finalCheckOutputs = [
+            ...(finalCheckOutputs ?? []),
+            cacheRecallEvalToFinalCheckOutput(cacheRecallEvalResult),
+          ]
+        }
+      },
     )
   } catch (e) {
     error = e instanceof Error ? `${e.message}\n${e.stack}` : String(e)
@@ -512,7 +502,7 @@ async function runFinalCheckCommandsWithEnv(
   } = {},
 ): Promise<FinalCheckOutput[]> {
   const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 4))
-  const defaultTimeoutMs = options.defaultTimeoutMs ?? 10 * 60 * 1000
+  const defaultTimeoutMs = options.defaultTimeoutMs
   const checks = commands.map((entry, index) => {
     const legacy = typeof entry === 'string'
     const spec = typeof entry === 'string' ? undefined : entry
@@ -652,7 +642,7 @@ async function runFinalCheckCommand(
     id: string
     command: string
     dependsOn: string[]
-    timeoutMs: number
+    timeoutMs?: number
     execution?: ExecutionAdapterContext
     preparationError?: unknown
   },
@@ -666,12 +656,15 @@ async function runFinalCheckCommand(
   const cancelFromParent = () => controller.abort(parentSignal?.reason)
   if (parentSignal?.aborted) cancelFromParent()
   else parentSignal?.addEventListener('abort', cancelFromParent, { once: true })
-  const timeout = setTimeout(() => {
-    timedOut = true
-    controller.abort(
-      new Error(`Final check timed out after ${check.timeoutMs}ms`),
-    )
-  }, check.timeoutMs)
+  const timeout =
+    check.timeoutMs !== undefined && check.timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort(
+            new Error(`Final check timed out after ${check.timeoutMs}ms`),
+          )
+        }, check.timeoutMs)
+      : undefined
 
   console.log(`  Running [${check.id}]: ${check.command}`)
   try {
@@ -762,7 +755,7 @@ async function runFinalCheckCommand(
         : {}),
     }
   } finally {
-    clearTimeout(timeout)
+    if (timeout !== undefined) clearTimeout(timeout)
     parentSignal?.removeEventListener('abort', cancelFromParent)
   }
 }

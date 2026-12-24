@@ -2,7 +2,6 @@ import fs from 'fs'
 import path from 'path'
 
 import { getErrorObject } from '@codebuff/common/util/error'
-import { withTimeout } from '@codebuff/common/util/promise'
 
 import { parseProposals, type Proposal } from './proposals'
 import { truncateTrace } from './trace-utils'
@@ -236,25 +235,18 @@ ${error ? `\n## Agent Error\n${error}\n` : ''}
 Task: Analyze what went wrong and what should have been done. For each mistake or gap, provide a lesson with both parts: whatWentWrong and whatShouldHaveBeenDone. Output the lessons array as specified. Additionally, emit structured proposals for any lesson that maps to a safe, mechanical config change (append system-prompt guidance, add/remove tool, set model, set budget). Leave the proposals array empty if no safe proposal exists.`
 
     const agentOutput: string[] = []
-    const controller = new AbortController()
-    const result = await withTimeout(
-      client.run({
-        signal: controller.signal,
-        env: input.env,
-        inheritEnv: input.inheritEnv,
-        agent: 'buffbench-lessons-extractor',
-        prompt: lessonsPrompt,
-        agentDefinitions: [lessonsExtractorAgent, ...localAgentDefinitions],
-        handleEvent: (event) => {
-          if (event.type === 'text') agentOutput.push(event.text)
-          else if (event.type === 'tool_call')
-            agentOutput.push(JSON.stringify(event))
-        },
-      }),
-      20 * 60 * 1000,
-      'Lessons extractor timed out after 20 minutes',
-      { controller },
-    )
+    const result = await client.run({
+      env: input.env,
+      inheritEnv: input.inheritEnv,
+      agent: 'buffbench-lessons-extractor',
+      prompt: lessonsPrompt,
+      agentDefinitions: [lessonsExtractorAgent, ...localAgentDefinitions],
+      handleEvent: (event) => {
+        if (event.type === 'text') agentOutput.push(event.text)
+        else if (event.type === 'tool_call')
+          agentOutput.push(JSON.stringify(event))
+      },
+    })
 
     if (result.output.type !== 'structuredOutput' || !result.output.value) {
       console.warn(

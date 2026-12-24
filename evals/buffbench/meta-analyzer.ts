@@ -2,7 +2,6 @@ import fs from 'fs'
 import path from 'path'
 
 import { getErrorObject } from '@codebuff/common/util/error'
-import { withTimeout } from '@codebuff/common/util/promise'
 
 import type { OpenbuffClient, AgentDefinition } from '@openbuff/sdk'
 
@@ -242,29 +241,22 @@ Analyze these results to identify:
 Focus on patterns across multiple tasks, not individual task details.`
 
     const agentOutput: string[] = []
-    const controller = new AbortController()
-    const analyzerResult = await withTimeout(
-      client.run({
-        signal: controller.signal,
-        env: params.env,
-        inheritEnv: params.inheritEnv,
-        agent: 'buffbench-meta-analyzer',
-        prompt,
-        agentDefinitions: [metaAnalyzerAgent],
-        handleEvent: (event) => {
-          if (event.type === 'text') {
-            agentOutput.push(event.text)
-          } else if (event.type === 'tool_call') {
-            agentOutput.push(JSON.stringify(event, null, 2))
-          } else if (event.type === 'error') {
-            console.warn('[Meta Analyzer] Error event:', event.message)
-          }
-        },
-      }),
-      30 * 60 * 1000,
-      'Meta analyzer agent timed out after 30 minutes',
-      { controller },
-    )
+    const analyzerResult = await client.run({
+      env: params.env,
+      inheritEnv: params.inheritEnv,
+      agent: 'buffbench-meta-analyzer',
+      prompt,
+      agentDefinitions: [metaAnalyzerAgent],
+      handleEvent: (event) => {
+        if (event.type === 'text') {
+          agentOutput.push(event.text)
+        } else if (event.type === 'tool_call') {
+          agentOutput.push(JSON.stringify(event, null, 2))
+        } else if (event.type === 'error') {
+          console.warn('[Meta Analyzer] Error event:', event.message)
+        }
+      },
+    })
 
     const { output } = analyzerResult
 

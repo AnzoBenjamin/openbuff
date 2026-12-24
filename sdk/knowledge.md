@@ -284,3 +284,5 @@
 ## Verification recipes (TV-01)
 
 - Composite adapter execution requires reviewed host composition and observed artifact use; staging and runner output alone never establish consumer use.
+
+- _Knowledge refresh 2026-12-24 (remove hardcoded step & timeout caps): removed hardcoded `maxAgentSteps` caps from `sdk/src/services/workspace-worker-host.ts` (was 24) and `sdk/src/run.ts` (`runScopedAudit`, was 2), removed the hardcoded 120s default/ceiling timeout in `sdk/src/services/scoped-audit.ts` (now only applies a timeout when `options.runTimeoutMs` is explicitly provided), and updated the stale `maxAgentSteps` JSDoc in `sdk/src/client.ts` to document the unlimited (`-1`) default._

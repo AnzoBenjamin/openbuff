@@ -1098,7 +1098,6 @@ export async function runScopedAudit(
     executionProfile: { ...defaultExecutionProfile, policy: 'read-only' },
     projectFiles: {}, knowledgeFiles: {}, userKnowledgeFiles: {},
     agentDefinitions: [], repositoryIntelligence: false, inheritEnv: false,
-    maxAgentSteps: 2,
     logger: client.logger,
   }))
 }

@@ -64,15 +64,13 @@ async function main() {
   let runError: string | undefined
 
   try {
-    // Allow bounded read-only exploration. This runner never awards durable
+    // Allow unbounded read-only exploration. This runner never awards durable
     // coverage to a PLAN invocation, irrespective of model text or headcount.
-    const maxAgentSteps = 60
     const result = await client.run({
       agent: 'base2-plan',
       prompt,
       agentDefinitions: localAgentDefinitions,
       cwd,
-      maxAgentSteps,
       handleEvent: (event) => {
         events.push(event as PrintModeEvent)
         if (event.type === 'error') {
