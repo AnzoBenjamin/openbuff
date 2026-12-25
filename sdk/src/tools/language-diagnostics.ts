@@ -816,10 +816,14 @@ const cargoJsonParser: DiagnosticParser = {
       const targetExecutionRelative = targetSource && origin
         ? projectRelativePath(origin.executionRoot, targetSource)
         : undefined
+      const targetProjectRelative = targetSource && context
+        ? projectRelativePath(context.projectRoot, targetSource)
+        : undefined
       const observedSource = origin?.sources && path.isAbsolute(absolute)
         ? [...origin.sources].find(([observedRelative, observedAbsolute]) =>
           normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute) ||
-          (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)))
+          (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)) ||
+          (!!targetProjectRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetProjectRelative)))
         : undefined
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
@@ -846,7 +850,7 @@ const cargoJsonParser: DiagnosticParser = {
           input,
         )
       if (relative && context && origin &&
-          (origin.sources ? !!observedSource && normalizeObservedPath(observedSource[0]) === normalizeObservedPath(relative)
+          (origin.sources ? !!observedSource
             : !origin.workspaceRoot && safeRelative)) {
         diagnostic.file = relative
         diagnostic.pathProvenance = {
