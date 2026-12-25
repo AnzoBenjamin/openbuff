@@ -798,11 +798,17 @@ const cargoJsonParser: DiagnosticParser = {
       const cargoFile = file.replace(/\\/g, '/')
       const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(cargoFile) &&
         !path.isAbsolute(cargoFile) && cargoFile.split('/').every(part => part && part !== '.' && part !== '..')
-      const absolute = base && safeRelative ? path.join(base, cargoFile) : file
       const normalizeObservedPath = (value: string) => {
         const normalized = path.normalize(value).replace(/\\/g, '/')
         return process.platform === 'win32' ? normalized.toLowerCase() : normalized
       }
+      const targetSource = base && safeRelative
+        ? origin?.targetPaths.find(targetPath => {
+          const targetRelative = projectRelativePath(base, targetPath)
+          return targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizeObservedPath(cargoFile)
+        })
+        : undefined
+      const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
       const observedSource = origin?.sources && path.isAbsolute(absolute)
         ? [...origin.sources].find(([, observedAbsolute]) =>
           normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute))
