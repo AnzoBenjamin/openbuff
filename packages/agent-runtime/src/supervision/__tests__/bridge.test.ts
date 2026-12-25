@@ -28,6 +28,7 @@ import {
   type BridgeMethod,
 } from '../bridge-protocol'
 import {
+  boundBridgedReadFilesResponse,
   buildSupervisedBridgeHandlers,
   MAX_CONCURRENT_BRIDGE_NOTIFIES,
   MAX_CONCURRENT_BRIDGE_STREAMS,
@@ -3715,6 +3716,132 @@ describe('telemetry relay (onRequestContextTrimmed + onCacheDebug* across the br
       ).rejects.toThrow()
       expect(closeReason).toBeInstanceOf(BridgeProtocolError)
       expect((closeReason as Error).message).toContain('exceeds the')
+    } finally {
+      await bridge.teardown()
+    }
+  })
+
+  it('bounds multi-file requestFiles bridge replies under the 16 MiB cap by downgrading overflow items to schema-valid too_large errors without closing the socket', async () => {
+    const nineMiB = 'a'.repeat(9 * 1024 * 1024)
+    const deps = {
+      requestFiles: async () => ({
+        kind: 'read_files_result' as const,
+        version: 1 as const,
+        status: 'ok' as const,
+        summary: {
+          requested: 2,
+          ok: 2,
+          partial: 0,
+          failed: 0,
+          uniquePaths: 2,
+        },
+        results: [
+          {
+            selector: 'file' as const,
+            requestIndex: 0,
+            path: 'big-a.txt',
+            status: 'ok' as const,
+            content: nineMiB,
+            complete: true,
+            template: false,
+          },
+          {
+            selector: 'file' as const,
+            requestIndex: 1,
+            path: 'big-b.txt',
+            status: 'ok' as const,
+            content: nineMiB,
+            complete: true,
+            template: false,
+          },
+        ],
+      }),
+      trackEvent: async () => null,
+      fetch: globalThis.fetch,
+      apiKey: 'test-key',
+    } as unknown as SupervisedBridgeHandlerDeps
+
+    const table = buildSupervisedBridgeHandlers(deps)
+    const bridge = await startBridge(table)
+    try {
+      const childDeps = buildBridgedChildDeps(bridge.client, {
+        bridgeNonce: table.bridgeNonce,
+      })
+      const readResult = await withTimeout(
+        childDeps.requestFiles({ filePaths: ['big-a.txt', 'big-b.txt'] }),
+        CALL_BUDGET_MS,
+        'bounded multi-file requestFiles reply',
+      )
+      expect(readResult.status).toBe('partial')
+      expect(readResult.summary).toEqual({
+        requested: 2,
+        ok: 1,
+        partial: 0,
+        failed: 1,
+        uniquePaths: 2,
+      })
+      expect(readResult.results[0]).toMatchObject({
+        path: 'big-a.txt',
+        status: 'ok',
+      })
+      expect(readResult.results[1]).toMatchObject({
+        path: 'big-b.txt',
+        status: 'error',
+        error: {
+          code: 'too_large',
+          retryable: true,
+          recovery: 'read_smaller_range',
+        },
+      })
+      // Socket stayed healthy after the bounded reply.
+      await withTimeout(
+        bridge.client.call('trackEvent', { type: 'ping' }),
+        CALL_BUDGET_MS,
+        'post-bounded-read socket health',
+      )
+
+      // Direct helper sanity check: validatedAnchors for downgraded items are dropped.
+      const direct = boundBridgedReadFilesResponse(
+        {
+          kind: 'parent_validated_read_files',
+          version: 1,
+          bridgeNonce: 'n1',
+          result: {
+            kind: 'read_files_result',
+            version: 1,
+            status: 'ok',
+            summary: { requested: 2, ok: 2, partial: 0, failed: 0, uniquePaths: 2 },
+            results: [
+              {
+                selector: 'file',
+                requestIndex: 0,
+                path: 'a.txt',
+                status: 'ok',
+                content: 'x'.repeat(2000),
+                complete: true,
+                template: false,
+              },
+              {
+                selector: 'file',
+                requestIndex: 1,
+                path: 'b.txt',
+                status: 'ok',
+                content: 'y'.repeat(2000),
+                complete: true,
+                template: false,
+              },
+            ],
+          },
+          validatedAnchors: [
+            { itemIndex: 0, path: 'a.txt', selector: 'file', anchor: {} as never },
+            { itemIndex: 1, path: 'b.txt', selector: 'file', anchor: {} as never },
+          ],
+        },
+        undefined,
+        3200,
+      )
+      expect(direct.result.status).toBe('partial')
+      expect(direct.validatedAnchors.map((a) => a.itemIndex)).toEqual([0])
     } finally {
       await bridge.teardown()
     }

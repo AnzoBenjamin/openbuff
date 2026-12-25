@@ -62,6 +62,7 @@ import {
 
 import {
   BRIDGE_CLOSE_ID,
+  BRIDGE_MAX_MESSAGE_BYTES,
   BRIDGE_MAX_STREAM_CHUNKS_BYTES,
   BRIDGE_MAX_STREAM_NEXT_REPLY_BYTES,
   BridgeClosedError,
@@ -1759,7 +1760,7 @@ export function buildSupervisedBridgeHandlers(
           }
         })
       }
-      return {
+      const response: ParentValidatedReadFilesResponse = {
         kind: 'parent_validated_read_files',
         version: 1,
         bridgeNonce,
@@ -1767,6 +1768,7 @@ export function buildSupervisedBridgeHandlers(
         result,
         validatedAnchors,
       }
+      return boundBridgedReadFilesResponse(response, logger)
     },
     requestOptionalFile: (params) =>
       deps.requestOptionalFile(
@@ -1923,5 +1925,137 @@ export function buildSupervisedBridgeHandlers(
       }
       activeStreamCancels.clear()
     },
+  }
+}
+
+/**
+ * Ensures a multi-file `requestFiles` bridge reply stays strictly under the
+ * 16 MiB bridge per-message cap ({@link BRIDGE_MAX_MESSAGE_BYTES}).
+ *
+ * `read_files` allows up to 10 MiB per file and 20 MiB aggregate across a
+ * multi-file call, which can exceed the 16 MiB NDJSON frame cap and destroy
+ * the bridge socket. When the serialized reply exceeds `maxBytes` (default
+ * {@link BRIDGE_MAX_STREAM_CHUNKS_BYTES} = 12 MiB, leaving envelope headroom),
+ * items are kept greedily in request order while they fit and overflow items
+ * are downgraded to schema-valid `too_large` error items with
+ * `recovery: 'read_smaller_range'` (and their validated anchors omitted).
+ */
+export function boundBridgedReadFilesResponse(
+  response: ParentValidatedReadFilesResponse,
+  logger?: Logger,
+  maxBytes: number = BRIDGE_MAX_STREAM_CHUNKS_BYTES,
+): ParentValidatedReadFilesResponse {
+  if (!response?.result || !Array.isArray(response.result.results)) {
+    return response
+  }
+  const initialBytes = Buffer.byteLength(JSON.stringify(response), 'utf8')
+  if (initialBytes <= maxBytes) {
+    return response
+  }
+
+  const originalItems = response.result.results
+  const anchorsByIndex = new Map<number, ParentValidatedReadAnchor>()
+  for (const anchor of response.validatedAnchors ?? []) {
+    anchorsByIndex.set(anchor.itemIndex, anchor)
+  }
+
+  const makeTooLargeItem = (
+    item: (typeof originalItems)[number],
+  ): (typeof originalItems)[number] => ({
+    selector: item.selector,
+    requestIndex: item.requestIndex,
+    path: item.path,
+    status: 'error',
+    error: {
+      code: 'too_large',
+      message: `Read result omitted to stay within the ${BRIDGE_MAX_MESSAGE_BYTES}-byte supervised bridge limit; read fewer files per request or a smaller line range.`,
+      retryable: true,
+      recovery: 'read_smaller_range',
+    },
+  })
+
+  const boundedItems = originalItems.map((item) =>
+    item.status === 'error' ? item : makeTooLargeItem(item),
+  )
+  const keptAnchors: ParentValidatedReadAnchor[] = []
+
+  // Measure the base envelope with all non-error items replaced by compact
+  // `too_large` placeholders, then greedily restore items in request order.
+  let runningBytes = Buffer.byteLength(
+    JSON.stringify({
+      ...response,
+      result: {
+        ...response.result,
+        results: boundedItems,
+      },
+      validatedAnchors: [],
+    }),
+    'utf8',
+  )
+
+  let downgradedCount = 0
+  for (let i = 0; i < originalItems.length; i++) {
+    const item = originalItems[i]!
+    if (item.status === 'error') continue
+    const placeholder = boundedItems[i]!
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8')
+    const placeholderBytes = Buffer.byteLength(
+      JSON.stringify(placeholder),
+      'utf8',
+    )
+    const anchor = anchorsByIndex.get(i)
+    const anchorBytes = anchor
+      ? Buffer.byteLength(JSON.stringify(anchor), 'utf8') + 1
+      : 0
+    const delta = itemBytes - placeholderBytes + anchorBytes
+    if (runningBytes + delta <= maxBytes) {
+      boundedItems[i] = item
+      if (anchor) keptAnchors.push(anchor)
+      runningBytes += delta
+    } else {
+      downgradedCount++
+    }
+  }
+
+  const requested = boundedItems.length
+  const ok = boundedItems.filter((item) => item.status === 'ok').length
+  const partial = boundedItems.filter((item) => item.status === 'partial').length
+  const failed = boundedItems.filter((item) => item.status === 'error').length
+  const uniquePaths = new Set(boundedItems.map((item) => item.path)).size
+  const status: 'ok' | 'partial' | 'error' =
+    failed === requested && failed > 0
+      ? 'error'
+      : failed > 0 || partial > 0
+        ? 'partial'
+        : 'ok'
+
+  if (downgradedCount > 0) {
+    logger?.warn(
+      {
+        initialBytes,
+        boundedBytes: runningBytes,
+        maxBytes,
+        requested,
+        downgradedCount,
+      },
+      'Bounded oversized multi-file requestFiles bridge reply to stay under the bridge frame cap',
+    )
+  }
+
+  return {
+    ...response,
+    result: {
+      ...response.result,
+      status,
+      summary: {
+        requested,
+        ok,
+        partial,
+        failed,
+        uniquePaths,
+      },
+      results: boundedItems,
+    },
+    validatedAnchors: keptAnchors,
   }
 }

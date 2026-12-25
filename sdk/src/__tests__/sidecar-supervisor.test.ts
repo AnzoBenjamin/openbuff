@@ -210,6 +210,11 @@ reader.on('line', (line) => {
     respond({ jsonrpc: '2.0', id: message.id, result: 'pong' })
     return
   }
+  if (message.method === 'large-reply') {
+    const sizeBytes = Number(message.params?.sizeBytes ?? 2 * 1024 * 1024)
+    respond({ jsonrpc: '2.0', id: message.id, result: 'z'.repeat(sizeBytes) })
+    return
+  }
 })
 `
 
@@ -865,15 +870,50 @@ describe('SidecarSupervisor', () => {
   )
 
   test('caps the stdout reassembly buffer on a newline-free flood and keeps serving', async () => {
-    const supervisor = makeSupervisor({ protocolVersion: '1.0.0' })
+    const supervisor = makeSupervisor({
+      protocolVersion: '1.0.0',
+      maxStdoutBufferBytes: 1_048_576,
+    })
     await supervisor.start()
 
-    // 3MiB of newline-free garbage is several times the 1MiB reassembly cap:
+    // 3MiB of newline-free garbage is several times the 1MiB configured cap:
     // the bounded buffer must discard the overflow (drop counter >= 1)
     // instead of accumulating it without bound, resync on the terminating
     // newline, and keep serving newline-delimited messages.
     expect(await supervisor.request('garbage')).toBe('pong')
     expect(supervisor.stdoutBufferDrops).toBeGreaterThanOrEqual(1)
+    expect(await supervisor.request('ping')).toBe('pong')
+    expect(supervisor.state).toBe('running')
+  })
+
+  test('accepts >1MiB valid JSON-RPC responses under the default 16MiB stdout buffer cap', async () => {
+    const supervisor = makeSupervisor({ protocolVersion: '1.0.0' })
+    await supervisor.start()
+
+    const payload = (await supervisor.request('large-reply', {
+      sizeBytes: 2 * 1024 * 1024,
+    })) as string
+    expect(payload.length).toBe(2 * 1024 * 1024)
+    expect(supervisor.stdoutBufferDrops).toBe(0)
+    expect(await supervisor.request('ping')).toBe('pong')
+  })
+
+  test('rejects an oversized JSON-RPC response immediately instead of hanging until timeout and keeps serving', async () => {
+    const supervisor = makeSupervisor({
+      protocolVersion: '1.0.0',
+      maxStdoutBufferBytes: 64 * 1024,
+      requestTimeoutMs: 5_000,
+    })
+    await supervisor.start()
+
+    const startedAt = Date.now()
+    await expect(
+      supervisor.request('large-reply', { sizeBytes: 256 * 1024 }),
+    ).rejects.toThrow(/exceeded the .* line buffer limit/)
+    // Must fail fast (well below the 5s requestTimeoutMs).
+    expect(Date.now() - startedAt).toBeLessThan(2_000)
+    expect(supervisor.stdoutBufferDrops).toBeGreaterThanOrEqual(1)
+    // Subsequent requests still succeed after discarding the remainder of the oversized line.
     expect(await supervisor.request('ping')).toBe('pong')
     expect(supervisor.state).toBe('running')
   })

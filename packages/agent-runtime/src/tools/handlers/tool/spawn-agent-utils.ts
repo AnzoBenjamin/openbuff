@@ -4069,6 +4069,17 @@ async function runSupervisedSubagent(params: {
     supervisedTemplate = bound.templates[agentTemplate.id] as AgentTemplate
     params.fileContext.mcpSessionReference = bound.sessionReference
   }
+  const {
+    scopedLocalAgentTemplates,
+    scopedFileContext,
+  } = scopeTemplatesForSupervisedSpawn({
+    rootTemplate: supervisedTemplate,
+    localAgentTemplates: {
+      ...params.localAgentTemplates,
+      [agentTemplate.id]: supervisedTemplate,
+    },
+    fileContext: params.fileContext,
+  })
   const request: SupervisedSpawnRequest = {
     processSupervision: params.processSupervision,
     ...(params.detached ? { detached: true } : {}),
@@ -4102,14 +4113,11 @@ async function runSupervisedSubagent(params: {
         : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     },
-    fileContext: params.fileContext,
+    fileContext: scopedFileContext,
     localAgentTemplates:
       // The JSON request file is a transport boundary: schemas/handleSteps
       // must cross in round-trip-safe form (child re-coerces/materializes).
-      serializeAgentTemplatesForTransport({
-        ...params.localAgentTemplates,
-        [agentTemplate.id]: supervisedTemplate,
-      }),
+      serializeAgentTemplatesForTransport(scopedLocalAgentTemplates),
     userId: params.userId,
     clientSessionId: params.clientSessionId,
     userInputId: params.userInputId,
@@ -4756,4 +4764,139 @@ export function createCombinedAbortSignal(
     b.removeEventListener('abort', onAbortB)
   }
   return signal
+}
+
+function extractBareAgentId(ref: string): string {
+  const afterSlash = ref.includes('/') ? ref.slice(ref.lastIndexOf('/') + 1) : ref
+  const atIdx = afterSlash.indexOf('@')
+  return atIdx === -1 ? afterSlash : afterSlash.slice(0, atIdx)
+}
+
+/**
+ * Computes the minimal reachable template subset for a supervised child spawn
+ * (the child's own template, the transitive closure of its `spawnableAgents`,
+ * and `context-pruner` if present in the catalog) and filters both
+ * `localAgentTemplates` and `fileContext.agentTemplates` to that subset.
+ *
+ * Leaf supervised children (editor, basher, reviewers) have no `spawnableAgents`,
+ * so scoping avoids serializing ~20+ MiB of unrelated repo templates into the
+ * spawn request file and avoids re-coercing dozens of unused Zod schemas on
+ * every spawn.
+ */
+export function scopeTemplatesForSupervisedSpawn(params: {
+  rootTemplate: AgentTemplate
+  localAgentTemplates: Record<string, AgentTemplate>
+  fileContext: ProjectFileContext
+}): {
+  scopedLocalAgentTemplates: Record<string, AgentTemplate>
+  scopedFileContext: ProjectFileContext
+} {
+  const { rootTemplate, localAgentTemplates, fileContext } = params
+  const byExact = new Map<string, Array<[string, AgentTemplate]>>()
+  const byBare = new Map<string, Array<[string, AgentTemplate]>>()
+
+  const addIndex = (
+    map: Map<string, Array<[string, AgentTemplate]>>,
+    k: string,
+    entry: [string, AgentTemplate],
+  ) => {
+    let list = map.get(k)
+    if (!list) {
+      list = []
+      map.set(k, list)
+    }
+    list.push(entry)
+  }
+
+  for (const entry of Object.entries(localAgentTemplates)) {
+    const [key, tpl] = entry
+    addIndex(byExact, key, entry)
+    addIndex(byExact, tpl.id, entry)
+    addIndex(byBare, extractBareAgentId(key), entry)
+    addIndex(byBare, extractBareAgentId(tpl.id), entry)
+  }
+
+  const includedKeys = new Set<string>()
+  const includedIds = new Set<string>()
+  const visitedTemplates = new Set<AgentTemplate>()
+  const queue: AgentTemplate[] = []
+
+  const enqueueEntry = (key: string, tpl: AgentTemplate) => {
+    includedKeys.add(key)
+    includedIds.add(tpl.id)
+    includedIds.add(extractBareAgentId(key))
+    includedIds.add(extractBareAgentId(tpl.id))
+    if (!visitedTemplates.has(tpl)) {
+      visitedTemplates.add(tpl)
+      queue.push(tpl)
+    }
+  }
+
+  const enqueueRef = (ref: string) => {
+    const exactMatches = byExact.get(ref)
+    if (exactMatches) {
+      for (const [k, tpl] of exactMatches) enqueueEntry(k, tpl)
+    }
+    const bare = extractBareAgentId(ref)
+    includedIds.add(ref)
+    includedIds.add(bare)
+    const bareMatches = byBare.get(bare)
+    if (bareMatches) {
+      for (const [k, tpl] of bareMatches) enqueueEntry(k, tpl)
+    }
+  }
+
+  enqueueEntry(rootTemplate.id, rootTemplate)
+  enqueueRef('context-pruner')
+
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const ref of current.spawnableAgents ?? []) {
+      enqueueRef(ref)
+    }
+  }
+
+  const scopedLocalAgentTemplates: Record<string, AgentTemplate> = {
+    [rootTemplate.id]: rootTemplate,
+  }
+  for (const key of includedKeys) {
+    const tpl = localAgentTemplates[key]
+    if (tpl) {
+      scopedLocalAgentTemplates[key] = tpl
+    }
+  }
+
+  let scopedFileContext = fileContext
+  if (
+    fileContext &&
+    fileContext.agentTemplates &&
+    typeof fileContext.agentTemplates === 'object'
+  ) {
+    const filteredRaw: typeof fileContext.agentTemplates = {}
+    for (const [key, raw] of Object.entries(fileContext.agentTemplates)) {
+      const rawId =
+        raw && typeof raw === 'object' && 'id' in raw && typeof raw.id === 'string'
+          ? raw.id
+          : undefined
+      if (
+        includedKeys.has(key) ||
+        includedIds.has(key) ||
+        includedIds.has(extractBareAgentId(key)) ||
+        (rawId !== undefined &&
+          (includedIds.has(rawId) ||
+            includedIds.has(extractBareAgentId(rawId))))
+      ) {
+        filteredRaw[key] = raw
+      }
+    }
+    scopedFileContext = {
+      ...fileContext,
+      agentTemplates: filteredRaw,
+    }
+  }
+
+  return {
+    scopedLocalAgentTemplates,
+    scopedFileContext,
+  }
 }

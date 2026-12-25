@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import { convertJsonSchemaToZod } from 'zod-from-json-schema'
 
 import {
+  boundChildReceiptEnvelopeForStdout,
   buildChildAgentState,
   buildChildOnResponseChunk,
   buildSupervisedSuccessReceipt,
@@ -34,8 +35,12 @@ import {
   runSupervisedChildEntry,
   SESSION_EVIDENCE_RECEIPT_MAX_ENTRIES,
 } from '../child-entry'
+import { SETTLE_STDOUT_CAP_BYTES } from '../process-supervisor'
 import { buildDefaultSpawnSupervised } from '../supervised-spawn'
-import { buildRuntimeAgentReceipt } from '../../tools/handlers/tool/spawn-agent-utils'
+import {
+  buildRuntimeAgentReceipt,
+  scopeTemplatesForSupervisedSpawn,
+} from '../../tools/handlers/tool/spawn-agent-utils'
 import {
   createSessionEvidenceLog,
   recordSessionEvidence,
@@ -1114,4 +1119,132 @@ describe('child-entry process contract (P2-T8)', () => {
       expect(receipt.agentId).toBe('child-entry-agent-1')
     },
   )
+
+  it('boundChildReceiptEnvelopeForStdout trims oversized receipts to stay under SETTLE_STDOUT_CAP_BYTES while remaining agentReceiptSchema-valid', () => {
+    const oversizedOutput = 'x'.repeat(SETTLE_STDOUT_CAP_BYTES + 256 * 1024)
+    const receipt: AgentReceipt = agentReceiptSchema.parse({
+      schemaVersion: 1,
+      receiptId: 'rcpt-big-1',
+      taskId: 'task-big-1',
+      role: 'editor',
+      agentId: 'agent-big-1',
+      status: 'completed',
+      changedFiles: [
+        {
+          path: 'src/app.ts',
+          afterHash: 'sha256:abc',
+        },
+      ],
+      requirementsAddressed: ['req-1'],
+      acceptanceCriteriaAddressed: [],
+      findingsAddressed: [],
+      evidence: [],
+      assumptions: [],
+      unresolved: [],
+      requestedValidation: [],
+      artifacts: [],
+      errors: [],
+      output: oversizedOutput,
+    })
+
+    const boundedLine = boundChildReceiptEnvelopeForStdout(receipt)
+    expect(boundedLine.endsWith('\n')).toBe(true)
+    expect(Buffer.byteLength(boundedLine, 'utf8')).toBeLessThanOrEqual(
+      SETTLE_STDOUT_CAP_BYTES,
+    )
+    const parsed = agentReceiptSchema.safeParse(JSON.parse(boundedLine))
+    expect(parsed.success).toBe(true)
+    if (parsed.success) {
+      expect(parsed.data.status).toBe('completed')
+      expect(parsed.data.agentId).toBe('agent-big-1')
+      expect(parsed.data.changedFiles).toHaveLength(1)
+      expect(parsed.data.truncated?.omittedItems).toBeGreaterThanOrEqual(1)
+      expect(parsed.data.output).toMatchObject({
+        truncated: true,
+        reason: 'receipt_stdout_cap_exceeded',
+      })
+    }
+  })
+
+  it('scopeTemplatesForSupervisedSpawn scopes localAgentTemplates and fileContext.agentTemplates to the transitive spawnableAgents closure', () => {
+    const mkTpl = (id: string, spawnableAgents: string[] = []) =>
+      ({
+        id,
+        displayName: id,
+        model: 'test/model',
+        toolNames: [],
+        spawnableAgents,
+        systemPrompt: 'sys',
+        instructionsPrompt: 'inst',
+        stepPrompt: 'step',
+        includeMessageHistory: false,
+        inheritParentSystemPrompt: false,
+        outputMode: 'last_message',
+      }) as never
+
+    const leaf = mkTpl('editor')
+    const helper = mkTpl('helper')
+    const mid = mkTpl('planner', ['codebuff/helper@0.0.1'])
+    const root = mkTpl('orchestrator', ['planner'])
+    const pruner = mkTpl('context-pruner')
+    const unrelated = mkTpl('unrelated-heavy-agent')
+
+    const catalog = {
+      editor: leaf,
+      helper,
+      planner: mid,
+      orchestrator: root,
+      'context-pruner': pruner,
+      'unrelated-heavy-agent': unrelated,
+    }
+    const fileContext = {
+      projectRoot: '/tmp/repo',
+      cwd: '/tmp/repo',
+      fileTree: [],
+      fileTokenScores: {},
+      knowledgeFiles: {},
+      userKnowledgeFiles: {},
+      agentTemplates: {
+        editor: { id: 'editor' },
+        helper: { id: 'helper' },
+        planner: { id: 'planner' },
+        orchestrator: { id: 'orchestrator' },
+        'context-pruner': { id: 'context-pruner' },
+        'unrelated-heavy-agent': { id: 'unrelated-heavy-agent' },
+      },
+      customToolDefinitions: {},
+      shellConfigFiles: {},
+      systemInfo: { platform: 'linux', shell: 'bash', nodeVersion: '22', arch: 'x64' },
+    } as never
+
+    // Leaf spawn: only editor + context-pruner survive.
+    const leafScoped = scopeTemplatesForSupervisedSpawn({
+      rootTemplate: leaf,
+      localAgentTemplates: catalog,
+      fileContext,
+    })
+    expect(Object.keys(leafScoped.scopedLocalAgentTemplates).sort()).toEqual([
+      'context-pruner',
+      'editor',
+    ])
+    expect(
+      Object.keys(leafScoped.scopedFileContext.agentTemplates).sort(),
+    ).toEqual(['context-pruner', 'editor'])
+
+    // Transitive orchestrator spawn: orchestrator -> planner -> helper (+ context-pruner), dropping editor & unrelated.
+    const orchScoped = scopeTemplatesForSupervisedSpawn({
+      rootTemplate: root,
+      localAgentTemplates: catalog,
+      fileContext,
+    })
+    expect(Object.keys(orchScoped.scopedLocalAgentTemplates).sort()).toEqual([
+      'context-pruner',
+      'helper',
+      'orchestrator',
+      'planner',
+    ])
+    expect(
+      Object.keys(orchScoped.scopedFileContext.agentTemplates).sort(),
+    ).toEqual(['context-pruner', 'helper', 'orchestrator', 'planner'])
+  })
 })
