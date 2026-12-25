@@ -802,10 +802,15 @@ const cargoJsonParser: DiagnosticParser = {
         const normalized = path.normalize(value).replace(/\\/g, '/')
         return process.platform === 'win32' ? normalized.toLowerCase() : normalized
       }
+      const sameObservedPath = (left: string, right: string) =>
+        normalizeObservedPath(left) === normalizeObservedPath(right)
       const targetSource = base && safeRelative
         ? origin?.targetPaths.find(targetPath => {
           const targetRelative = projectRelativePath(base, targetPath)
-          return targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizeObservedPath(cargoFile)
+          const normalizedTarget = normalizeObservedPath(targetPath)
+          const normalizedFile = normalizeObservedPath(cargoFile)
+          return (targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizedFile) ||
+            normalizedTarget.endsWith(`/${normalizedFile}`)
         })
         : undefined
       const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
@@ -815,8 +820,10 @@ const cargoJsonParser: DiagnosticParser = {
         : undefined
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
-        parsed.package_id === origin.packageId && parsed.manifest_path === origin.manifestPath && target &&
-        origin.targetPaths.includes(stringAt(target, 'src_path') ?? '') &&
+        parsed.package_id === origin.packageId && typeof parsed.manifest_path === 'string' &&
+        sameObservedPath(parsed.manifest_path, origin.manifestPath) && target &&
+        typeof stringAt(target, 'src_path') === 'string' &&
+        origin.targetPaths.some(targetPath => sameObservedPath(targetPath, stringAt(target, 'src_path')!)) &&
         path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute) &&
         projectRelativePath(context.projectRoot, absolute)
         ? observedSource ? observedSource[0].replace(/\\/g, '/') : projectRelativePath(context.projectRoot, absolute) : undefined
