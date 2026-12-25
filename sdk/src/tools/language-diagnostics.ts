@@ -826,15 +826,15 @@ const cargoJsonParser: DiagnosticParser = {
           (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)) ||
           (!!targetProjectRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetProjectRelative)))
         : undefined
-      const singletonObservedSource = !exactObservedSource && targetSource && observedEntries.length === 1
+      const observedByName = !exactObservedSource && targetSource
         ? (() => {
-          const candidate = observedEntries[0]!
           const targetName = path.basename(normalizeObservedPath(targetSource))
-          const observedName = path.basename(normalizeObservedPath(candidate[1]))
-          return targetName === observedName ? candidate : undefined
+          const candidates = observedEntries.filter(([, observedAbsolute]) =>
+            path.basename(normalizeObservedPath(observedAbsolute)) === targetName)
+          return candidates.length === 1 ? candidates[0] : undefined
         })()
         : undefined
-      const observedSource = exactObservedSource ?? singletonObservedSource
+      const observedSource = exactObservedSource ?? observedByName
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
         parsed.package_id === origin.packageId && typeof parsed.manifest_path === 'string' &&
