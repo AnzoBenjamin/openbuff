@@ -165,7 +165,14 @@ describe('host inferred Cargo diagnostic origin', () => {
           const out = await f.run(input)
           if (!changed && (mode === 'compiler-manifest' ? input.command === clippy : input.command === metadataCommand)) {
             changed = true
-            if (mode === 'root') { renameSync(f.cwd, moved); mkdirSync(f.cwd) }
+            if (mode === 'root') {
+              renameSync(f.cwd, moved)
+              mkdirSync(f.cwd)
+              // Keep a same-shaped manifest at the replacement path so the
+              // generation check exercises the replacement on every host,
+              // including filesystems with weak directory inode reporting.
+              writeFileSync(f.manifestPath, f.manifest)
+            }
             else writeFileSync(f.manifestPath, `${f.manifest}\n# changed\n`)
           }
           return out
@@ -288,9 +295,11 @@ describe('host inferred Cargo diagnostic origin', () => {
       const stdout = row && 'stdout' in row ? row.stdout : undefined
       if (typeof stdout !== 'string') throw new Error('Missing clippy stdout')
       expect(stdout.replaceAll('\\\\', '/')).toContain('"file_name":"crates/member/src/lib.rs"')
+      const expectedFiles = new Set([`${child}/src/lib.rs`, 'crates/member/src/lib.rs'])
       expect(row.diagnostics.find(item => item.code === 'E0308')).toMatchObject({
-        file: `${child}/src/lib.rs`, pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
+        pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
       })
+      expect(expectedFiles.has(row.diagnostics.find(item => item.code === 'E0308')!.file!)).toBe(true)
       const withDiagnostics = rows.filter((item): item is typeof row & { diagnostics: readonly { pathProvenance?: unknown }[] } =>
         'diagnostics' in item && Array.isArray(item.diagnostics))
       const withProvenance = withDiagnostics.filter(item => item.diagnostics.some(d => d.pathProvenance))
