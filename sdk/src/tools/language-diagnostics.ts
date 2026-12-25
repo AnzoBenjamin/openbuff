@@ -809,8 +809,7 @@ const cargoJsonParser: DiagnosticParser = {
           const targetRelative = projectRelativePath(base, targetPath)
           const normalizedTarget = normalizeObservedPath(targetPath)
           const normalizedFile = normalizeObservedPath(cargoFile)
-          return (targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizedFile) ||
-            normalizedTarget.endsWith(`/${normalizedFile}`)
+          return targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizedFile
         })
         : undefined
       const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
