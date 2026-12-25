@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 
 import { afterAll, describe, expect, test } from 'bun:test'
 
@@ -9694,6 +9694,9 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
 describe('base2 structured validation diagnostic handoff', () => {
   const validationRoot = 'crates/nested'
   const selectedFile = `${validationRoot}/src/lib.rs`
+  const terminalShell = process.platform === 'win32'
+    ? { executable: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c'] }
+    : { executable: '/bin/bash', args: ['-c'] }
 
   const cargoDiagnostic = (overrides: Record<string, unknown> = {}) => ({
     file: selectedFile,
@@ -9848,7 +9851,7 @@ describe('base2 structured validation diagnostic handoff', () => {
       projectRoot: fixture.root,
       environment: {
         CARGO_NET_OFFLINE: 'true',
-        ...(cargoBinDir ? { PATH: `${cargoBinDir}:/usr/bin:/bin` } : {}),
+        ...(cargoBinDir ? { PATH: [cargoBinDir, process.env.PATH ?? ''].filter(Boolean).join(delimiter) } : {}),
         ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
         ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
       },
@@ -9863,7 +9866,7 @@ describe('base2 structured validation diagnostic handoff', () => {
       const raw = await runFileChangeHooks({
         cwd: fixture.root, files: [targetFile], fileSystem, executionContext: host.context,
         capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
-        terminalShell: { executable: '/bin/bash', args: ['-c'] },
+        terminalShell,
         getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
       })
       const serialized = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(raw)))

@@ -15,6 +15,10 @@ const metadataCommand = 'cargo metadata --no-deps --offline --format-version 1'
 const clippy = 'cargo clippy --all-targets --all-features --message-format=json -- -D warnings'
 type Run = NonNullable<Parameters<typeof runFileChangeHooks>[0]['runCommand']>
 
+const terminalShell = process.platform === 'win32'
+  ? { executable: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c'] }
+  : { executable: '/bin/bash', args: ['-c'] }
+
 function fixture(signal?: AbortSignal) {
   const cwd = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'cargo-origin-')))
   const manifest = '[package]\nname="origin_fixture"\nversion="0.1.0"\nedition="2021"\n'
@@ -29,7 +33,7 @@ function fixture(signal?: AbortSignal) {
     signal,
     environment: {
       CARGO_NET_OFFLINE: 'true',
-      ...(cargoBinDir ? { PATH: `${cargoBinDir}:/usr/bin:/bin` } : {}),
+      ...(cargoBinDir ? { PATH: [cargoBinDir, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter) } : {}),
       ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
       ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
     },
@@ -61,14 +65,14 @@ function fixture(signal?: AbortSignal) {
       capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: options.configured ?? [] },
       ...(options.hooks ? { hooks: options.hooks } : {}),
       ...(options.native ? {} : { runCommand: options.runCommand ?? run }),
-      terminalShell: { executable: '/bin/bash', args: ['-c'] },
+      terminalShell,
       getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
     })
     return runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(out)))[0]!.value as any[]
   }
   const execute = (command: string) => runTerminalCommand({
     command, process_type: 'SYNC', cwd, projectRoot: cwd, executionContext: host.context,
-    terminalShell: { executable: '/bin/bash', args: ['-c'] },
+    terminalShell,
     getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
   })
   return { cwd, manifest, manifestPath, target, metadata, message, calls, receipt, run, invoke, execute,
@@ -271,7 +275,7 @@ describe('host inferred Cargo diagnostic origin', () => {
       const output = await runFileChangeHooks({
         cwd: f.cwd, files: [`${child}/src/lib.rs`], fileSystem: createNodeFileSystem(),
         executionContext: f.callsContext, capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
-        terminalShell: { executable: '/bin/bash', args: ['-c'] },
+        terminalShell,
         getTerminalLaunchMetadata: f.launchMetadata,
       })
       const rows = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(output)))[0].value
