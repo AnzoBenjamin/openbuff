@@ -821,7 +821,14 @@ const cargoJsonParser: DiagnosticParser = {
           input,
         )
       if (relative && context && origin &&
-          (origin.sources ? origin.sources.get(relative) === absolute : !origin.workspaceRoot && safeRelative)) {
+          (origin.sources ? [...origin.sources].some(([observedRelative, observedAbsolute]) => {
+            const normalizeObservedPath = (value: string) => {
+              const normalized = path.normalize(value).replace(/\\/g, '/')
+              return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+            }
+            return normalizeObservedPath(observedRelative) === normalizeObservedPath(relative) &&
+              normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute)
+          }) : !origin.workspaceRoot && safeRelative)) {
         diagnostic.file = relative
         diagnostic.pathProvenance = {
           version: 1, basis: 'host-cargo-json', sourceRoot: '',
