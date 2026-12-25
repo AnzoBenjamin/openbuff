@@ -814,8 +814,9 @@ const cargoJsonParser: DiagnosticParser = {
         : undefined
       const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
       const observedSource = origin?.sources && path.isAbsolute(absolute)
-        ? [...origin.sources].find(([, observedAbsolute]) =>
-          normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute))
+        ? [...origin.sources].find(([observedRelative, observedAbsolute]) =>
+          normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute) ||
+          (!!targetSource && normalizeObservedPath(observedRelative).endsWith(`/${normalizeObservedPath(cargoFile)}`)))
         : undefined
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
