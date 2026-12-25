@@ -4,12 +4,13 @@ import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-pa
 
 import { getToolOutputValues } from '../utils/tool-result-normalizer'
 
+import type { VerificationResult } from '@codebuff/common/types/toolchain-verification'
 import type { WorkspaceExtensionDiagnostic } from './workspace-extensions'
 import type { LanguageDiagnostic } from '../editor/editor-language-actions'
 import type { ChatMessage, ContentBlock, ToolContentBlock } from '../types/chat'
 
 export type WorkspaceProblemSeverity = 'error' | 'warning' | 'info' | 'hint' | 'unknown'
-export type WorkspaceProblemSource = 'editor' | 'agent' | 'task' | 'extension'
+export type WorkspaceProblemSource = 'editor' | 'agent' | 'task' | 'extension' | 'verification'
 export type WorkspaceProblemLocation = Readonly<{ path: string; line: number }>
 export type WorkspaceProblem = Readonly<{
   message: string; severity: WorkspaceProblemSeverity
@@ -77,6 +78,7 @@ export class WorkspaceProblems {
   private readonly editors = new Map<string, EditorEvidence>()
   private readonly tasks = new Map<string, WorkspaceProblemBatch>()
   private readonly extensions = new Map<string, WorkspaceProblemBatch>()
+  private readonly verifications = new Map<string, WorkspaceProblemBatch>()
   private agents = new Map<string, WorkspaceProblemBatch>()
   private readonly listeners = new Set<() => void>()
   private discarded = false
@@ -91,7 +93,7 @@ export class WorkspaceProblems {
 
   private update() {
     const batches = [...[...this.editors.values()].flatMap(entry => entry.batch ? [entry.batch] : []),
-      ...this.agents.values(), ...this.tasks.values(), ...this.extensions.values()]
+      ...this.agents.values(), ...this.tasks.values(), ...this.extensions.values(), ...this.verifications.values()]
     const limited = this.discarded || this.agentLimited || batches.some(batch => batch.limited)
     if (limited === this.snapshot.limited && batches.length === this.snapshot.batches.length &&
         batches.every((batch, i) => batch === this.snapshot.batches[i])) return
@@ -110,6 +112,103 @@ export class WorkspaceProblems {
     }
     this.extensions.set(id, createBatch({ id: 'extension:' + id, source: 'extension', receipt: id,
       freshness: 'captured', limited: items.length > MAX_ITEMS }, rows))
+    this.update()
+  }
+
+  /**
+   * TV-05c read-only projection of a VerificationResult into WorkspaceProblems.
+   * Preserves freshness/stale/revoked/dismissed states and enforces workspace path
+   * containment. Never launches checks or grants apply/write authority.
+   */
+  observeVerificationResult(input: {
+    result: VerificationResult
+    currentManifestHash?: string
+    revoked?: boolean
+    dismissed?: boolean
+  }): void {
+    const { result, currentManifestHash, revoked, dismissed } = input
+    const id = `verification:${result.resultId}`
+    if (dismissed) {
+      if (this.verifications.delete(id)) this.update()
+      return
+    }
+    const manifestMatches =
+      currentManifestHash === undefined ||
+      currentManifestHash === result.inputManifestHash
+    const isFreshLive =
+      !revoked && result.freshness === 'fresh' && manifestMatches
+    const freshness: WorkspaceProblemBatch['freshness'] = isFreshLive
+      ? 'live'
+      : revoked || result.freshness === 'stale' || !manifestMatches
+        ? 'stale'
+        : 'captured'
+
+    const rows: WorkspaceProblem[] = []
+    let limited = false
+    if (result.payload.kind === 'diagnostics') {
+      limited = result.payload.truncated || result.payload.items.length > MAX_ITEMS
+      for (const item of result.payload.items.slice(0, MAX_ITEMS)) {
+        const file = item.file ? workspacePath(this.root, item.file, this.root) : undefined
+        if (item.file && !file) continue
+        rows.push({
+          path: file,
+          line: file && positive(item.line) ? item.line : undefined,
+          column: file && positive(item.column) ? item.column : undefined,
+          message: label(item.message) ?? 'Verification diagnostic',
+          severity: severity(item.severity),
+          code: label(item.code, 128),
+          producer: label(result.adapterId, 128),
+        })
+      }
+    } else if (result.payload.kind === 'executed-cases') {
+      if (result.payload.failedCases > 0 || result.payload.skippedCases > 0) {
+        const parts: string[] = []
+        if (result.payload.failedCases > 0) parts.push(`${result.payload.failedCases} failed`)
+        if (result.payload.skippedCases > 0) parts.push(`${result.payload.skippedCases} skipped`)
+        const caseSuffix = result.payload.caseIds?.length
+          ? ` (${result.payload.caseIds.slice(0, 5).join(', ')})`
+          : ''
+        rows.push({
+          message:
+            label(
+              `Verification cases: ${parts.join(', ')} of ${result.payload.executedCases}/${result.payload.requiredCases}${caseSuffix}`,
+            ) ?? 'Verification executed cases did not pass',
+          severity: result.payload.failedCases > 0 ? 'error' : 'warning',
+          producer: label(result.adapterId, 128),
+        })
+      }
+    } else if (result.payload.kind === 'compatibility') {
+      limited = result.payload.breakingChanges.length > MAX_ITEMS
+      for (const change of result.payload.breakingChanges.slice(0, MAX_ITEMS)) {
+        const consumer = change.consumer ? ` [${change.consumer}]` : ''
+        rows.push({
+          message:
+            label(`${change.symbol}${consumer}: ${change.reason}`) ??
+            'Breaking compatibility change',
+          severity: 'error',
+          producer: label(result.adapterId, 128),
+        })
+      }
+    }
+
+    if (!this.verifications.has(id) && this.verifications.size >= 32) {
+      this.verifications.delete(this.verifications.keys().next().value!)
+      this.discarded = true
+    }
+    this.verifications.set(
+      id,
+      createBatch(
+        {
+          id,
+          source: 'verification',
+          receipt: result.resultId,
+          revision: token(result.inputManifestHash.slice(0, 12)),
+          freshness,
+          limited,
+        },
+        rows,
+      ),
+    )
     this.update()
   }
 

@@ -1,4 +1,8 @@
 import { describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import {
   VERIFICATION_WITNESS_SCHEMA_VERSION,
@@ -164,4 +168,77 @@ describe('TV-32 portable witness reduction and frozen regression certification',
     expect(filtered.ok).toBe(false)
     if (!filtered.ok) expect(filtered.code).toBe('TEST_FILTERED_OUT')
   })
+
+  test('executes real emitted SUT regression through bun test across red -> green -> red lifecycle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv32-real-sut-'))
+    try {
+      const witness = makeBaseWitness({
+        witnessId: 'w-sut-1',
+        actions: Object.freeze([
+          Object.freeze({ stepIndex: 0, op: 'insert', args: Object.freeze({ text: 'abc' }) }),
+          Object.freeze({ stepIndex: 1, op: 'delete', args: Object.freeze({ count: 2 }), dependsOnSteps: Object.freeze([0]) }),
+          Object.freeze({ stepIndex: 2, op: 'undo', args: Object.freeze({}), dependsOnSteps: Object.freeze([1]) }),
+        ]),
+      })
+      const testPath = path.join(dir, 'undo-regression.test.ts')
+      const sutPath = path.join(dir, 'sut-harness.ts')
+      const frozen = renderWitnessRegressionTest({
+        witness,
+        language: 'typescript',
+        testFilePath: testPath,
+        harnessImport: './sut-harness',
+      })
+      expect(frozen.testContent).toContain('await replayWitnessActions(initialState, actions)')
+      fs.writeFileSync(testPath, frozen.testContent, 'utf8')
+
+      const makeSut = (buggyUndo: boolean) => `
+export function replayWitnessActions(initialState: { text: string }, actions: Array<{ op: string; args: Record<string, unknown> }>) {
+  let text = initialState.text
+  const history: string[] = []
+  for (const a of actions) {
+    if (a.op === 'insert') {
+      history.push(text)
+      text += String(a.args.text ?? '')
+    } else if (a.op === 'delete') {
+      history.push(text)
+      const count = Number(a.args.count ?? 0)
+      text = text.slice(0, Math.max(0, text.length - count))
+    } else if (a.op === 'undo') {
+      if (!${buggyUndo ? 'true' : 'false'}) {
+        text = history.pop() ?? text
+      }
+    }
+  }
+  return text === 'abc' ? { ok: true } : { ok: false, observed: text }
+}
+`
+      const runRealTest = async (buggyUndo: boolean, testName: string) => {
+        fs.writeFileSync(sutPath, makeSut(buggyUndo), 'utf8')
+        const proc = spawnSync(process.execPath, ['test', testPath, '--test-name-pattern', testName], {
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 15_000,
+        })
+        const combined = `${proc.stdout ?? ''}\n${proc.stderr ?? ''}`
+        const executedNames = combined.includes(testName) ? [testName] : []
+        return { executedNames, passed: proc.status === 0 }
+      }
+
+      const certified = await certifyFrozenRegressionLifecycle({
+        regression: frozen,
+        observedTestFileContent: fs.readFileSync(testPath, 'utf8'),
+        runNamedTestOnBaseline: (name) => runRealTest(true, name),
+        runNamedTestOnRepair: (name) => runRealTest(false, name),
+        runNamedTestOnFaultReintroduced: (name) => runRealTest(true, name),
+      })
+      expect(certified.ok).toBe(true)
+      if (certified.ok) {
+        expect(certified.certified.baselineRedVerified).toBe(true)
+        expect(certified.certified.repairGreenVerified).toBe(true)
+        expect(certified.certified.faultReintroductionRedVerified).toBe(true)
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
 })

@@ -26,10 +26,10 @@
 - Admission preserves deadline-specific refusals while a deferred host decision settles.
 
 - Current claim decisions use host-observed receipt and basis freshness.
-=======
+
 ## Structured validation handoffs (TV-05a)
 
-- `common/src/types/agent-handoff.ts` carries bounded compiler/search driver identities, observed physical root provenance and versioned diagnostic snapshots. The identity of the configured hook command is hashed. These identifiers identify evidence and ownership; they do not grant edit, execution or task-completion authority.
+- `common/src/types/agent-handoff.ts` carries bounded compiler/search driver identities, observed physical root provenance (including Windows canonicalized Cargo origins), and versioned diagnostic snapshots. The identity of the configured hook command is hashed. These identifiers identify evidence and ownership; they do not grant edit, execution or task-completion authority.
 - The reconstructable Base2 repair function must treat canonical structured-validation helpers as parity fixtures. Missing targets, missing usable evidence, incomplete/no claims and no-op proposals remain unresolved rather than minting fix or completion claims.
 - Synchronize every starter-agent tool mirror after a diagnostic handoff schema change. Those generated types describe only the handoff evidence; current editor ownership and kernel mutation admission remain separate checks.
 

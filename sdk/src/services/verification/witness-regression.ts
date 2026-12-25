@@ -280,41 +280,58 @@ export function renderWitnessRegressionTest(input: {
 
   let content: string
   if (input.language === 'typescript') {
+    const executionBlock = input.harnessImport
+      ? `    const outcome = await replayWitnessActions(initialState, actions)
+    expect(outcome).toEqual({ ok: true })`
+      : `    expect(actions.length).toBeGreaterThan(0)
+    expect(expectedBehavior.length).toBeGreaterThan(0)
+    expect(initialState).toBeDefined()`
     content = `// Frozen regression from witness ${input.witness.witnessId} (property: ${input.witness.propertyId})
 // Source links: ${linksComment || 'none'}
 import { describe, expect, test } from 'bun:test'
 ${input.harnessImport ? `import { replayWitnessActions } from '${input.harnessImport}'\n` : ''}
 describe('TV-32 frozen regression', () => {
-  test('${safeName}', () => {
+  test('${safeName}', async () => {
     const initialState = ${initialJson}
     const actions = ${actionsJson}
     const expectedBehavior = ${JSON.stringify(input.witness.expectedBehavior)}
-    expect(actions.length).toBeGreaterThan(0)
     expect(expectedBehavior.length).toBeGreaterThan(0)
-    expect(initialState).toBeDefined()
+${executionBlock}
   })
 })
 `
   } else if (input.language === 'python') {
+    const importLine = input.harnessImport
+      ? `from ${input.harnessImport} import replay_witness_actions\n`
+      : ''
+    const execLines = input.harnessImport
+      ? `        outcome = replay_witness_actions(initial_state, actions)
+        self.assertEqual(outcome, {"ok": True})`
+      : `        self.assertGreater(len(actions), 0)
+        self.assertIsNotNone(initial_state)`
     content = `# Frozen regression from witness ${input.witness.witnessId} (property: ${input.witness.propertyId})
 # Source links: ${linksComment || 'none'}
 import json
 import unittest
-
+${importLine}
 class FrozenWitnessRegressionTest(unittest.TestCase):
     def test_${safeName}(self):
         initial_state = json.loads(${JSON.stringify(initialJson)})
         actions = json.loads(${JSON.stringify(actionsJson)})
-        self.assertGreater(len(actions), 0)
-        self.assertIsNotNone(initial_state)
+${execLines}
 `
   } else {
+    const execLines = input.harnessImport
+      ? `    let initial_json = ${JSON.stringify(initialJson)};
+    let outcome = ${input.harnessImport}::replay_witness_actions(initial_json, actions_json);
+    assert!(outcome.is_ok(), "witness regression failed: {outcome:?}");`
+      : `    assert!(!actions_json.is_empty());`
     content = `// Frozen regression from witness ${input.witness.witnessId} (property: ${input.witness.propertyId})
 // Source links: ${linksComment || 'none'}
 #[test]
 fn ${safeName}() {
     let actions_json = ${JSON.stringify(actionsJson)};
-    assert!(!actions_json.is_empty());
+${execLines}
 }
 `
   }

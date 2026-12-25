@@ -33,10 +33,20 @@ function rowIdentity(row: WorkspaceProblem) {
   return id
 }
 const severities = ['all', 'error', 'warning', 'info', 'hint', 'unknown'] as const
-const sources = ['all', 'editor', 'agent', 'task', 'extension'] as const
+const sources = ['all', 'editor', 'agent', 'task', 'extension', 'verification'] as const
 const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1)
-const freshness = (batch: WorkspaceProblemBatch) => batch.freshness === 'live' ? 'Live editor buffer' :
-  batch.freshness === 'stale' ? 'Stale editor evidence' : 'Captured (not live)'
+const freshness = (batch: WorkspaceProblemBatch) =>
+  batch.source === 'verification'
+    ? batch.freshness === 'live'
+      ? 'Fresh verification receipt'
+      : batch.freshness === 'stale'
+        ? 'Stale/revoked verification'
+        : 'Captured verification'
+    : batch.freshness === 'live'
+      ? 'Live editor buffer'
+      : batch.freshness === 'stale'
+        ? 'Stale editor evidence'
+        : 'Captured (not live)'
 const location = (row: WorkspaceProblem) => row.path ? `${row.path}${row.line === undefined ? '' : `:${row.line}${row.column === undefined ? '' : `:${row.column}`}`}` : 'No source location'
 const version = (batch: WorkspaceProblemBatch) => batch.revision ?? 'not reported'
 const selectedItem = (rows: readonly Item[], id?: number) => rows.find(item => item.id === id)

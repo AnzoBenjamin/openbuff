@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test'
 import path from 'node:path'
 
+import {
+  TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
+  type VerificationResult,
+} from '@codebuff/common/types/toolchain-verification'
+
 import { languageDiagnostics } from '../../editor/editor-language-actions'
 import { WorkspaceProblems, isWorkspaceProblemLocation } from '../workspace-problems'
 
@@ -138,4 +143,58 @@ test('bounded captures never silently present the retained diagnostic prefix as 
   expect(count).toBeGreaterThan(0)
   expect(count).toBeLessThan(300)
   expect(problems.getSnapshot().batches[0]!.limited).toBe(true)
+})
+
+test('TV-05c observeVerificationResult projects diagnostics with freshness, stale/revoked/dismissed handling, and path containment', () => {
+  const problems = new WorkspaceProblems(root)
+  const manifestHash = 'a'.repeat(64)
+  const makeVerResult = (overrides?: Partial<VerificationResult>): VerificationResult => ({
+    schemaVersion: TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
+    resultId: 'ver-res-1',
+    planId: 'plan-1',
+    adapterId: 'rust-cargo',
+    adapterVersion: '1.0.0',
+    toolchainVersion: 'rustc 1.99.1',
+    projectRoot: root,
+    scope: 'src',
+    inputManifestHash: manifestHash,
+    outcome: 'fail',
+    freshness: 'fresh',
+    claimKind: 'check',
+    parserComplete: true,
+    payload: {
+      kind: 'diagnostics',
+      truncated: false,
+      items: [
+        { file: 'src/lib.rs', line: 12, column: 5, severity: 'error', code: 'E0382', message: 'borrow of moved value' },
+        { file: '../escape.rs', line: 1, column: 1, severity: 'error', code: 'E0001', message: 'escaped path must be dropped' },
+      ],
+    },
+    evidenceRefs: [],
+    ...overrides,
+  })
+
+  // 1. Fresh matching manifest projects as live and drops escaped paths
+  problems.observeVerificationResult({ result: makeVerResult(), currentManifestHash: manifestHash })
+  let batch = problems.getSnapshot().batches.find((b) => b.source === 'verification')
+  expect(batch).toBeDefined()
+  expect(batch!.freshness).toBe('live')
+  expect(batch!.diagnostics).toHaveLength(1)
+  expect(batch!.diagnostics[0]).toMatchObject({ path: 'src/lib.rs', line: 12, code: 'E0382', producer: 'rust-cargo' })
+  // Verification batches never grant editor-buffer jump authority
+  expect(problems.editorLocation(batch!, batch!.diagnostics[0]!)).toBeUndefined()
+
+  // 2. Manifest drift marks the batch stale
+  problems.observeVerificationResult({ result: makeVerResult(), currentManifestHash: 'b'.repeat(64) })
+  batch = problems.getSnapshot().batches.find((b) => b.source === 'verification')
+  expect(batch!.freshness).toBe('stale')
+
+  // 3. Revoked receipt marks the batch stale even when manifest matches
+  problems.observeVerificationResult({ result: makeVerResult(), currentManifestHash: manifestHash, revoked: true })
+  batch = problems.getSnapshot().batches.find((b) => b.source === 'verification')
+  expect(batch!.freshness).toBe('stale')
+
+  // 4. Dismissing removes the batch cleanly
+  problems.observeVerificationResult({ result: makeVerResult(), dismissed: true })
+  expect(problems.getSnapshot().batches.find((b) => b.source === 'verification')).toBeUndefined()
 })

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -7,7 +8,13 @@ import {
   TOOLCHAIN_VERIFICATION_SCHEMA_VERSION,
   type VerificationResult,
 } from '@codebuff/common/types/toolchain-verification'
-import { createSqliteVerificationEvidenceStore } from '@openbuff/sdk'
+import {
+  createSqliteVerificationEvidenceStore,
+  createToolchainVerificationService,
+} from '@openbuff/sdk'
+
+import { createVerificationAdapterRegistry } from '../../../../sdk/src/services/verification/adapter-registry'
+import { createRustBorrowRepairAdapter } from '../../../../sdk/src/services/verification/pilots/rust-borrow-pilot'
 
 import { parseCliArgs, isRendererCommand } from '../../cli-args'
 import {
@@ -378,4 +385,114 @@ describe('TV-05b openbuff verify inspect CLI and /verify TUI command', () => {
     })
     expect(tuiInv.content).toContain('Verification investigate: satisfied')
   })
+
+  test('TV-05b SDK, headless CLI, and TUI produce identical canonical verdicts on a real TV-06 Rust receipt without re-running Cargo', async () => {
+    const dir = makeTempDir('openbuff-tv05b-rust-parity-')
+    const evidenceDir = path.join(dir, 'evidence')
+    const crateDir = path.join(dir, 'crate-parity')
+    fs.mkdirSync(path.join(crateDir, 'src'), { recursive: true })
+    fs.writeFileSync(
+      path.join(crateDir, 'Cargo.toml'),
+      '[package]\nname = "parity_demo"\nversion = "0.1.0"\nedition = "2021"\n',
+    )
+    const brokenSrc = `pub fn broken_borrow() -> usize {\n  let s = String::from("hi");\n  let moved = s;\n  let _ = moved;\n  s.len()\n}\n`
+    fs.writeFileSync(path.join(crateDir, 'src/lib.rs'), brokenSrc)
+
+    const adapter = createRustBorrowRepairAdapter({ requiredTests: 0 })
+    let cargoStdout = ''
+    let cargoExitCode = 0
+    try {
+      cargoStdout = execFileSync(
+        'cargo',
+        ['check', '--offline', '--message-format=json'],
+        {
+          cwd: crateDir,
+          encoding: 'utf8',
+          env: { ...process.env, CARGO_TARGET_DIR: path.join(dir, 'cargo-target') },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+    } catch (err: any) {
+      cargoStdout = typeof err?.stdout === 'string' ? err.stdout : String(err?.stdout ?? '')
+      cargoExitCode = typeof err?.status === 'number' ? err.status : 1
+    }
+    const manifestHash = 'e'.repeat(64)
+    const baselineResult = adapter.decodeOutput({
+      planId: 'plan-tv05b-rust-parity',
+      projectRoot: crateDir,
+      scope: 'src/lib.rs',
+      inputManifestHash: manifestHash,
+      stdout: cargoStdout,
+      stderr: '',
+      exitCode: cargoExitCode,
+    })
+    expect(baselineResult.outcome).toBe('fail')
+    expect(baselineResult.payload.kind).toBe('diagnostics')
+    const baselineCodes =
+      baselineResult.payload.kind === 'diagnostics'
+        ? baselineResult.payload.items.map((d) => d.code).filter(Boolean)
+        : []
+    expect(baselineCodes).toContain('E0382')
+
+    const scope = { worktreeScope: crateDir, sessionId: 'sess-rust-parity' }
+    const store = createSqliteVerificationEvidenceStore({ storageDir: evidenceDir })
+    store.save({ scope, result: baselineResult })
+
+    // 1. SDK readVerificationResult
+    const service = createToolchainVerificationService({
+      registry: createVerificationAdapterRegistry(),
+      evidenceDir,
+      scratchRoot: path.join(dir, 'scratch'),
+      supportedProfiles: ['native-sandbox'],
+    })
+    const sdkRead = service.readVerificationResult({
+      resultId: baselineResult.resultId,
+      worktreeScope: scope.worktreeScope,
+      sessionId: scope.sessionId,
+      currentManifestHash: baselineResult.inputManifestHash,
+    })
+    expect(sdkRead.ok).toBe(true)
+    if (!sdkRead.ok) return
+
+    // 2. Headless CLI inspect --json
+    let cliOut = ''
+    const cliCode = await runVerifyInspectCommand(
+      {
+        resultId: baselineResult.resultId,
+        evidenceDir,
+        worktreeScope: crateDir,
+        sessionId: 'sess-rust-parity',
+        currentManifestHash: baselineResult.inputManifestHash,
+        json: true,
+      },
+      { write: (s) => { cliOut += s } },
+    )
+    expect(cliCode).toBe(VERIFY_CLI_EXIT_CODES.failed)
+    const cliBody = JSON.parse(cliOut)
+
+    // 3. TUI /verify inspect
+    const tuiOut = await handleVerifyCommandBlocks(
+      `inspect ${baselineResult.resultId} --evidence-dir ${evidenceDir} --manifest-hash ${baselineResult.inputManifestHash}`,
+      { projectRoot: crateDir, sessionId: 'sess-rust-parity' },
+    )
+
+    // Parity assertions across SDK, CLI, and TUI
+    const sdkResult = 'record' in sdkRead ? sdkRead.record.result : undefined
+    expect(sdkResult).toBeDefined()
+    if (!sdkResult) return
+    expect(sdkResult.outcome).toBe('fail')
+    expect(cliBody.outcome).toBe('fail')
+    expect(cliBody.executed).toBe(false)
+    expect(cliBody.resultId).toBe(sdkResult.resultId)
+    expect(cliBody.adapterId).toBe(sdkResult.adapterId)
+    const sdkFreshness =
+      'effectiveFreshness' in sdkRead ? sdkRead.effectiveFreshness : sdkResult.freshness
+    expect(cliBody.effectiveFreshness).toBe(sdkFreshness)
+    expect(cliBody.immutableBasis.inputManifestHash).toBe(sdkResult.inputManifestHash)
+    expect(tuiOut.content).toContain(sdkResult.resultId)
+    expect(tuiOut.content).toContain('Verification inspection: failed (exit 1)')
+    expect(tuiOut.content).toContain('Adapter: rust-borrow-pilot')
+    expect(tuiOut.content).toContain('Outcome: fail (fresh, check)')
+    expect(tuiOut.content).toContain('No tools executed')
+  }, 30_000)
 })

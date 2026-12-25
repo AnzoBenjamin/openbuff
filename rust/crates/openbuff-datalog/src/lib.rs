@@ -908,4 +908,100 @@ mod tests {
         assert_eq!(updated.selected_tests, vec!["test_api".to_string()]);
         assert!(updated.affected_contract_consumers.is_empty());
     }
+
+    #[test]
+    fn scale_incremental_deltas_match_batch_oracle_within_budget() {
+        use std::time::Instant;
+
+        let started = Instant::now();
+        let mut engine = IncrementalDatalogEngine::new(1, true).unwrap();
+        let mut gen_num = 1u64;
+        // Build a 120-module layered DAG (4 layers x 30 modules) with cross-layer deps,
+        // 30 contract producers/consumers, and 60 tests (~300 base facts).
+        for layer in 0..3 {
+            for idx in 0..30 {
+                let from = format!("m_L{}_{}", layer + 1, idx);
+                let to_a = format!("m_L{}_{}", layer, idx);
+                let to_b = format!("m_L{}_{}", layer, (idx + 1) % 30);
+                gen_num += 1;
+                engine.add_fact(
+                    fact(&format!("d_{layer}_{idx}_a"), BasePredicate::Depends, &from, &to_a),
+                    Some(gen_num),
+                );
+                gen_num += 1;
+                engine.add_fact(
+                    fact(&format!("d_{layer}_{idx}_b"), BasePredicate::Depends, &from, &to_b),
+                    Some(gen_num),
+                );
+            }
+        }
+        for idx in 0..30 {
+            gen_num += 1;
+            engine.add_fact(
+                fact(
+                    &format!("t_top_{idx}"),
+                    BasePredicate::Tests,
+                    &format!("test_top_{idx}"),
+                    &format!("m_L3_{idx}"),
+                ),
+                Some(gen_num),
+            );
+            gen_num += 1;
+            engine.add_fact(
+                fact(
+                    &format!("prod_{idx}"),
+                    BasePredicate::ProducesContract,
+                    &format!("m_L0_{idx}"),
+                    &format!("contract_{idx}"),
+                ),
+                Some(gen_num),
+            );
+            gen_num += 1;
+            engine.add_fact(
+                fact(
+                    &format!("cons_{idx}"),
+                    BasePredicate::ConsumesContract,
+                    &format!("consumer_{idx}"),
+                    &format!("contract_{idx}"),
+                ),
+                Some(gen_num),
+            );
+            gen_num += 1;
+            engine.add_fact(
+                fact(
+                    &format!("t_cons_{idx}"),
+                    BasePredicate::Tests,
+                    &format!("test_consumer_{idx}"),
+                    &format!("consumer_{idx}"),
+                ),
+                Some(gen_num),
+            );
+        }
+
+        // Incremental snapshot must match batch oracle identically at scale.
+        assert_eq!(engine.snapshot(), engine.evaluate_batch_oracle());
+
+        // Planner query on a leaf module must derive both transitive DAG tests and contract consumer tests.
+        let decision = engine.plan_impacted_checks(&["m_L0_0".into()], gen_num);
+        assert_eq!(decision.status, QueryStatus::Complete);
+        assert!(decision.selected_tests.contains(&"test_top_0".to_string()));
+        assert!(decision.selected_tests.contains(&"test_consumer_0".to_string()));
+        assert_eq!(decision.affected_contract_consumers, vec!["consumer_0".to_string()]);
+
+        // Apply 10 incremental retractions and verify parity after the batch.
+        for idx in 0..10 {
+            gen_num += 1;
+            assert!(engine.retract_fact(&format!("cons_{idx}"), Some(gen_num)));
+        }
+        assert_eq!(engine.snapshot(), engine.evaluate_batch_oracle());
+        let after_retract = engine.plan_impacted_checks(&["m_L0_0".into()], gen_num);
+        assert!(after_retract.affected_contract_consumers.is_empty());
+
+        // Bounded latency check (generous 5s ceiling for debug CI builds).
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "scale incremental datalog exceeded 5s budget: {:?}",
+            started.elapsed()
+        );
+    }
 }
