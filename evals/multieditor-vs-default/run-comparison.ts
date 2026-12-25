@@ -74,14 +74,11 @@ async function runEditor(
   let cost = 0
 
   try {
-    // Multi-prompt editor naturally needs more steps
-    const maxSteps = editorKind === 'multieditor' ? 50 : 25
     const result = await client.run({
       agent: agentId,
       prompt,
       agentDefinitions: localAgentDefinitions,
       cwd,
-      maxAgentSteps: maxSteps,
       handleEvent: (event) => {
         steps.push(event)
         if (event.type === 'error') {

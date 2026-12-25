@@ -467,20 +467,33 @@ async function createFramedSocketTransport(options: {
             'cannot launch standalone for a bound repository',
           )
         }
-        const child = spawn(options.executable, ['--serve', serviceDirectory], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          env: spawnEnv,
-        })
-        let launchError: Error | undefined
-        child.on('error', (error) => {
-          launchError = error
-        })
-        child.unref()
-        const deadline = Date.now() + 5_000
+        const spawnService = () => {
+          const child = spawn(options.executable, ['--serve', serviceDirectory], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+            env: spawnEnv,
+          })
+          const state: {
+            launchError?: Error
+            exitCode?: number | null
+            exitSignal?: NodeJS.Signals | null
+          } = {}
+          child.on('error', (error) => {
+            state.launchError = error
+          })
+          child.on('exit', (code, signal) => {
+            state.exitCode = code
+            state.exitSignal = signal
+          })
+          child.unref()
+          return state
+        }
+        let childState = spawnService()
+        let respawns = 0
+        const deadline = Date.now() + 15_000
         while (true) {
-          if (launchError)
+          if (childState.launchError)
             throw new RepositoryServiceError(
               'Repository service could not start',
               'unavailable',
@@ -494,6 +507,24 @@ async function createFramedSocketTransport(options: {
                 'Repository service startup timed out',
                 'unavailable',
               )
+            if (
+              (childState.exitCode !== undefined ||
+                childState.exitSignal !== undefined) &&
+              respawns < 2
+            ) {
+              // If the spawned daemon exited early (e.g. lost a transient lock
+              // race against an exiting daemon that just unlinked the socket),
+              // try connecting once more and respawn if still offline.
+              await new Promise((resolve) => setTimeout(resolve, 60))
+              try {
+                await connect()
+                break
+              } catch {
+                respawns++
+                childState = spawnService()
+                continue
+              }
+            }
             await new Promise((resolve) => setTimeout(resolve, 40))
           }
         }

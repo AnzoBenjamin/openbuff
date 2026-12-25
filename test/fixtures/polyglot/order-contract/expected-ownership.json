@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "contract": "order-contract",
+  "owners": [
+    { "id": "schema-v1", "path": "schemas/order.v1.schema.json", "role": "schema" },
+    { "id": "schema-v2", "path": "schemas/order.v2.schema.json", "role": "schema" },
+    { "id": "python-producer", "path": "python-producer/produce_orders.py", "role": "producer" },
+    { "id": "rust-service", "path": "rust-service/src/main.rs", "role": "service" },
+    { "id": "ts-generator", "path": "ts-client/generate-client.mjs", "role": "generator" },
+    { "id": "ts-generated-client", "path": "ts-client/generated/order-client.mjs", "role": "client" },
+    { "id": "binding-consumer", "path": "ts-client/generated/binding-manifest.json", "role": "binding-metadata-consumer" }
+  ]
+}

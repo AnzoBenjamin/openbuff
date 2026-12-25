@@ -1427,10 +1427,21 @@ export function buildBridgedChildDeps(
         params,
         bridgeNonce,
       ),
-    requestOptionalFile: (params) =>
-      client.call('requestOptionalFile', callParams(params)) as ReturnType<
+    requestOptionalFile: (params) => {
+      // Tool handlers frequently call `requestOptionalFile({ ...params, filePath })`,
+      // spreading the full handler bag (agentState, fileContext, localAgentTemplates).
+      // Pick only the RequestOptionalFileFn contract fields so huge unrelated state
+      // cannot blow past BRIDGE_MAX_MESSAGE_BYTES and destroy the bridge socket.
+      const wireParams: Record<string, unknown> = { filePath: params.filePath }
+      if (params.executionActor !== undefined)
+        wireParams.executionActor = params.executionActor
+      if (params.executionIdentity !== undefined)
+        wireParams.executionIdentity = params.executionIdentity
+      if (params.signal !== undefined) wireParams.signal = params.signal
+      return client.call('requestOptionalFile', callParams(wireParams)) as ReturnType<
         import('@codebuff/common/types/contracts/client').RequestOptionalFileFn
-      >,
+      >
+    },
     requestMcpToolData: (params) =>
       client.call('requestMcpToolData', callParams(params)) as ReturnType<
         import('@codebuff/common/types/contracts/client').RequestMcpToolDataFn

@@ -85,6 +85,7 @@ function main() {
     expectedVersion,
     'SDK candidate receipt version mismatch',
   )
+  assert(receipt.scope !== 'host-only', 'A host-only SDK archive is not a release candidate')
   assert(
     receipt.build === 'built-in-this-invocation',
     'SDK release requires a candidate built by verify.ts, not prebuilt dist',
@@ -94,6 +95,7 @@ function main() {
       receipt.lifecycle === 'packed-esm-loopback-passed',
       'SDK release requires the offline packed lifecycle gate',
     )
+    assert(receipt.cargoLifecycle === 'packed-esm-loopback-passed', 'SDK release requires the packed Cargo lifecycle')
     const installedPath = join(candidateDir, sdkInstalledReceipt)
     const { data: installed } = readSdkEvidence(installedPath)
     assert(
@@ -107,11 +109,13 @@ function main() {
         installed.probes === 'passed' &&
         installed.nodePinMatched === true &&
         installed.lifecycle === 'packed-esm-loopback-passed' &&
+        installed.cargoLifecycle === 'installed-esm-loopback-passed' &&
+        installed.scope !== 'host-only' &&
         installed.hostCell === 'x64-linux-gnu' &&
         installed.install === 'npm-ci-offline-ignore-scripts' &&
         installed.sdkEsmSha256 === receipt.members?.['dist/index.mjs'] &&
         /^[a-f0-9]{64}$/.test(installed.sdkEsmSha256 ?? ''),
-      'SDK release requires clean installed verification of this exact candidate on pinned Node',
+      'SDK release requires packed and clean-installed Cargo lifecycle evidence for this exact candidate on pinned Node',
     )
     const current = pinnedSdkInstallInputs()
     assert(

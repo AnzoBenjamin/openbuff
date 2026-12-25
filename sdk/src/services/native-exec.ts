@@ -36,13 +36,23 @@ const CLEANUP_LIMITS = Object.freeze({
   joinGraceMs: 1000,
   reportGraceMs: 200,
 })
+// Deny-network filter v2 adds only anonymous AF_UNIX/SOCK_SEQPACKET pairs
+// for Rust fork/exec error channels; old native artifacts fail the hash join.
 export const NATIVE_FILTER_SHA256 =
-  '9dd8d9f9dff7061c7678ef8a7c73187c0bd95b23b845f5a33643c2f9610418b1'
+  '0dcdf1468bfbc851c4301086956d84fe065ab5200e3edbc03067ffec84b39753'
 export function nativeFilterSha256(network: 'deny' | 'inherit'): string {
   return network === 'deny'
     ? NATIVE_FILTER_SHA256
     : 'e37993f735cb14741f6323ca75ec941189dfbb26e301796f0799858b80799bf7'
 }
+/** Internal pre-entry report check; an optional base layer cannot downgrade this selection. */
+export function nativeScratchReferObserved(report: unknown, scratch: string): boolean {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return false
+  const value = report as { abi?: unknown; status?: unknown; referPaths?: unknown }
+  return value.abi === 2 && value.status === 'fully-enforced' && Array.isArray(value.referPaths) &&
+    value.referPaths.length === 1 && value.referPaths[0] === scratch
+}
+
 const TRUST_BOUNDARY =
   'Trusted host installation; concurrent hostile same-inode writers are outside this boundary. Post-spawn validation does not prevent artifact instructions executing beforehand.'
 const digest = (bytes: Buffer | string) =>
@@ -776,6 +786,8 @@ export type NativeDispatchOptions = Readonly<{
     executableSha256: string
     environmentDigest: string
     inputDigest: string
+    /** Host-selected single private scratch; ABI2 REFER is required, never downgraded. */
+    scratchRefer?: string
     validateBeforeEntry(): void
   }>
   spawn?: CodebuffSpawn
@@ -1393,6 +1405,7 @@ export function dispatchNativeLaunch(
           symlinks: options.mounts.symlinks,
           network: selectedNetwork,
           landlock: selectedLandlock,
+          ...(qualified?.scratchRefer ? { scratchRefer: qualified.scratchRefer } : {}),
           expiryNs: expiry,
           deadlines: input.deadlines,
           filterDigest,
@@ -1879,6 +1892,10 @@ export function dispatchNativeLaunch(
                   scopeId = frame.scopeId
                   if (qualified && frame.sealedExecutableSha256 !== qualified.executableSha256) {
                     rejectEntry(refuse('unavailable', 'Native monitor did not observe the selected sealed executable'))
+                    continue
+                  }
+                  if (qualified?.scratchRefer && !nativeScratchReferObserved(frame.landlock, qualified.scratchRefer)) {
+                    rejectEntry(refuse('unavailable', 'Selected private scratch REFER enforcement was not fully observed'))
                     continue
                   }
                   if (options.scopeCancellation?.signal.aborted) {

@@ -35,7 +35,7 @@ $enddefinitions $end
 0"
 `
 
-describe('TV-06, TV-07, TV-08 end-to-end verification pilots', () => {
+describe('TV-06, TV-07, TV-08 decoder fixture conformance (not end-to-end qualification)', () => {
   test('TV-06 Rust borrow-repair pilot satisfies conformance kit and enforces observed test counts', () => {
     const adapter = createRustBorrowRepairAdapter({ requiredTests: 2, toolchainVersion: 'cargo 1.85.0' })
     const borrowJson = JSON.stringify({
@@ -49,7 +49,11 @@ describe('TV-06, TV-07, TV-08 end-to-end verification pilots', () => {
     })
 
     const conformance = runAdapterConformanceCheck(adapter, {
-      positive: { stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored;', stderr: '', exitCode: 0 },
+      positive: {
+        stdout: 'running 2 tests\ntest first ... ok\ntest second ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s',
+        stderr: '',
+        exitCode: 0,
+      },
       seededNegative: { stdout: borrowJson, stderr: '', exitCode: 101 },
       incomplete: { stdout: 'OPENBUFF_TRUNCATED', stderr: '', exitCode: 0 },
     })

@@ -133,6 +133,7 @@ import { spansForLineRanges } from '@codebuff/common/util/gate-line-spans'
 import type { GateLineRange } from '@codebuff/common/util/gate-line-spans'
 import type { GateReviewedText } from '@codebuff/common/util/gate-workspace'
 import { checkSelectedTests } from './services/selected-tests'
+import { createVerificationRepair, type VerificationRepairHost } from './services/verification/base2-repair'
 import {
   deriveProjectOnlyReadPolicy,
   deriveWorkspaceOnlyReadPolicy,
@@ -752,6 +753,10 @@ export type RunOptions = {
   [queryIndexWorkspace]?: string
   /** Opaque one-use host-seeded prior verification summary; never part of params/model input. */
   verificationAdvisoryRef?: import('./services/verification/verification-advisory').VerificationAdvisoryReference
+  /** Local host capabilities only; never accepted from a model or a spawn request. */
+  verificationRepair?: VerificationRepairHost
+  /** Host-only trusted absolute executable and rules pin for advisory indexed test discovery. */
+  verificationDatalog?: { binaryPath: string; rulesSha256: string }
   /** Host-captured stable session for operator job attribution, not a stop grant. */
   workspaceSessionId?: string
   /** Opt-in host worktree Jobs capability; scope and stop grants are not model parameters. */
@@ -1093,7 +1098,6 @@ export async function runScopedAudit(
     executionProfile: { ...defaultExecutionProfile, policy: 'read-only' },
     projectFiles: {}, knowledgeFiles: {}, userKnowledgeFiles: {},
     agentDefinitions: [], repositoryIntelligence: false, inheritEnv: false,
-    maxAgentSteps: 2,
     logger: client.logger,
   }))
 }
@@ -1841,6 +1845,8 @@ async function runOnce(
     [queryIndexWorkspace]: transportIndexWorkspace,
     workspaceSessionId,
     verificationAdvisoryRef,
+    verificationRepair,
+    verificationDatalog,
     workspaceAgentJobs,
     workspaceManagedWorkers,
     [ownedCoordinationTask]: taskCustody,
@@ -2803,6 +2809,7 @@ async function runOnce(
       })
     return fs
   }
+  let repairSource: RepositoryIntelligenceSource | undefined
   let capturedGateWorkspace: GateWorkspace | null | undefined
   const selectedTestReceipts = new Map<string, string>()
   const gateReadEvidence = createGateReadEvidence()
@@ -2861,6 +2868,7 @@ async function runOnce(
       }
       capturedGateWorkspace = workspace ? Object.freeze({
         ...workspace,
+        ...(verificationRepair ? { verificationRepair: true } : {}),
         readAddedReviewText: readReviewedGateText,
         bindReviewerBaseline({ head, files }: { head: string; files: string[] }) {
           reviewerBaselinePages.clear()
@@ -2884,6 +2892,11 @@ async function runOnce(
         ...(!registered.planOnly && !mainPlanOnly && !managedWorker && !reviewBinding && !host.readPlan &&
           !projectFiles && !fileFilter && !filesystemPolicy && !overrideTools?.run_terminal_command && !overrideTools?.get_build_targets &&
           !overrideTools?.get_affected_tests && !isProjectOnlyReadPolicy(registered.readPolicy) ? {
+          ...(verificationRepair && workspaceSessionId && base2Root && !overrideTools?.run_file_change_hooks && !transportIndexWorkspace ? {
+            verifyProject: createVerificationRepair({ host: verificationRepair, root: admitted.realProjectRoot,
+              workspace, sessionId: workspaceSessionId, source: repairSource, runSignal,
+              authorize: signal => scopeForActor(actor).operation({ signal, mode: 'assistant' }).ok }),
+          } : {}),
           async checkSelectedTests(input: unknown, signal: AbortSignal) {
             const operation = scopeForActor(actor).operation({ signal, mode: 'assistant' })
             if (!operation.ok) return { status: 'refused' as const, reason: operation.cause }
@@ -3977,6 +3990,9 @@ async function runOnce(
         logger?.warn('Source index update unavailable. The next query will reconcile the workspace.')
       }
     }
+    if (cwd && diskView && repositoryIntelligence !== false && sourceIndex) {
+      repairSource = repositoryIntelligence ?? createRepositoryIntelligenceSource(cwd, indexConfig, sourceIndex)
+    }
     const intelligence =
       cwd && repositoryIntelligence !== false
         ? new RepositoryIntelligenceService({
@@ -3986,7 +4002,7 @@ async function runOnce(
             rootTaskId: sessionState.mainAgentState.memoryV2?.activeTask.taskId,
             takeRootQuery,
             source:
-              repositoryIntelligence ??
+              repairSource ?? repositoryIntelligence ??
               (projectFiles
                 ? createVirtualRepositoryIntelligenceSource(projectFiles)
                 : sourceIndex
@@ -4634,6 +4650,7 @@ async function runOnce(
             ...(toolName === 'query_index' || toolName === 'get_affected_tests'
               ? {
                   nativeQueryIndex: {
+                    verificationDatalog,
                     config: loadedProviderConfig.config.indexing,
                     intelligence: loadedProviderConfig.config.intelligence,
                     workspace: transportIndexWorkspace,

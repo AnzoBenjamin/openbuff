@@ -1234,10 +1234,14 @@ export interface SpawnAgentsParams {
               }
               source: string
               validationRoot?: string
+              validationRootIdentity?: {
+                dev: string
+                ino: string
+              }
               configuredCommand?: string
               pathProvenance?: {
                 version: 1
-                basis: 'absolute-project'
+                basis: 'absolute-project' | 'host-cargo-json'
                 sourceRoot: ''
                 rootIdentity: {
                   dev: string

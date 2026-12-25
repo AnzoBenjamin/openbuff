@@ -1,9 +1,9 @@
 # CLI Package Knowledge
 
 
-## Model-free verification discovery
+## Model-free verification discovery and read-only inspection (TV-05b)
 
-- `verify discover` is routed before SDK session/renderer setup and accepts only a path plus a registered operation. It performs no command execution, model request, tool probing, or mutation. The JSON projection excludes manifest text and recipe commands; it reports discovery-only coverage and stable exit classes.
+- `verify discover`, `verify inspect`, `verify check`, `verify compare`, and `verify investigate` are routed before SDK session/renderer setup, and `/verify` exposes the same model-free subcommands in the TUI. Read-only `discover`, `inspect`, and `compare` never launch project commands (`executed: false`), and all commands are advisory-only without apply authority (`advisoryOnly: true`). Output separates human summaries from `--json`, enforces worktree/session scope, exposes redacted artifact digests, and uses stable exit codes (`0` satisfied, `1` failed, `2` unavailable/incomplete, `3` refused/ambiguous, `4` invalid, `130` cancelled).
 
 ## Structured verification evidence (TV-21)
 
@@ -1253,3 +1253,4 @@ Markdown-like streamed content, including ordered lists, uses incremental native
 - _Knowledge refresh 2026-12-13d (host-appropriate synchronous recovery p95 budget in `editor-pane.test.tsx`): `cli/src/components/workspace/__tests__/editor-pane.test.tsx` keeps the 50 ms p95 frame ceiling when `OPENBUFF_WORKSPACE_BENCHMARKS=1`, 100 ms on Linux, and 1000 ms (30 s test timeout) on virtualized macOS/Windows runners where each typed frame executes synchronous SQLite `FULL` rollback-journal flushes (`F_FULLFSYNC` / `FlushFileBuffers`) and per-operation native ACL checks, while preserving `materialized === 0` and `O(log N)` segmented-unit assertions._
 - _Knowledge refresh 2026-12-13e (fast-import rename chain in `workspace-git-navigation.test.ts`): `cli/src/workspace/__tests__/workspace-git-navigation.test.ts` builds the 85-commit Unicode rename-chain fixture via a single `git fast-import` stream instead of 257 sequential `git.exe` spawns so Windows CI runners stay well within the test timeout while exercising the identical Git commit/tree graph._
 - _Knowledge refresh 2026-12-13f (deterministic async settlement in `extensions-screen.test.tsx`): `cli/src/components/__tests__/extensions-screen.test.tsx` polls rendered frames until `ExtensionsManager` reload, MCP probe, and `Saved gh` persistence settle instead of assuming a single 20 ms timer tick completes disk writes on virtualized macOS runners._
+- _Knowledge refresh 2026-12-25 (Windows git-revision test timeout parity): extended the remaining four git-spawning tests in `cli/src/workspace/__tests__/workspace-git-revisions.test.ts` to 20 s to match the other tests in the file and prevent 5 s Bun default timeouts on Windows CI._

@@ -1,5 +1,5 @@
 import { preflightDiagnosticDelta } from '../services/diagnostic-delta'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'fs'
+import { mkdtempSync, promises as fs, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'fs'
 import { tmpdir } from 'os'
 import path from 'path'
 
@@ -1121,6 +1121,88 @@ describe('runFileChangeHooks', () => {
     ])
   })
 
+  test.each(['configured', 'captured', 'script', 'stderr', 'legacy', 'wrong-cwd', 'other', 'symlink', 'changed', 'custom-view'] as const)(
+    'does not assign tsc repair provenance to %s evidence', async mode => {
+      await withTempDirAsync(async cwd => {
+        const source = path.join(cwd, 'a.ts')
+        writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ devDependencies: { typescript: '*' },
+          ...(mode === 'script' ? { scripts: { typecheck: 'tsc --noEmit' } } : {}),
+        }))
+        writeFileSync(path.join(cwd, 'b.ts'), 'const b = 1')
+        if (mode === 'symlink') symlinkSync('b.ts', source)
+        else writeFileSync(source, 'const a = 1')
+        const output = await runCapturedHooks({ cwd, files: ['a.ts'],
+          ...(mode === 'configured' ? { hooks: inferFileChangeHooks(cwd) } : {}),
+          ...(mode === 'captured' ? { capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: inferFileChangeHooks(cwd) } } : {}),
+          ...(mode === 'custom-view' ? { fileSystem: { ...fs, realpath: fs.realpath.bind(fs) } } : {}),
+          runCommand: async ({ command }) => {
+            if (mode === 'changed') writeFileSync(source, 'const a = 2')
+            const line = `${mode === 'other' ? 'b' : 'a'}.ts(1,7): error TS2322: bad type`
+            return [{ type: 'json', value: { command, exitCode: 2, startingCwd: mode === 'wrong-cwd' ? path.dirname(cwd) : cwd,
+              ...(mode === 'legacy' ? {} : { executionStatus: { version: 1, kind: 'exited', source: 'host', exitCode: 2 } as const }),
+              ...(mode === 'stderr' ? { stderr: line } : { stdout: line }),
+            } }]
+          },
+        })
+        const row = runFileChangeHooksParams.outputSchema.parse(output)[0].value[0]
+        if (!('diagnostics' in row)) throw new Error('Expected a tsc diagnostic')
+        expect(row.diagnostics).toHaveLength(1)
+        expect(row.diagnostics?.[0].pathProvenance).toBeUndefined()
+      })
+    },
+  )
+
+  test.skipIf(!Bun.which('npx') || !Bun.which('bunx') || process.platform === 'win32').each(['bun', 'npm'] as const)('real inferred %s tsc maps a cwd-relative error to the observed changed source', async runner => {
+    await withTempDirAsync(async cwd => {
+      mkdirSync(path.join(cwd, 'src'))
+      mkdirSync(path.join(cwd, 'node_modules/.bin'), { recursive: true })
+      symlinkSync(require.resolve('typescript/bin/tsc'), path.join(cwd, 'node_modules/.bin/tsc'))
+      writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ packageManager: runner, devDependencies: { typescript: '*' } }))
+      writeFileSync(path.join(cwd, 'tsconfig.json'), '{"compilerOptions":{"skipLibCheck":true}}')
+      writeFileSync(path.join(cwd, 'src/index.ts'), 'const value: number = "bad";\n')
+      const toolDirs = Array.from(
+        new Set(
+          [
+            path.dirname(process.execPath),
+            Bun.which('npx') ? path.dirname(Bun.which('npx')!) : undefined,
+            Bun.which('node') ? path.dirname(Bun.which('node')!) : undefined,
+            Bun.which('bunx') ? path.dirname(Bun.which('bunx')!) : undefined,
+            '/usr/bin',
+            '/bin',
+          ].filter((dir): dir is string => Boolean(dir)),
+        ),
+      )
+      const captured = createTerminalExecutionFixture({ projectRoot: cwd, environment: {
+        PATH: toolDirs.join(path.delimiter), npm_config_offline: 'true',
+      } })
+      executionHosts.push(captured)
+      const out = await runFileChangeHooks({
+        cwd, files: ['src/index.ts'], fileSystem: createNodeFileSystem(), executionContext: captured.context,
+        capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
+        terminalShell: { executable: '/bin/bash', args: ['-c'] }, getTerminalLaunchMetadata: captured.getTerminalLaunchMetadata,
+      })
+      const rows = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(out)))[0].value
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ exitCode: 2, stdout: expect.stringContaining('src/index.ts(1,7): error TS2322'),
+        diagnostics: [{ file: 'src/index.ts', code: 'TS2322', pathProvenance: { basis: 'absolute-project', sourceRoot: '' } }] })
+    })
+  }, 20_000)
+
+  test.skipIf(!Bun.which('php'))('real inferred PHP syntax error identifies the exact checked argument', async () => {
+    await withTempDirAsync(async cwd => {
+      mkdirSync(path.join(cwd, 'src'))
+      writeFileSync(path.join(cwd, 'composer.json'), '{}')
+      writeFileSync(path.join(cwd, 'src/example.php'), '<?php\nfunction broken( {\n')
+      const out = await runCapturedHooks({ cwd, files: ['src/example.php'], fileSystem: createNodeFileSystem() })
+      const rows = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(out)))[0].value
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ command: "php -l 'src/example.php'", diagnostics: [{
+        file: 'src/example.php', severity: 'error', range: { start: { line: 2, column: 1 } },
+        pathProvenance: { basis: 'absolute-project', sourceRoot: '' },
+      }] })
+    })
+  })
+
   test('adds structured diagnostics without discarding native output', async () => {
     const { run } = fakeRunner({
       'npx --no-install tsc --noEmit': {
@@ -1398,12 +1480,12 @@ describe('inferFileChangeHooks', () => {
         },
         {
           name: 'cargo clippy',
-          command: 'cargo clippy --all-targets --all-features -- -D warnings',
+          command: 'cargo clippy --all-targets --all-features --message-format=json -- -D warnings',
           filePattern: '**/*.rs',
         },
         {
           name: 'cargo test',
-          command: 'cargo test --workspace --all-targets',
+          command: 'cargo test --workspace --all-targets --message-format=json',
           filePattern: '**/*.rs',
         },
         { name: 'ruff', command: 'ruff check .', filePattern: '**/*.py' },

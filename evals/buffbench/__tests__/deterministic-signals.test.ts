@@ -545,3 +545,21 @@ describe('pre-existing failures (baseline-final-checks)', () => {
     expect(parsed.passed).toBe(true)
   })
 })
+
+describe('telemetry-only synthetic checks', () => {
+  test('cache-usage and cache-recall eval failures do not clamp code scores', () => {
+    const outputs: FinalCheckOutput[] = [
+      makeOutput('buffbench cache-usage eval', 1),
+      makeOutput('buffbench cache-recall eval', 1),
+    ]
+    const parsed = parseFinalCheckOutputs(outputs)
+    expect(parsed.map((p) => p.category)).toEqual(['telemetry', 'telemetry'])
+
+    const signals = computeDeterministicSignals(outputs)
+    expect(signals.failCount).toBe(0)
+    expect(signals.hasAnyFailure).toBe(false)
+
+    const result = makeJudgeResult({ overallScore: 8.5, completionScore: 9, codeQualityScore: 8 })
+    expect(clampScoresByDeterministicSignals(result, signals)).toBe(result)
+  })
+})

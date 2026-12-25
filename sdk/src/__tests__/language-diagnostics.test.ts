@@ -13,6 +13,81 @@ import type {
   LanguageDiagnosticTextEditApplicability,
 } from '../index'
 
+describe('host Cargo JSON relative origin', () => {
+  const origin = {
+    executionRoot: '/repo/crates/only', manifestPath: '/repo/crates/only/Cargo.toml',
+    packageId: 'only-id', targetPaths: ['/repo/crates/only/src/lib.rs'],
+  }
+  const context = { projectRoot: '/repo', projectRootIdentity: { dev: '1', ino: '2' }, cargoOrigin: origin }
+  function parse(file: string, overrides: Record<string, unknown> = {}) {
+    return parseLanguageDiagnostics({ command: 'cargo clippy --message-format=json', cwd: origin.executionRoot,
+      pathContext: context, stdout: JSON.stringify({ reason: 'compiler-message', package_id: 'only-id',
+        manifest_path: origin.manifestPath, target: { src_path: origin.targetPaths[0] },
+        message: { level: 'error', message: 'bad type', spans: [{ file_name: file, is_primary: true,
+          line_start: 1, column_start: 1, suggested_replacement: 'fixed', suggestion_applicability: 'MachineApplicable' }] },
+        ...overrides,
+      }) })[0]!
+  }
+  test('maps a single package execution cwd nested inside a parent checkout (parser only, not nested inference)', () => {
+    const diagnostic = parse('src/lib.rs')
+    expect(diagnostic).toMatchObject({ file: 'crates/only/src/lib.rs', pathProvenance: {
+      version: 1, basis: 'host-cargo-json', sourceRoot: '', rootIdentity: { dev: '1', ino: '2' },
+    } })
+    expect(diagnostic.fixes?.[0]?.file).toBe('src/lib.rs')
+    expect((diagnostic.fixes?.[0] as any)?.pathProvenance).toBeUndefined()
+  })
+  test.each(['../lib.rs', 'src/../lib.rs', './src/lib.rs', 'file:///repo/src/lib.rs', 'https://example/src.rs',
+    '//server/share.rs', '\\\\server\\share.rs', 'C:/src/lib.rs', 'C:\\src\\lib.rs', '<anon>', 'src/\u0000.rs', 'src/\n.rs'])(
+    'rejects unsafe relative origin %j', file => {
+      expect(parse(file).pathProvenance).toBeUndefined()
+    },
+  )
+  test('requires matching native package, manifest and target', () => {
+    for (const overrides of [{ package_id: 'other' }, { manifest_path: '/repo/Cargo.toml' },
+      { target: { src_path: '/external/lib.rs' } }]) expect(parse('src/lib.rs', overrides).pathProvenance).toBeUndefined()
+  })
+  test('plain text cannot use structured Cargo origin', () => {
+    const diagnostics = parseLanguageDiagnostics({ command: 'cargo clippy', pathContext: context,
+      cwd: origin.executionRoot, stderr: 'error[E0308]: mismatch\n --> src/lib.rs:1:1' })
+    expect(diagnostics[0]?.pathProvenance).toBeUndefined()
+  })
+})
+
+describe('host-confirmed compiler arguments', () => {
+  const command = 'bunx --no-install tsc --noEmit'
+  const pathContext = { projectRoot: '/repo', projectRootIdentity: { dev: '1', ino: '2' },
+    compilerOrigin: { kind: 'tsc' as const, command, sources: new Map([['src/index.ts', '/repo/src/index.ts']]) } }
+  const line = 'src/index.ts(2,3): error TS2322: type mismatch'
+  test('uses the host-observed absolute file only for the bound tsc stdout format', () => {
+    const input = { command, pathContext, cwd: '/repo', stdout: line }
+    expect(parseLanguageDiagnostics(input)[0]).toMatchObject({ file: 'src/index.ts',
+      pathProvenance: { basis: 'absolute-project', sourceRoot: '', rootIdentity: pathContext.projectRootIdentity } })
+    for (const override of [{ command: `cd other && ${command}` }, { cwd: '/repo/other' },
+      { stdout: line.replace('TS2322', 'CS0001') }, { stdout: line.replace('src/', '../src/') },
+      { stdout: line.replace('src/', 'src/../src/') }, { stdout: '', stderr: line },
+      { stdout: 'src/index.ts:2:3: error: different compiler' },
+      { pathContext: { ...pathContext, compilerOrigin: undefined } }]) {
+      const diagnostics = parseLanguageDiagnostics({ ...input, ...override })
+      expect(diagnostics).toHaveLength(1)
+      expect(diagnostics[0].pathProvenance).toBeUndefined()
+    }
+  })
+  test('PHP syntax requires matching stderr location, stdout failure and selected argument', () => {
+    const command = "php -l 'src/a.php'"
+    const input = { cwd: '/repo', command, stdout: 'Errors parsing src/a.php\n',
+      stderr: 'PHP Parse error:  syntax error in src/a.php on line 4\n',
+      pathContext: { ...pathContext, compilerOrigin: { kind: 'php-lint' as const, command,
+        sources: new Map([['src/a.php', '/repo/src/a.php']]) } } }
+    expect(parseLanguageDiagnostics(input)[0]?.pathProvenance?.basis).toBe('absolute-project')
+    for (const override of [{ stdout: 'Errors parsing b.php' }, { stderr: input.stderr.replace('src/a.php', 'b.php') },
+      { command: 'php -l b.php' }, { pathContext }]) {
+      const diagnostics = parseLanguageDiagnostics({ ...input, ...override })
+      expect(diagnostics).toHaveLength(1)
+      expect(diagnostics[0].pathProvenance).toBeUndefined()
+    }
+  })
+})
+
 describe('parseLanguageDiagnostics', () => {
   test('normalizes compiler diagnostics to project-relative, 1-indexed ranges', () => {
     const diagnostics = parseLanguageDiagnostics({

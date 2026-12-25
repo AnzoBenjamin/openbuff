@@ -17,6 +17,7 @@ import {
   NativeFrameDecoder,
   nativeAdapterOptions,
   nativeExpiryNs,
+  nativeScratchReferObserved,
   verifyNativeInstallation,
 } from '../services/native-exec'
 import {
@@ -78,6 +79,17 @@ function mounts(dir: string) {
   if (!result.ok) throw new Error(result.cause)
   return result.value
 }
+
+describe('explicit scratch REFER pre-entry report (no kernel execution)', () => {
+  test('requires exact ABI2 enforcement and the single selected scratch even with an optional base layer', () => {
+    const valid = { abi: 2, status: 'fully-enforced', referPaths: ['/owned/scratch'] }
+    expect(nativeScratchReferObserved(valid, '/owned/scratch')).toBe(true)
+    for (const report of [null, [], {}, { ...valid, abi: 1 }, { ...valid, abi: '2' },
+      ...['error', 'partially-enforced', 'not-enforced', 'not-requested'].map(status => ({ ...valid, status })),
+      ...[undefined, [], ['/other'], ['/owned/scratch', '/tmp'], '/owned/scratch'].map(referPaths => ({ ...valid, referPaths })),
+    ]) expect(nativeScratchReferObserved(report, '/owned/scratch')).toBe(false)
+  })
+})
 
 describe('native artifact generation before target dispatch', () => {
   test('missing, nonregular, nonexecutable and corrupt files refuse', () => {

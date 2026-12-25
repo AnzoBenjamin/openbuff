@@ -1,6 +1,12 @@
-import { Command, InvalidArgumentError, Option } from 'commander'
+import { Argument, Command, InvalidArgumentError, Option } from 'commander'
 import { VERIFICATION_TARGET_LIST } from '@codebuff/common/util/verification-targets'
 import type { VerifyDiscoverArgs } from './commands/verify-discover-command'
+import type {
+  VerifyCheckArgs,
+  VerifyCompareArgs,
+  VerifyInspectArgs,
+  VerifyInvestigateArgs,
+} from './commands/verify-command'
 import { parseExtArgs } from './commands/ext-command-args'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
@@ -94,6 +100,10 @@ export type ParsedArgs = {
   }
   /** Operator-selected check; there is no provider or renderer on this path. */
   verifyDiscover?: VerifyDiscoverArgs
+  verifyInspect?: VerifyInspectArgs
+  verifyCheck?: VerifyCheckArgs
+  verifyCompare?: VerifyCompareArgs
+  verifyInvestigate?: VerifyInvestigateArgs
   reviewRuntime?: { cwd?: string; command: string; timeoutSeconds: number; expectedSnapshotId?: string }
   /**
    * Populated ONLY when the `dash` subcommand ran (undefined otherwise).
@@ -141,6 +151,10 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.run &&
     !args.reviewRuntime &&
     !args.verifyDiscover &&
+    !args.verifyInspect &&
+    !args.verifyCheck &&
+    !args.verifyCompare &&
+    !args.verifyInvestigate &&
     !args.replay &&
     !args.dash
   )
@@ -408,10 +422,14 @@ export function parseCliArgs(
 
   if (userArgs[0] === 'verify') {
     const program = new Command().name('openbuff verify')
-      .description('Discover verification targets without executing project commands')
+      .description('Discover verification targets or inspect recorded verification evidence without executing project commands')
       .allowExcessArguments(false)
     if (options.exitOverride) program.exitOverride()
     let verifyDiscover: VerifyDiscoverArgs | undefined
+    let verifyInspect: VerifyInspectArgs | undefined
+    let verifyCheck: VerifyCheckArgs | undefined
+    let verifyCompare: VerifyCompareArgs | undefined
+    let verifyInvestigate: VerifyInvestigateArgs | undefined
     program.command('discover')
       .description('Inspect a target’s registered owner and toolchain requirements')
       .argument('<relative-path>')
@@ -424,9 +442,143 @@ export function parseCliArgs(
         if (opts.cwd !== undefined && (!opts.cwd.trim() || opts.cwd.includes('\0'))) program.error('--cwd requires a non-empty project root.')
         verifyDiscover = { targetPath, operation: opts.operation, cwd: opts.cwd, json: opts.json === true }
       })
+    program.command('inspect')
+      .description('Read-only inspection of a recorded verification result and redacted evidence links (launches nothing)')
+      .argument('<result-id>')
+      .requiredOption('--evidence-dir <dir>', 'Directory holding the private verification evidence store')
+      .requiredOption('--worktree-scope <scope>', 'Authorized worktree scope for this result')
+      .requiredOption('--session-id <id>', 'Authorized session ID for this result')
+      .option('--manifest-hash <sha256>', 'Current 64-hex input manifest hash for staleness check')
+      .option('--toolchain-version <version>', 'Current toolchain version for staleness check')
+      .option('--json', 'Print one structured inspection result')
+      .allowExcessArguments(false)
+      .action((resultId: string, opts: {
+        evidenceDir: string
+        worktreeScope: string
+        sessionId: string
+        manifestHash?: string
+        toolchainVersion?: string
+        json?: boolean
+      }) => {
+        if (!resultId.trim() || resultId.includes('\0')) program.error('<result-id> must be non-empty.')
+        if (!opts.evidenceDir.trim() || opts.evidenceDir.includes('\0')) program.error('--evidence-dir requires a non-empty directory.')
+        if (opts.manifestHash !== undefined && !/^[a-f0-9]{64}$/.test(opts.manifestHash)) {
+          program.error('--manifest-hash must be a 64-character lowercase hex SHA-256 digest.')
+        }
+        verifyInspect = {
+          resultId,
+          evidenceDir: opts.evidenceDir,
+          worktreeScope: opts.worktreeScope,
+          sessionId: opts.sessionId,
+          currentManifestHash: opts.manifestHash,
+          currentToolchainVersion: opts.toolchainVersion,
+          json: opts.json === true,
+        }
+      })
+    program.command('check')
+      .description('Run a model-free advisory verification check for a registered pilot profile')
+      .addArgument(
+        new Argument('<profile>', 'Registered model-free check profile').choices([
+          'ts-public-api',
+          'hdl-vcd',
+          'polyglot-order',
+          'polyglot-abi',
+        ]),
+      )
+      .option('--cwd <root>', 'Project or fixture root (default: current directory)')
+      .option('--baseline <path>', 'Baseline file path (TS entry/.d.ts or VCD)')
+      .option('--candidate <path>', 'Candidate file path (TS entry/.d.ts or VCD)')
+      .option('--package-name <name>', 'Package name for ts-public-api profile')
+      .option('--evidence-dir <dir>', 'Optional private directory to persist the SQLite evidence record')
+      .option('--worktree-scope <scope>', 'Worktree scope when persisting evidence')
+      .option('--session-id <id>', 'Session ID when persisting evidence')
+      .option('--json', 'Print one structured verification check result')
+      .allowExcessArguments(false)
+      .action((profile: VerifyCheckArgs['profile'], opts: {
+        cwd?: string
+        baseline?: string
+        candidate?: string
+        packageName?: string
+        evidenceDir?: string
+        worktreeScope?: string
+        sessionId?: string
+        json?: boolean
+      }) => {
+        verifyCheck = {
+          profile,
+          projectRoot: opts.cwd,
+          baselinePath: opts.baseline,
+          candidatePath: opts.candidate,
+          packageName: opts.packageName,
+          evidenceDir: opts.evidenceDir,
+          worktreeScope: opts.worktreeScope,
+          sessionId: opts.sessionId,
+          json: opts.json === true,
+        }
+      })
+    program.command('compare')
+      .description('Read-only comparison of two recorded verification results (launches nothing)')
+      .argument('<baseline-result-id>')
+      .argument('<candidate-result-id>')
+      .requiredOption('--evidence-dir <dir>', 'Directory holding the private verification evidence store')
+      .requiredOption('--worktree-scope <scope>', 'Authorized worktree scope for both results')
+      .requiredOption('--session-id <id>', 'Authorized session ID for both results')
+      .option('--json', 'Print one structured comparison result')
+      .allowExcessArguments(false)
+      .action((baselineResultId: string, candidateResultId: string, opts: {
+        evidenceDir: string
+        worktreeScope: string
+        sessionId: string
+        json?: boolean
+      }) => {
+        verifyCompare = {
+          baselineResultId,
+          candidateResultId,
+          evidenceDir: opts.evidenceDir,
+          worktreeScope: opts.worktreeScope,
+          sessionId: opts.sessionId,
+          json: opts.json === true,
+        }
+      })
+    program.command('investigate')
+      .description('Run a deterministic model-free bounded investigation from a JSON spec')
+      .argument('<spec-path>')
+      .option('--evidence-dir <dir>', 'Optional private evidence directory')
+      .option('--worktree-scope <scope>', 'Optional worktree scope')
+      .option('--session-id <id>', 'Optional session ID')
+      .option('--json', 'Print one structured investigation result')
+      .allowExcessArguments(false)
+      .action((specPath: string, opts: {
+        evidenceDir?: string
+        worktreeScope?: string
+        sessionId?: string
+        json?: boolean
+      }) => {
+        verifyInvestigate = {
+          specPath,
+          evidenceDir: opts.evidenceDir,
+          worktreeScope: opts.worktreeScope,
+          sessionId: opts.sessionId,
+          json: opts.json === true,
+        }
+      })
     program.parse([argv[0], argv[1], ...userArgs.slice(1)])
-    if (!verifyDiscover) program.error('Expected `verify discover <relative-path> --operation <operation>`.')
-    return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyDiscover }
+    if (verifyDiscover) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyDiscover }
+    }
+    if (verifyInspect) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyInspect }
+    }
+    if (verifyCheck) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyCheck }
+    }
+    if (verifyCompare) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyCompare }
+    }
+    if (verifyInvestigate) {
+      return { initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false, verifyInvestigate }
+    }
+    program.error('Expected `verify discover`, `verify inspect`, `verify check`, `verify compare`, or `verify investigate`.')
   }
 
   if (userArgs[0] === 'review-runtime') {

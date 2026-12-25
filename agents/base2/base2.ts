@@ -6521,6 +6521,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               activeWorkState.validationAssurance = 'full'
             } else {
               rememberGateValidation(gateScopeFiles, reviewSnapshotFingerprint, hookEvidence)
+              if (hookEvidence.status === 'passed') activeWorkState.unresolvedValidationFindings = []
             }
             activeWorkState.currentPhase = 'awaiting_review'
             markActiveWorkStateChanged()
@@ -6529,12 +6530,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             const approvedRepairPaths = new Set(gateScopeFiles)
             const structuredRepair = collectStructuredValidationFailures(
               hookEvidence.structuredFailures,
-              (file, validationRoot, pathProvenance) => resolveValidationDiagnosticSource({
+              (file, validationRoot, pathProvenance, validationRootIdentity) => resolveValidationDiagnosticSource({
                 file,
                 validationRoot,
+                validationRootIdentity,
                 pathProvenance,
                 observeSourceVersion: (resolved) => approvedRepairPaths.has(resolved) &&
-                  validationDiagnosticRootIsCurrent(pathProvenance)
+                  validationDiagnosticRootIsCurrent(pathProvenance, validationRoot, validationRootIdentity)
                     ? readGateFileContentMarker(resolved)
                     : '',
               }),
@@ -6565,6 +6567,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     code: item.code ?? null,
                     range: item.range!,
                     source: item.diagnosticSource!,
+                    ...(item.validationRootIdentity ? { validationRootIdentity: item.validationRootIdentity } : {}),
                     ...(item.validationRoot ? { validationRoot: item.validationRoot } : {}),
                     ...(item.configuredCommand ? { configuredCommand: item.configuredCommand } : {}),
                     pathProvenance: item.pathProvenance!,
@@ -6578,7 +6581,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 isAttestableSnapshotFingerprint(reviewSnapshotFingerprint) &&
                 buildGateFingerprint(gateScopeFiles, '') === preValidationScopeFingerprint &&
                 structuredRepair.findings.every(
-                  (finding) => validationDiagnosticRootIsCurrent(finding.pathProvenance) &&
+                  (finding) => validationDiagnosticRootIsCurrent(finding.pathProvenance, finding.validationRoot, finding.validationRootIdentity) &&
                     readGateFileContentMarker(finding.file) === finding.sourceVersion,
                 )
               )
@@ -6614,7 +6617,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 blockerCount: failures.length,
               })
               let debuggerContext = ''
-              if (repairRound >= 1) {
+              const proposalOnly = gateWorkspace?.verificationRepair === true
+              if (!proposalOnly && repairRound >= 1) {
                 const diagnosis = yield {
                   toolName: 'spawn_agents',
                   input: {
@@ -6651,92 +6655,134 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 markActiveWorkStateChanged()
                 break
               }
-              const repair = yield {
-                toolName: 'spawn_agents',
-                input: {
-                  agents: [
-                    {
-                      agent_type: 'repair-editor',
-                      handoff: {
-                        schemaVersion: 1,
-                        taskId:
-                          activeWorkState.repairSessionId ??
-                          'validation-repair',
-                        role: 'repair-editor',
-                        objective:
-                          'Resolve the current validation failures without unrelated changes.',
-                        requirements: diagnosticFindings.map(({ id, text }) => ({ id, text, required: true })),
-                        acceptanceCriteria: [
-                          {
-                            id: 'validation-passes',
-                            behavior:
-                              'Every supplied validation failure is repaired without unrelated changes.',
-                            verification:
-                              'The parent reruns the targeted validation gate on the resulting workspace snapshot.',
-                          },
-                        ],
-                        context: [],
-                        invariants: [
-                          'Read each live target before editing.',
-                          'Write only the concrete diagnostic paths supplied in the handoff.',
-                        ],
-                        nonGoals: ['Unrelated refactors or cleanup.'],
-                        risks: [
-                          'Stale validation diagnostics or overlapping user edits.',
-                        ],
-                        unknowns: [],
-                        findings: diagnosticFindings.map(({ id, text, file, diagnostic }) => ({
-                          id, text, files: [file], snapshotFingerprint: reviewSnapshotFingerprint,
-                          ...(diagnostic ? { diagnostic } : {}),
-                        })),
-                        permissions: {
-                          readablePaths: repairEditorReadablePaths(
-                            [
-                              ...pendingGateFiles,
-                              ...parsed.map((p: { file: string }) => p.file),
+              let repairChangedFiles: string[]
+              let validationRepairReceipt: ReturnType<typeof extractAgentReceipt>
+              if (proposalOnly) {
+                const { toolResult } = yield {
+                  toolName: 'verify_project', includeToolCall: false,
+                  input: { findings: parsed.map(item => ({ file: item.file, code: item.code, line: item.line,
+                    source: item.diagnosticSource, sourceVersion: item.sourceVersion, validationRoot: item.validationRoot ?? '' })) },
+                } as any
+                const result = toolResult?.length === 1 && toolResult[0]?.type === 'json'
+                  ? toolResult[0].value as import('@codebuff/common/util/gate-workspace').GateVerificationRepair : undefined
+                repairChangedFiles = (result?.changedFiles ?? []).flatMap(({ path, postimageSha256 }) => {
+                  const marker = readGateFileContentMarker(path)
+                  return marker.startsWith(`sha256:${postimageSha256}:`) && parsed.some(item =>
+                    item.file === path && item.sourceVersion && item.sourceVersion !== marker) ? [path] : []
+                })
+                if (repairChangedFiles.length) recordChangedFiles(repairChangedFiles, { fromRepair: true })
+                if (result?.status !== 'verified' || !result.liveResultId || !repairChangedFiles.length ||
+                    repairChangedFiles.length !== result.changedFiles.length) {
+                  activeWorkState.currentPhase = 'blocked'
+                  activeWorkState.latestWorkSummary = result?.reason ?? 'No verified live publication was confirmed.'
+                  activeWorkState.nextRequiredAction = 'Resolve the verification blocker before retrying repair.'
+                  markActiveWorkStateChanged()
+                  break
+                }
+              } else {
+                const repair = yield {
+                  toolName: 'spawn_agents',
+                  input: {
+                    agents: [
+                      {
+                        agent_type: 'repair-editor',
+                        handoff: {
+                          schemaVersion: 1,
+                          taskId:
+                            activeWorkState.repairSessionId ??
+                            'validation-repair',
+                          role: 'repair-editor',
+                          objective:
+                            'Resolve the current validation failures without unrelated changes.',
+                          requirements: diagnosticFindings.map(({ id, text }) => ({ id, text, required: true })),
+                          acceptanceCriteria: [
+                            {
+                              id: 'validation-passes',
+                              behavior:
+                                'Every supplied validation failure is repaired without unrelated changes.',
+                              verification:
+                                'The parent reruns the targeted validation gate on the resulting workspace snapshot.',
+                            },
+                          ],
+                          context: [],
+                          invariants: [
+                            'Read each live target before editing.',
+                            'Write only the concrete diagnostic paths supplied in the handoff.',
+                          ],
+                          nonGoals: ['Unrelated refactors or cleanup.'],
+                          risks: [
+                            'Stale validation diagnostics or overlapping user edits.',
+                          ],
+                          unknowns: [],
+                          findings: diagnosticFindings.map(({ id, text, file, diagnostic }) => ({
+                            id, text, files: [file], snapshotFingerprint: reviewSnapshotFingerprint,
+                            ...(diagnostic ? { diagnostic } : {}),
+                          })),
+                          permissions: {
+                            readablePaths: repairEditorReadablePaths(
+                              [
+                                ...pendingGateFiles,
+                                ...parsed.map((p: { file: string }) => p.file),
+                              ],
+                              failures,
+                            ),
+                            writablePaths: normalizeGateFileList(parsed.map((failure) => failure.file)),
+                            allowedTools: [
+                              'read_files',
+                              'read_outline',
+                              'read_subtree',
+                              'edit_transaction',
                             ],
-                            failures,
-                          ),
-                          writablePaths: normalizeGateFileList(parsed.map((failure) => failure.file)),
-                          allowedTools: [
-                            'read_files',
-                            'read_outline',
-                            'read_subtree',
-                            'edit_transaction',
+                          },
+                          workspaceRevision:
+                            mutableAgentState.workspaceState?.revision,
+                          workspaceSnapshotId:
+                            mutableAgentState.workspaceState?.snapshotId,
+                          artifacts: [],
+                          successCriteria: ['Targeted validation passes.'],
+                          constraints: [
+                            'Keep every change causally tied to a supplied failure.',
                           ],
                         },
-                        workspaceRevision:
-                          mutableAgentState.workspaceState?.revision,
-                        workspaceSnapshotId:
-                          mutableAgentState.workspaceState?.snapshotId,
-                        artifacts: [],
-                        successCriteria: ['Targeted validation passes.'],
-                        constraints: [
-                          'Keep every change causally tied to a supplied failure.',
-                        ],
+                        prompt:
+                          buildRepairEditorPrompt(
+                            parsed,
+                            Array.from(pendingGateFiles),
+                          ) +
+                          (debuggerContext
+                            ? `\n\nDebugger diagnosis from the prior repeated failure:\n${debuggerContext}`
+                            : ''),
                       },
-                      prompt:
-                        buildRepairEditorPrompt(
-                          parsed,
-                          Array.from(pendingGateFiles),
-                        ) +
-                        (debuggerContext
-                          ? `\n\nDebugger diagnosis from the prior repeated failure:\n${debuggerContext}`
-                          : ''),
-                    },
-                  ],
-                },
-              } as any
-              const validationRepairReceipt = extractAgentReceipt((repair as any)?.toolResult ?? repair, 'repair-editor')
-              const repairChangedFiles = recordWriterMutations(validationRepairReceipt, { fromRepair: true })
-              const addressesDiagnostic = diagnosticFindings.some(({ id, file }) =>
+                    ],
+                  },
+                } as any
+                validationRepairReceipt = extractAgentReceipt((repair as any)?.toolResult ?? repair, 'repair-editor')
+                repairChangedFiles = recordWriterMutations(validationRepairReceipt, { fromRepair: true })
+              }
+              const addressesDiagnostic = proposalOnly || diagnosticFindings.some(({ id, file }) =>
                 repairChangedFiles.includes(file) && validationRepairReceipt?.findingsAddressed.includes(id),
               )
               if (!addressesDiagnostic) {
+                // Keep the parent's confirmed source citations, not a child's
+                // assertion that a failing diagnostic is already satisfied.
+                // This bounded record is historical navigation, never credit.
+                activeWorkState.unresolvedValidationFindings = parsed.slice(0, 200).map((item, index) => ({
+                  id: diagnosticFindings[index]!.id,
+                  file: item.file,
+                  ...(item.line !== undefined ? { line: item.line } : {}),
+                  ...(item.column !== undefined ? { column: item.column } : {}),
+                  hook: item.source,
+                  ...(item.code !== undefined ? { code: item.code } : {}),
+                  message: item.message.slice(0, 2_000),
+                  ...(item.sourceVersion ? { sourceVersion: item.sourceVersion } : {}),
+                  snapshotFingerprint: reviewSnapshotFingerprint,
+                  ...(validationRepairReceipt ? { repairReceiptId: validationRepairReceipt.receiptId.slice(0, 256) } : {}),
+                  disposition: repairChangedFiles.length === 0 ? 'no-confirmed-mutation' : 'uncorrelated-mutation',
+                }))
                 activeWorkState.currentPhase = 'blocked'
                 activeWorkState.nextRequiredAction = 'Obtain a confirmed mutation on a diagnosed path before rerunning validation.'
                 activeWorkState.latestWorkSummary = repairChangedFiles.length === 0
-                  ? `Validation repair returned no confirmed mutation; unresolved finding(s): ${diagnosticFindings.map(({ id }) => id).slice(0, 8).join(', ')}`
+                  ? `Validation repair returned no confirmed mutation; unresolved finding(s): ${diagnosticFindings.map(({ id, file }) => `${id} (${file})`).slice(0, 8).join(', ')}`
                   : 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
                 markActiveWorkStateChanged()
                 break
@@ -6775,6 +6821,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   continue
                 }
                 rememberGateValidation(recheckedFiles, repairedGateId, rechecked)
+                activeWorkState.unresolvedValidationFindings = []
                 continueGateWithoutInference = true
                 activeWorkState.currentPhase = 'awaiting_review'
                 activeWorkState.nextRequiredAction = ''
@@ -12775,6 +12822,7 @@ type ParsedValidationFailure = {
     range?: ValidationDiagnosticRange;
     sourceVersion?: string;
     validationRoot?: string;
+    validationRootIdentity?: ValidationDiagnosticRootIdentity;
     diagnosticSource?: string;
     pathProvenance?: ValidationDiagnosticPathProvenance;
     configuredCommand?: string;
@@ -12787,7 +12835,7 @@ type ValidationDiagnosticRootIdentity = {
 
 type ValidationDiagnosticPathProvenance = {
     version: 1;
-    basis: 'absolute-project';
+    basis: 'absolute-project' | 'host-cargo-json';
     sourceRoot: string;
     rootIdentity: ValidationDiagnosticRootIdentity;
 };
@@ -12813,6 +12861,7 @@ type StructuredValidationHookFailure = {
     hasStructuredDiagnostics: boolean;
     diagnostics?: unknown;
     validationRoot?: unknown;
+    validationRootIdentity?: unknown;
     configuredCommand?: unknown;
     failureText: string;
 };
@@ -12856,6 +12905,14 @@ function boundedDiagnosticText(value: unknown, maximum = 2000): value is string 
         !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
 }
 
+function validDiagnosticRootIdentity(value: unknown): value is ValidationDiagnosticRootIdentity {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const identity = value as Record<string, unknown>;
+    return typeof identity.dev === 'string' && /^\d{1,32}$/.test(identity.dev) &&
+        typeof identity.ino === 'string' && /^\d{1,32}$/.test(identity.ino);
+}
+
 function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagnosticPathProvenance {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         return false;
@@ -12865,7 +12922,7 @@ function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagn
         return false;
     const rootIdentity = identity as Record<string, unknown>;
     return provenance.version === 1 &&
-        provenance.basis === 'absolute-project' &&
+        (provenance.basis === 'absolute-project' || provenance.basis === 'host-cargo-json') &&
         typeof provenance.sourceRoot === 'string' && provenance.sourceRoot.length <= 1024 &&
         !/[\\:\u0000-\u001f\u007f]/.test(provenance.sourceRoot) &&
         provenance.sourceRoot.split('/').every(part => part !== '.' && part !== '..') &&
@@ -12882,10 +12939,14 @@ function validDiagnosticPathProvenance(value: unknown): value is ValidationDiagn
 function resolveValidationDiagnosticSource(params: {
     file: unknown;
     validationRoot?: unknown;
+    validationRootIdentity?: unknown;
     pathProvenance?: unknown;
     observeSourceVersion: (file: string) => string;
 }): ResolvedValidationDiagnosticSource | undefined {
-    const { file, validationRoot, pathProvenance, observeSourceVersion } = params;
+    const { file, validationRoot, validationRootIdentity, pathProvenance, observeSourceVersion } = params;
+    if ((validationRoot !== undefined || validationRootIdentity !== undefined) &&
+        !validDiagnosticRootIdentity(validationRootIdentity))
+        return undefined;
     if (!boundedDiagnosticText(file, 1024) || !validDiagnosticPathProvenance(pathProvenance))
         return undefined;
     let root: string | undefined;
@@ -12924,6 +12985,7 @@ function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): 
         finding.source,
         finding.configuredCommand ?? '',
         finding.validationRoot ?? '',
+        finding.validationRootIdentity ?? null,
         finding.pathProvenance,
         finding.file,
         finding.range,
@@ -12940,7 +13002,7 @@ function structuredFindingId(finding: Omit<StructuredValidationFailure, 'id'>): 
  * reserved for hooks with NO diagnostics property; malformed structured
  * payloads never fall back to clipped stdout/stderr.
  */
-function collectStructuredValidationFailures(hookFailures: readonly StructuredValidationHookFailure[], resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown) => ResolvedValidationDiagnosticSource | undefined): {
+function collectStructuredValidationFailures(hookFailures: readonly StructuredValidationHookFailure[], resolveSource: (file: unknown, validationRoot?: unknown, pathProvenance?: unknown, validationRootIdentity?: unknown) => ResolvedValidationDiagnosticSource | undefined): {
     findings: StructuredValidationFailure[];
     legacyFailures: string[];
     blockers: string[];
@@ -12955,6 +13017,7 @@ function collectStructuredValidationFailures(hookFailures: readonly StructuredVa
         }
         if (!Array.isArray(hook.diagnostics) || hook.diagnostics.length > 200 ||
             !boundedDiagnosticText(hook.hookName, 256) || !boundedDiagnosticText(hook.command, 4000) ||
+            ((hook.validationRoot !== undefined || hook.validationRootIdentity !== undefined) && !validDiagnosticRootIdentity(hook.validationRootIdentity)) ||
             (hook.configuredCommand !== undefined && (typeof hook.configuredCommand !== 'string' || !/^[a-f0-9]{64}$/.test(hook.configuredCommand)))) {
             blockers.push(`Validation hook "${hook.hookName.slice(0, 256)}" supplied malformed structured diagnostics.`);
             continue;
@@ -12987,7 +13050,7 @@ function collectStructuredValidationFailures(hookFailures: readonly StructuredVa
                 malformed++;
                 continue;
             }
-            const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance);
+            const resolved = resolveSource(diagnostic.file, hook.validationRoot, diagnostic.pathProvenance, hook.validationRootIdentity);
             if (!resolved) {
                 unusable++;
                 continue;
@@ -13004,6 +13067,7 @@ function collectStructuredValidationFailures(hookFailures: readonly StructuredVa
                 diagnosticSource: diagnostic.source,
                 pathProvenance: resolved.pathProvenance,
                 ...(hook.configuredCommand ? { configuredCommand: hook.configuredCommand } : {}),
+                ...(validDiagnosticRootIdentity(hook.validationRootIdentity) ? { validationRootIdentity: { dev: hook.validationRootIdentity.dev, ino: hook.validationRootIdentity.ino } } : {}),
                 ...(resolved.validationRoot ? { validationRoot: resolved.validationRoot } : {}),
                 locationKey: JSON.stringify([
                     hook.hookName, hook.configuredCommand ?? hook.command, resolved.validationRoot ?? '', resolved.file, diagnostic.range,
@@ -16847,16 +16911,38 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return marker
       }
 
-      function validationDiagnosticRootIsCurrent(provenance: unknown): boolean {
+      function validationDiagnosticRootIsCurrent(provenance: unknown, validationRoot?: unknown, validationRootIdentity?: unknown): boolean {
         if (!validDiagnosticPathProvenance(provenance) || typeof gateProjectRoot !== 'string') return false
+        if ((validationRoot !== undefined || validationRootIdentity !== undefined) &&
+          !validDiagnosticRootIdentity(validationRootIdentity)) return false
         try {
           const fs = readGateMarkerBuiltinFs()
           if (!fs) return false
           const root = fs.realpathSync(gateProjectRoot)
           if (gateWorkspace && !gateWorkspace.matchesCheckout(root)) return false
           const stat = fs.lstatSync(root, { bigint: true })
-          return stat.isDirectory() && String(stat.dev) === provenance.rootIdentity.dev &&
-            String(stat.ino) === provenance.rootIdentity.ino
+          if (!stat.isDirectory() || String(stat.dev) !== provenance.rootIdentity.dev ||
+            String(stat.ino) !== provenance.rootIdentity.ino) return false
+          if (validationRoot !== undefined) {
+            if (!boundedDiagnosticText(validationRoot, 1_024) ||
+              /[\\:\u0000-\u001f\u007f]/.test(validationRoot) ||
+              validationRoot.split('/').some(part => !part || part === '.' || part === '..')) return false
+            const path = requirePath()
+            let nested = root
+            // Reject every symlink component, including aliases that stay in-project.
+            for (const component of validationRoot.split('/')) {
+              nested = path.join(nested, component)
+              if (!fs.lstatSync(nested).isDirectory()) return false
+            }
+            if (fs.realpathSync(nested) !== nested) return false
+            const nestedStat = fs.lstatSync(nested, { bigint: true })
+            return validDiagnosticRootIdentity(validationRootIdentity) && nestedStat.isDirectory() &&
+              String(nestedStat.dev) === validationRootIdentity.dev &&
+              String(nestedStat.ino) === validationRootIdentity.ino
+          }
+          return validationRootIdentity === undefined || (validDiagnosticRootIdentity(validationRootIdentity) &&
+            validationRootIdentity.dev === String(stat.dev) && validationRootIdentity.ino === String(stat.ino)
+          )
         } catch {
           return false
         }
@@ -17709,6 +17795,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
                 hasStructuredDiagnostics,
                 diagnostics: hook.diagnostics,
                 validationRoot: hook.validationRoot,
+                validationRootIdentity: hook.validationRootIdentity,
                 configuredCommand: hook.configuredCommandHash,
                 failureText,
               })

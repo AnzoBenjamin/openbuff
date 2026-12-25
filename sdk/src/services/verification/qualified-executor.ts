@@ -28,6 +28,8 @@ import { inspectQualifiedNativeObservations } from './qualified-native-observati
 
 import type { NativeFinalResult } from '../native-exec'
 import type {
+  QualifiedCargoResources,
+  QualifiedCargoSupportingFile,
   QualifiedExecutionIdentity,
   QualifiedExecutionOutcome,
   QualifiedExecutionRefusal,
@@ -47,6 +49,20 @@ export type {
 } from './qualified-types'
 
 const MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+const CARGO_SUPPORT_LIMITS = Object.freeze({ files: 512, perFile: 512 * 1024 * 1024, total: 2 * 1024 ** 3 })
+const FILE_IDENTITY_FIELDS = ['dev', 'ino', 'mode', 'nlink', 'uid', 'gid', 'size', 'mtimeNs', 'ctimeNs'] as const
+type ResourceFileIdentity = Readonly<Pick<fs.BigIntStats, typeof FILE_IDENTITY_FIELDS[number]>>
+type ResourceFile = Readonly<{ path: string; sha256: string; identity: ResourceFileIdentity }>
+type ResourceSelection = Readonly<{ path: string; sha256?: string }>
+type ResourceCaptureOptions = Readonly<{ assertActive?: () => void }>
+type CargoGeneration = Readonly<{
+  rustc: ResourceFile
+  supportingFiles: readonly ResourceFile[]
+  supportingFilesDigest: string
+}>
+const CARGO_RESOURCE_ENV = new Set([
+  'CARGO_HOME', 'CARGO_TARGET_DIR', 'CARGO_NET_OFFLINE', 'CARGO_INCREMENTAL', 'RUSTC', 'RUSTDOC',
+])
 const INPUT_LIMITS = Object.freeze({
   maxFiles: 4096,
   maxBytesPerFile: 8 * 1024 * 1024,
@@ -116,6 +132,193 @@ export function digestQualifiedExecutable(executable: string): string {
   } finally {
     fs.closeSync(fd)
   }
+}
+
+function resourcePath(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0') || Buffer.byteLength(value) > 4096) {
+    throw new Error('Cargo resources require bounded canonical absolute file paths')
+  }
+}
+
+function resourceHash(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) {
+    throw new Error('Cargo resources require lowercase SHA-256 identities')
+  }
+}
+
+function snapshotSupportingPaths(paths: readonly string[], assertActive?: () => void): readonly string[] {
+  assertActive?.()
+  if (!Array.isArray(paths) || paths.length > CARGO_SUPPORT_LIMITS.files) {
+    throw new Error('Cargo supporting files require an explicit array of at most 512 files')
+  }
+  const selected = [...paths]
+  const seen = new Set<string>()
+  for (const selectedPath of selected) {
+    assertActive?.()
+    resourcePath(selectedPath)
+    if (seen.has(selectedPath)) throw new Error('Cargo supporting files must have unique paths')
+    seen.add(selectedPath)
+  }
+  return Object.freeze(selected.sort())
+}
+
+function snapshotSupportingFiles(files: readonly QualifiedCargoSupportingFile[]): readonly QualifiedCargoSupportingFile[] {
+  if (!Array.isArray(files) || files.length > CARGO_SUPPORT_LIMITS.files) {
+    throw new Error('Cargo supporting files require an explicit array of at most 512 files')
+  }
+  const seen = new Set<string>()
+  const captured: QualifiedCargoSupportingFile[] = []
+  for (const file of files) {
+    if (!file || typeof file !== 'object' || Array.isArray(file) || Object.keys(file).some(key => key !== 'path' && key !== 'sha256')) {
+      throw new Error('Cargo supporting files accept only path and sha256 fields')
+    }
+    const { path: selected, sha256 } = file
+    resourcePath(selected)
+    resourceHash(sha256)
+    if (seen.has(selected)) throw new Error('Cargo supporting files must have unique paths')
+    seen.add(selected)
+    captured.push(Object.freeze({ path: selected, sha256 }))
+  }
+  return Object.freeze(captured.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+}
+
+function snapshotCargoResources(resources: QualifiedCargoResources): QualifiedCargoResources {
+  if (!resources || typeof resources !== 'object' || Array.isArray(resources) ||
+    Object.keys(resources).some(key => !['rustc', 'rustcSha256', 'supportingFiles'].includes(key))) {
+    throw new Error('Cargo resources accept only rustc, rustcSha256 and supportingFiles fields')
+  }
+  const { rustc, rustcSha256, supportingFiles } = resources
+  resourcePath(rustc)
+  resourceHash(rustcSha256)
+  const files = snapshotSupportingFiles(supportingFiles)
+  if (files.some(file => file.path === rustc)) throw new Error('Cargo rustc must be distinct from supporting files')
+  return Object.freeze({ rustc, rustcSha256, supportingFiles: files })
+}
+
+function fileIdentity(stat: fs.BigIntStats): ResourceFileIdentity {
+  return Object.freeze(Object.fromEntries(FILE_IDENTITY_FIELDS.map(key => [key, stat[key]]))) as ResourceFileIdentity
+}
+
+function assertResourceIdentity(expected: ResourceFileIdentity, observed: ResourceFileIdentity): void {
+  if (FILE_IDENTITY_FIELDS.some(key => expected[key] !== observed[key])) {
+    throw new Error('Cargo resource file generation changed')
+  }
+}
+
+function observeResourceFile(selected: string, maxBytes: number, executable = false): ResourceFileIdentity {
+  canonicalPrivatePath(selected, 'Cargo resource')
+  const stat = fs.lstatSync(selected, { bigint: true })
+  if (!stat.isFile() || stat.size < (executable ? 1n : 0n) || stat.size > BigInt(maxBytes)) {
+    throw new Error('Cargo resource must be a bounded regular file')
+  }
+  return fileIdentity(stat)
+}
+
+/** Bounded streaming read; pin both the descriptor and the canonical path generation. */
+function captureResourceFile(
+  file: ResourceSelection,
+  initial: ResourceFileIdentity,
+  maxBytes: number,
+  executable = false,
+  assertActive?: () => void,
+): ResourceFile {
+  assertActive?.()
+  assertResourceIdentity(initial, observeResourceFile(file.path, maxBytes, executable))
+  assertActive?.()
+  const fd = fs.openSync(file.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    assertActive?.()
+    const before = fs.fstatSync(fd, { bigint: true })
+    if (!before.isFile()) throw new Error('Cargo resource is not a regular file')
+    assertResourceIdentity(initial, before)
+    const hash = createHash('sha256')
+    const buffer = Buffer.alloc(Math.min(1024 * 1024, Number(before.size)))
+    for (let offset = 0; offset < Number(before.size);) {
+      assertActive?.()
+      const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, Number(before.size) - offset), offset)
+      assertActive?.()
+      if (count === 0) throw new Error('Cargo resource changed during streaming read')
+      hash.update(buffer.subarray(0, count))
+      offset += count
+    }
+    assertActive?.()
+    assertResourceIdentity(initial, fs.fstatSync(fd, { bigint: true }))
+    assertResourceIdentity(initial, observeResourceFile(file.path, maxBytes, executable))
+    const sha256 = hash.digest('hex')
+    assertActive?.()
+    if (file.sha256 !== undefined && sha256 !== file.sha256) throw new Error('Cargo resource SHA-256 differs from the host-selected identity')
+    return Object.freeze({ path: file.path, sha256, identity: initial })
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/** Shared reader for path-only selection and expected-hash verification. Inputs are snapshotted by callers. */
+function captureSupportingFiles(selected: readonly ResourceSelection[], assertActive?: () => void) {
+  assertActive?.()
+  let total = 0
+  // Check the entire size budget before streaming any large file.
+  const planned = selected.map(file => {
+    assertActive?.()
+    const identity = observeResourceFile(file.path, CARGO_SUPPORT_LIMITS.perFile)
+    assertActive?.()
+    total += Number(identity.size)
+    if (total > CARGO_SUPPORT_LIMITS.total) throw new Error('Cargo supporting files exceed the 2 GiB total byte limit')
+    return { file, identity }
+  })
+  const captured = Object.freeze(planned.map(({ file, identity }) =>
+    captureResourceFile(file, identity, CARGO_SUPPORT_LIMITS.perFile, false, assertActive)))
+  for (const file of captured) {
+    assertActive?.()
+    assertResourceIdentity(file.identity, observeResourceFile(file.path, CARGO_SUPPORT_LIMITS.perFile))
+  }
+  const manifest = Object.freeze({
+    files: captured,
+    digest: digest(JSON.stringify(captured.map(file => [file.path, file.sha256]))),
+  })
+  assertActive?.()
+  return manifest
+}
+
+/** Select exactly the host's paths; no autodiscovery or runtime-closure certification. */
+export function captureQualifiedSupportingFiles(
+  paths: readonly string[],
+  options: ResourceCaptureOptions = {},
+): Readonly<{ files: readonly QualifiedCargoSupportingFile[]; digest: string }> {
+  const { assertActive } = options
+  const selected = snapshotSupportingPaths(paths, assertActive).map(selectedPath => Object.freeze({ path: selectedPath }))
+  const captured = captureSupportingFiles(selected, assertActive)
+  const files = Object.freeze(captured.files.map(file => Object.freeze({ path: file.path, sha256: file.sha256 })))
+  assertActive?.()
+  return Object.freeze({ files, digest: captured.digest })
+}
+
+/** Internal host-manifest helper: hashes exactly selected files, never discovers a runtime closure. */
+export function digestQualifiedSupportingFiles(files: readonly QualifiedCargoSupportingFile[]): string {
+  return captureSupportingFiles(snapshotSupportingFiles(files)).digest
+}
+
+function captureCargoGeneration(resources: QualifiedCargoResources, assertActive: () => void): CargoGeneration {
+  assertActive()
+  const selected = { path: resources.rustc, sha256: resources.rustcSha256 }
+  const initial = observeResourceFile(selected.path, MAX_EXECUTABLE_BYTES, true)
+  const rustc = captureResourceFile(selected, initial, MAX_EXECUTABLE_BYTES, true, assertActive)
+  const supporting = captureSupportingFiles(resources.supportingFiles, assertActive)
+  assertActive()
+  assertResourceIdentity(rustc.identity, observeResourceFile(rustc.path, MAX_EXECUTABLE_BYTES, true))
+  assertActive()
+  return Object.freeze({ rustc, supportingFiles: supporting.files, supportingFilesDigest: supporting.digest })
+}
+
+function assertCargoGeneration(resources: QualifiedCargoResources, expected: CargoGeneration, assertActive: () => void): void {
+  const observed = captureCargoGeneration(resources, assertActive)
+  assertResourceIdentity(expected.rustc.identity, observed.rustc.identity)
+  if (expected.supportingFilesDigest !== observed.supportingFilesDigest) throw new Error('Cargo supporting files changed')
+  expected.supportingFiles.forEach((file, index) => {
+    assertActive()
+    assertResourceIdentity(file.identity, observed.supportingFiles[index]!.identity)
+  })
+  assertActive()
 }
 
 export function buildScopedVerificationEnvironment(request: {
@@ -394,17 +597,43 @@ function requestRelativeWorkingDirectory(value: string | undefined): string {
 export async function executeQualifiedVerification(
   request: QualifiedExecutionRequest,
 ): Promise<QualifiedExecutionOutcome> {
+  const startedAt = performance.now()
   const rejected = validateRequest(request)
   if (rejected) return rejected
-  const host = request.host!
-  const startedAt = performance.now()
-  let allocation: QualifiedInputAllocation | undefined
+  const deadlineAt = startedAt + request.timeoutMs
   const termination: { reason: StopReason } = { reason: 'normal-leader-exit' }
   const prepareCancellation = new AbortController()
   const onRequestAbort = () => {
     if (termination.reason !== 'deadline') termination.reason = 'owner-cancel'
     prepareCancellation.abort(new Error('Qualified verification cancelled'))
   }
+  const onDeadline = () => {
+    termination.reason = 'deadline'
+    prepareCancellation.abort(new Error('Qualified execution deadline exhausted'))
+  }
+  // Timers cannot fire during synchronous hashing. Sample the absolute deadline and
+  // caller signal around each bounded read, including after native cleanup completes.
+  const assertCargoActive = () => {
+    if (performance.now() >= deadlineAt) onDeadline()
+    if (request.signal?.aborted) onRequestAbort()
+    prepareCancellation.signal.throwIfAborted()
+  }
+  // Capture nested request data and verify every selected file before allocating or launching.
+  let cargoResources: QualifiedCargoResources | undefined
+  let cargoGeneration: CargoGeneration | undefined
+  try {
+    if (request.cargoResources !== undefined) {
+      cargoResources = snapshotCargoResources(request.cargoResources)
+      cargoGeneration = captureCargoGeneration(cargoResources, assertCargoActive)
+    }
+  } catch (error) {
+    return refused(
+      termination.reason === 'normal-leader-exit' ? 'INVALID_CARGO_RESOURCES' : 'NATIVE_ENFORCEMENT_UNAVAILABLE',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+  const host = request.host!
+  let allocation: QualifiedInputAllocation | undefined
   request.signal?.addEventListener('abort', onRequestAbort, { once: true })
   if (request.signal?.aborted) onRequestAbort()
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -429,6 +658,10 @@ export async function executeQualifiedVerification(
       includeFiles: request.includeFiles,
     })
     assertQualifiedAllocation(allocation)
+    if (request.toolchainIdentity?.inputDigest !== undefined &&
+        request.toolchainIdentity.inputDigest !== allocation.ownershipDigest) {
+      throw new Error('Input bytes differ from the qualified compiler decision')
+    }
     if (request.readOnlyCacheDir) {
       const cache = canonicalPrivatePath(
         request.readOnlyCacheDir,
@@ -476,21 +709,44 @@ export async function executeQualifiedVerification(
         'Verification working directory is not owned by the snapshot',
       )
     }
-    const environment = buildScopedExecutionEnvironment({
+    const safeEnvironment = buildScopedExecutionEnvironment({
       ambient: request.ambientEnvironment ?? {},
-      explicit: request.extraEnv ?? {},
+      explicit: cargoResources
+        ? Object.fromEntries(Object.entries(request.extraEnv ?? {}).filter(([name]) => !CARGO_RESOURCE_ENV.has(name.toUpperCase())))
+        : request.extraEnv ?? {},
       path: request.extraEnv?.PATH ?? '/usr/bin:/bin',
       scratchDirectory: allocation.scratchDir,
       ...(request.readOnlyCacheDir
         ? { readOnlyCacheDirectory: request.readOnlyCacheDir }
         : {}),
     })
+    let environment = safeEnvironment
+    if (cargoResources) {
+      for (const directory of ['home', 'tmp', 'cargo-home', 'cargo-target']) {
+        fs.mkdirSync(path.join(allocation.scratchDir, directory), { recursive: true, mode: 0o700 })
+      }
+      // Typed resource locations win after explicit safe environment selection.
+      // No RUSTDOC selection, argument expansion, callback or string template is admitted here.
+      const entries = Object.entries({
+        ...safeEnvironment.env,
+        CARGO_HOME: path.join(allocation.scratchDir, 'cargo-home'),
+        CARGO_TARGET_DIR: path.join(allocation.scratchDir, 'cargo-target'),
+        CARGO_NET_OFFLINE: 'true',
+        CARGO_INCREMENTAL: '0',
+        RUSTC: cargoResources.rustc,
+      }).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      environment = Object.freeze({ ...safeEnvironment, env: Object.freeze(Object.fromEntries(entries)), digest: digest(JSON.stringify(entries)) })
+    }
     identity = Object.freeze({
       executable: request.executable,
       executableSha256,
       argumentDigest: digest(JSON.stringify(request.args)),
       environmentDigest: environment.digest,
       inputDigest: allocation.ownershipDigest,
+      paths: Object.freeze({ inputRoot: allocation.inputRoot, workingDirectory: cwd, scratchDir: allocation.scratchDir }),
+      ...(cargoResources && cargoGeneration
+        ? { cargo: Object.freeze({ rustc: cargoResources.rustc, rustcSha256: cargoResources.rustcSha256, supportingFilesDigest: cargoGeneration.supportingFilesDigest }) }
+        : {}),
       ...(request.readOnlyCacheDir && registration.cache
         ? { cacheDigest: registration.cache.identity }
         : {}),
@@ -512,17 +768,16 @@ export async function executeQualifiedVerification(
         executableSha256,
         environmentDigest: environment.digest,
         inputDigest: allocation.ownershipDigest,
-        validateBeforeEntry: () => assertQualifiedAllocation(allocation!),
+        ...(cargoResources ? { scratchRefer: allocation.scratchDir } : {}),
+        validateBeforeEntry: () => {
+          if (cargoResources) assertCargoActive()
+          assertQualifiedAllocation(allocation!)
+          if (cargoResources && cargoGeneration) assertCargoGeneration(cargoResources, cargoGeneration, assertCargoActive)
+        },
       },
     })
     if (!bound.ok) throw new Error(bound.cause)
     const executionContext = bound.value
-    const onDeadline = () => {
-      termination.reason = 'deadline'
-      prepareCancellation.abort(
-        new Error('Qualified execution deadline exhausted'),
-      )
-    }
     timer = setTimeout(onDeadline, Math.min(remainingMs, 0x7fffffff))
     const prepared = prepareNodeLaunch({
       executionContext,
@@ -639,9 +894,25 @@ export async function executeQualifiedVerification(
   } catch (error) {
     failure ??= error instanceof Error ? error.message : String(error)
   }
+  let unchangedCargo = !cargoResources
+  if (cargoResources && cargoGeneration) {
+    try {
+      assertCargoGeneration(cargoResources, cargoGeneration, assertCargoActive)
+      unchangedCargo = true
+    } catch (error) {
+      failure ??= error instanceof Error ? error.message : String(error)
+    }
+  }
   const unchangedCache = !request.readOnlyCacheDir || registration?.cache?.verify() === true
   const privateScratch = scopeCleanup?.status === 'complete' && cleanupInput(allocation)
   const sealedExecutable = native.sealedExecutableSha256 === identity.executableSha256
+  if (cargoResources) {
+    try {
+      assertCargoActive()
+    } catch (error) {
+      failure ??= error instanceof Error ? error.message : String(error)
+    }
+  }
   const stopped =
     termination.reason === 'deadline'
       ? 'timeout'
@@ -652,7 +923,7 @@ export async function executeQualifiedVerification(
     scopeCleanup?.status === 'complete' &&
     observations.cleanupComplete &&
     privateScratch
-  const stable = unchangedInput && unchangedExecutable && unchangedCache
+  const stable = unchangedInput && unchangedExecutable && unchangedCache && unchangedCargo
   const eligible =
     complete &&
     observations.outputComplete &&
@@ -681,6 +952,9 @@ export async function executeQualifiedVerification(
     output: { stdout: observations.stdout, stderr: observations.stderr },
     identity: Object.freeze({
       ...identity,
+      ...(identity.cargo && unchangedCargo
+        ? { cargo: Object.freeze({ ...identity.cargo, postRunSupportingFilesDigest: identity.cargo.supportingFilesDigest, postRunRustcSha256: identity.cargo.rustcSha256 }) }
+        : {}),
       ...(unchangedInput ? { postRunInputDigest: identity.inputDigest } : {}),
       ...(unchangedExecutable
         ? { postRunExecutableSha256: identity.executableSha256 }

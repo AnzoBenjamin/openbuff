@@ -8,7 +8,7 @@ import {
   deriveProjectOnlyReadPolicy,
 } from '@codebuff/common/util/project-path-containment'
 import { bindFilesystemSandbox } from '@codebuff/common/util/filesystem-sandbox'
-import { bindHostFileSystem } from '../services/host-filesystem'
+import { bindHostFileSystem, hasHostProcessFileSystem } from '../services/host-filesystem'
 import { createNodeFileSystem } from '../tools/node-filesystem'
 import { getFilesStructured } from '../tools/read-files'
 import { listDirectory, supportsStreamDirectory } from '../tools/list-directory'
@@ -49,6 +49,7 @@ function views(options: Parameters<typeof createNodeFileSystem>[0] = {}) {
 describe('opened-target strict project read views', () => {
   test('benign byte/text/directory reads retain bounded view contracts', async () => {
     const { strict } = views()
+    expect(hasHostProcessFileSystem(strict)).toBe(false)
     const target = path.join(project, 'src', 'source.ts')
     expect(await strict.readFile(target, 'utf8')).toBe('first\nsecond\nthird\n')
     expect(

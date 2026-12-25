@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { artifactId, type EvaluationArtifactSink } from './evaluation-artifacts'
 
-import { withTimeout } from '@codebuff/common/util/promise'
 import { z } from 'zod/v4'
 
 import {
@@ -258,29 +257,22 @@ async function runSingleJudge(
   const judgeAgent = judgeAgents[judgeAgentId]
   const agentOutput: string[] = []
   try {
-    const controller = new AbortController()
-    const judgeResult = await withTimeout(
-      client.run({
-        signal: controller.signal,
-        env: input.env,
-        inheritEnv: input.inheritEnv,
-        agent: judgeAgent.id,
-        prompt: judgePrompt,
-        agentDefinitions: Object.values(judgeAgents),
-        handleEvent: (event) => {
-          if (event.type === 'text') {
-            agentOutput.push(event.text)
-          } else if (event.type === 'tool_call') {
-            agentOutput.push(JSON.stringify(event, null, 2))
-          } else if (event.type === 'error') {
-            console.warn(`[Judge ${judgeAgentId}] Error event:`, event.message)
-          }
-        },
-      }),
-      20 * 60 * 1000,
-      'Judge agent timed out after 20 minutes',
-      { controller },
-    )
+    const judgeResult = await client.run({
+      env: input.env,
+      inheritEnv: input.inheritEnv,
+      agent: judgeAgent.id,
+      prompt: judgePrompt,
+      agentDefinitions: Object.values(judgeAgents),
+      handleEvent: (event) => {
+        if (event.type === 'text') {
+          agentOutput.push(event.text)
+        } else if (event.type === 'tool_call') {
+          agentOutput.push(JSON.stringify(event, null, 2))
+        } else if (event.type === 'error') {
+          console.warn(`[Judge ${judgeAgentId}] Error event:`, event.message)
+        }
+      },
+    })
 
     if (judgeResult.output.type !== 'structuredOutput') {
       console.error(

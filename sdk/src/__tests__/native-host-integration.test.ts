@@ -26,6 +26,7 @@ import {
 } from '../services/execution-launch'
 import {
   calibrateNativeClock,
+  encodeNativeFrame,
   joinNativeScopeCleanup,
   nativeFilterSha256,
   NativeFrameDecoder,
@@ -189,8 +190,11 @@ function target(
   }
 }
 
-/** Pending monitor fixture deliberately emits no spawn or native control report. */
-function pendingMonitor() {
+/** Pending monitor emits no target-entry report; handshake replies are opt-in DI. */
+function pendingMonitor(options: {
+  pid?: number
+  filterDigests?: Readonly<{ deny: string; inherit: string }>
+} = {}) {
   const stdout = new PassThrough(),
     stderr = new PassThrough(),
     stdin = new PassThrough()
@@ -199,15 +203,36 @@ function pendingMonitor() {
   const sent: Record<string, unknown>[] = [],
     kills: string[] = []
   let closed = false
+  let resolvePrepare!: (frame: Record<string, unknown>) => void
+  const prepared = new Promise<Record<string, unknown>>((resolve) => {
+    resolvePrepare = resolve
+  })
   const control = new Writable({
     write(bytes, _encoding, done) {
-      sent.push(...decoder.push(Buffer.from(bytes)))
+      const frames = decoder.push(Buffer.from(bytes))
+      sent.push(...frames)
       done()
+      for (const frame of frames) {
+        if (frame.type === 'initialize' && options.filterDigests) {
+          queueMicrotask(() => {
+            if (!closed)
+              reports.write(encodeNativeFrame({
+                type: 'initialized',
+                execProtocol: 'openbuff.exec.v1',
+                workspaceProtocol: '1',
+                crateVersion: '0.1.0',
+                platform: 'linux-x64-gnu',
+                filterDigests: options.filterDigests,
+              }))
+          })
+        }
+        if (frame.type === 'prepare') resolvePrepare(frame)
+      }
       if (sent.some((frame) => frame.type === 'stop')) queueMicrotask(finish)
     },
   })
   const state = Object.assign(new EventEmitter(), {
-    pid: 42_424_321,
+    pid: options.pid ?? 42_424_321,
     stdin,
     stdout,
     stderr,
@@ -242,9 +267,11 @@ function pendingMonitor() {
   const calls: Array<{ executable: string; argv: readonly string[] }> = []
   const spawn: CodebuffSpawn = (executable, argv = []) => {
     calls.push({ executable, argv })
+    if (options.pid !== undefined)
+      queueMicrotask(() => state.emit('spawn'))
     return state as unknown as ChildProcess
   }
-  return { spawn, sent, kills, calls, finish }
+  return { spawn, sent, kills, calls, finish, prepared }
 }
 
 describe('SDK native host selection and capture', () => {
@@ -682,6 +709,91 @@ describe('SDK native host selection and capture', () => {
 })
 
 describe('SDK native dispatch and resource cleanup ownership', () => {
+  for (const network of ['deny', 'inherit'] as const)
+    test(`stale v1 deny filter ${network === 'deny' ? 'refuses before prepare or target entry' : 'remains compatible with unchanged inherit handshake'}`, async () => {
+      const f = await fixture()
+      const runtime = await createNativeRunCleanupFixture(f.clock)
+      const filterDigests = {
+        deny: '9dd8d9f9dff7061c7678ef8a7c73187c0bd95b23b845f5a33643c2f9610418b1',
+        inherit: 'e37993f735cb14741f6323ca75ec941189dfbb26e301796f0799858b80799bf7',
+      }
+      const monitor = pendingMonitor({
+        pid: runtime.identityChild.pid!,
+        filterDigests,
+      })
+      let portableCalls = 0
+      try {
+        const host = executionValue(f.host({
+          nativeExecution: { ...runtime.native, network },
+          profile: nativeProfile({
+            policy: network === 'deny' ? 'workspace-write' : 'full-access',
+            allowBackendFallback: true,
+          }),
+          spawn: monitor.spawn,
+        }).result)
+        const launch = executionValue(prepareNodeLaunch(
+          target(executionValue(host.directOperation()).executionContext),
+        ))
+        expect(launch.facts().profile.selected?.backend).toBe('native-exec')
+        expect(nativeFilterSha256('deny')).toBe(
+          '0dcdf1468bfbc851c4301086956d84fe065ab5200e3edbc03067ffec84b39753',
+        )
+        expect(nativeFilterSha256('inherit')).toBe(filterDigests.inherit)
+        const handle = executionValue(dispatchNodeLaunch(
+          executionValue(await admitNodeLaunch(launch)),
+          () => {
+            portableCalls++
+            throw new Error('portable fallback must not run')
+          },
+        ))
+        if (network === 'deny') {
+          for (const refusal of [await handle.started, await handle.nativeResult!]) {
+            expect(refusal.ok).toBe(false)
+            if (refusal.ok) throw new Error('Stale filter unexpectedly admitted target entry')
+            expect(refusal.reason).toBe('unavailable')
+            expect(refusal.cause).toContain('Native initialized protocol/build/filter mismatch')
+          }
+          expect(monitor.sent.map((frame) => frame.type)).toEqual([
+            'initialize', 'stop',
+          ])
+          expect(monitor.sent[1]).toEqual({
+            type: 'stop', reason: 'adapter-error',
+          })
+        } else {
+          const prepare = await monitor.prepared
+          const plan = JSON.parse(String(prepare.planJson))
+          expect(plan.network).toBe('inherit')
+          expect(plan.filterDigest).toBe(filterDigests.inherit)
+          expect(monitor.sent.map((frame) => frame.type)).toEqual([
+            'initialize', 'prepare',
+          ])
+          monitor.finish()
+          expect(await handle.started).toMatchObject({
+            ok: false,
+            reason: 'unavailable',
+            cause: 'Native monitor closed before target entry',
+          })
+          await handle.nativeResult!
+        }
+        expect(monitor.calls).toHaveLength(1)
+        expect(monitor.calls[0].executable).toBe('/proc/self/fd/5')
+        expect(portableCalls).toBe(0)
+        expect(runtime.portable.calls).toHaveLength(0)
+        expect(host.events.filter(
+          (event) => event.phase === 'native-transport-observed',
+        )).toHaveLength(1)
+        expect(host.events.filter((event) =>
+          event.phase === 'native-prepared' ||
+          event.phase === 'native-entry-committed' ||
+          event.phase === 'spawn-observed',
+        )).toEqual([])
+        expect(launch.facts().profile.active).toBeNull()
+      } finally {
+        monitor.finish()
+        await runtime.dispose()
+      }
+    })
+
   test('actual SDK unavailable run retains unknown cleanup and independent live run excludes its transferred job', async () => {
     const f = await fixture()
     const runtime = await createNativeRunCleanupFixture(f.clock)

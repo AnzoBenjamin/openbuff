@@ -20,6 +20,8 @@ import {
   throwIfAborted,
   withFilesystemSlot,
 } from './concurrency'
+import { hasHostProcessFileSystem } from '../services/host-filesystem'
+import { discoverCargoHookOwners, type CargoHookOwner } from './cargo-hook-ownership'
 import { parseLanguageDiagnostics } from './language-diagnostics'
 import { runTerminalCommand, terminalRefusalKind } from './run-terminal-command'
 import { executionRefusalSchema } from '@codebuff/common/tools/params/execution-refusal'
@@ -57,6 +59,45 @@ export type FileChangeHook = {
   contractGroup?: string
   /** Literal workspace-relative files or directories that must not be used by overlapping hooks. */
   sharedOutputs?: readonly string[]
+}
+
+// Only compile-only clippy is registered: test binaries can forge compiler JSON
+// in captured runtime output. No new relative-path trust is given to test runs.
+// Authority belongs only to these exact frozen inference objects. Capturing,
+// spreading, serializing, or configuring an identical command does not copy it.
+type CompilerOrigin = NonNullable<DiagnosticPathContext['compilerOrigin']>
+const inferredCompilers = new WeakMap<FileChangeHook, CompilerOrigin['kind']>()
+function compilerHook(hook: FileChangeHook, kind: CompilerOrigin['kind']): FileChangeHook {
+  inferredCompilers.set(hook, kind)
+  return Object.freeze(hook)
+}
+
+const inferredCargoHooks = new WeakMap<FileChangeHook, string>()
+const inferredCargoFamily = new WeakSet<FileChangeHook>()
+const inferredCargoOwners = new WeakMap<FileChangeHook, CargoHookOwner>()
+function inferredCargoHook(hook: FileChangeHook, manifest: string | undefined): FileChangeHook {
+  Object.freeze(hook)
+  if (manifest !== undefined) inferredCargoHooks.set(hook, manifest)
+  return hook
+}
+
+function cargoFamilyHooks(manifest: string | undefined, owner?: CargoHookOwner): FileChangeHook[] {
+  const scope = owner?.root ? { root: owner.root } : {}
+  const hooks = [
+    { name: 'cargo fmt', command: 'cargo fmt --check', filePattern: '**/*.rs', ...scope },
+    inferredCargoHook({
+      name: 'cargo clippy',
+      command: 'cargo clippy --all-targets --all-features --message-format=json -- -D warnings',
+      filePattern: '**/*.rs', ...scope,
+    }, manifest),
+    { name: 'cargo test', command: 'cargo test --workspace --all-targets --message-format=json', filePattern: '**/*.rs', ...scope },
+  ]
+  for (const hook of hooks) {
+    Object.freeze(hook)
+    inferredCargoFamily.add(hook)
+    if (owner) inferredCargoOwners.set(hook, owner)
+  }
+  return hooks
 }
 
 export function captureFileChangeHook(hook: Readonly<FileChangeHook>): Readonly<FileChangeHook> {
@@ -607,23 +648,7 @@ function inferHooksFromSnapshot(snapshot: ManifestSnapshot): FileChangeHook[] {
   }
 
   if (snapshot.existing.has('Cargo.toml')) {
-    hooks.push(
-      {
-        name: 'cargo fmt',
-        command: 'cargo fmt --check',
-        filePattern: '**/*.rs',
-      },
-      {
-        name: 'cargo clippy',
-        command: 'cargo clippy --all-targets --all-features -- -D warnings',
-        filePattern: '**/*.rs',
-      },
-      {
-        name: 'cargo test',
-        command: 'cargo test --workspace --all-targets',
-        filePattern: '**/*.rs',
-      },
-    )
+    hooks.push(...cargoFamilyHooks(snapshot.contents.get('Cargo.toml')))
   }
 
   hooks.push(...inferPythonHooks(snapshot))
@@ -701,11 +726,12 @@ function inferPackageJsonHooks(
       filePattern: '**/*.{ts,tsx,mts,cts}',
     })
   } else if ('typescript' in dependencies) {
-    hooks.push({
+    const hook = {
       name: 'typecheck',
       command: localPackageExecutableCommand(packageRunner, 'tsc', '--noEmit'),
       filePattern: '**/*.{ts,tsx,mts,cts}',
-    })
+    }
+    hooks.push(packageRunner === 'bun' || packageRunner === 'npm' ? compilerHook(hook, 'tsc') : hook)
   }
 
   return hooks
@@ -873,12 +899,12 @@ function inferPhpHooks(snapshot: ManifestSnapshot): FileChangeHook[] {
       filePattern: '**/*.php',
     })
   } else {
-    hooks.push({
+    hooks.push(compilerHook({
       name: 'php syntax',
       command: 'php -l',
       filePattern: '**/*.php',
       runPerFile: true,
-    })
+    }, 'php-lint'))
   }
   return hooks
 }
@@ -1691,6 +1717,143 @@ function hookExecutionStatus(value: Record<string, unknown>, cwd: string): Termi
     : { version: 1, kind: legacyKind }
 }
 
+const CARGO_METADATA_COMMAND = 'cargo metadata --no-deps --offline --format-version 1'
+const MAX_CARGO_METADATA_BYTES = 512_000
+
+async function readCargoManifest(manifestPath: string) {
+  try {
+    const physical = await realpath(manifestPath)
+    const handle = await fs.promises.open(manifestPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.size > BigInt(MAX_MANIFEST_BYTES)) return undefined
+      const bytes = Buffer.alloc(Number(info.size) + 1)
+      let bytesRead = 0
+      while (bytesRead < bytes.length) {
+        const result = await handle.read(bytes, bytesRead, bytes.length - bytesRead, bytesRead)
+        if (!result.bytesRead) break
+        bytesRead += result.bytesRead
+      }
+      const after = await handle.stat({ bigint: true })
+      if (bytesRead !== Number(info.size) || after.dev !== info.dev || after.ino !== info.ino ||
+          after.size !== info.size || after.mtimeNs !== info.mtimeNs || after.ctimeNs !== info.ctimeNs ||
+          await realpath(manifestPath) !== physical) return undefined
+      return { physical, bytes: bytes.subarray(0, bytesRead), dev: info.dev, ino: info.ino }
+    } finally { await handle.close() }
+  } catch { return undefined }
+}
+
+// Only observe host-selected paths, never arbitrary output text. Missing files,
+// aliases, replacements and budget overflow retain diagnostics without provenance.
+async function captureDiagnosticFiles(
+  project: string, files: readonly string[], owner: CargoHookOwner | undefined, signal?: AbortSignal,
+) {
+  const paths = new Set(files)
+  if (paths.size > 64) paths.clear()
+  if (owner) {
+    // Record possible workspace manifests *before* metadata selects the ancestor.
+    let dir = owner.canonicalRoot
+    while (dir !== project && dir !== path.dirname(dir)) {
+      dir = path.dirname(dir)
+      paths.add(path.relative(project, path.join(dir, 'Cargo.toml')))
+    }
+  }
+  const observe = (absolute: string) => withFilesystemSlot(async () => {
+    const info = await lstat(absolute, { bigint: true })
+    if (!info.isFile() || info.nlink !== 1n || await realpath(absolute) !== absolute) return undefined
+    const parent = await lstat(path.dirname(absolute), { bigint: true })
+    return [parent.dev, parent.ino, info.dev, info.ino, info.size, info.ctimeNs, info.mtimeNs].join(':')
+  }, signal).catch(() => undefined)
+  const before = new Map<string, string>()
+  for (const file of paths) {
+    throwIfAborted(signal)
+    if (file.length > 1024 || /[\\:\x00-\x1f\x7f<>]/.test(file) ||
+        file.split('/').some(part => !part || part === '.' || part === '..')) continue
+    const generation = await observe(path.join(project, file))
+    if (generation) before.set(file, generation)
+  }
+  return async (workspace?: string) => {
+    const sources = new Map<string, string>()
+    for (const [file, generation] of before) {
+      throwIfAborted(signal)
+      const absolute = path.join(project, file)
+      if (await observe(absolute) !== generation) continue
+      if (owner && workspace && workspace !== owner.canonicalRoot && file.endsWith('.rs')) {
+        const spelling = path.relative(workspace, absolute)
+        let ambiguous = false
+        for (const base of new Set([owner.canonicalRoot, project])) {
+          if (base === workspace) continue
+          try { await withFilesystemSlot(() => lstat(path.join(base, spelling)), signal); ambiguous = true }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') ambiguous = true }
+        }
+        if (ambiguous) continue
+      }
+      sources.set(file, absolute)
+    }
+    if (workspace && owner && workspace !== owner.canonicalRoot &&
+        !sources.has(path.relative(project, path.join(workspace, 'Cargo.toml')))) sources.clear()
+    return sources
+  }
+}
+
+async function cargoMetadataOrigin(
+  out: unknown, executionRoot: string, manifestPath: string, project: string,
+): Promise<DiagnosticPathContext['cargoOrigin']> {
+  if (!Array.isArray(out) || out.length !== 1 || out[0]?.type !== 'json') return undefined
+  const value = out[0].value
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const refusal = executionRefusalSchema.safeParse(value.executionRefusal)
+  if (refusal.success) throw new ExecutionRefusalError(refusal.data)
+  const status = hookExecutionStatus(value, executionRoot)
+  if (['cancelled', 'refused', 'timed-out'].includes(status.kind))
+    throw new ExecutionRefusalError(executionRefusal(
+      status.kind === 'cancelled' ? 'cancelled' : status.kind === 'timed-out' ? 'deadline-exhausted' : 'denied',
+      'Cargo origin metadata execution was refused or stopped.',
+    ))
+  // Require typed confirmed exit, not a synthetic exitCode-only legacy receipt.
+  if (value.command !== CARGO_METADATA_COMMAND || value.startingCwd !== executionRoot || value.executionStatus?.kind !== 'exited' ||
+      value.executionStatus.source !== 'host' ||
+      status.kind !== 'exited' || status.exitCode !== 0 ||
+      !terminalCommandOutputSchema.safeParse(value).success ||
+      typeof value.stdout !== 'string' || Buffer.byteLength(value.stdout) > MAX_CARGO_METADATA_BYTES) return undefined
+  let data: unknown
+  try { data = JSON.parse(value.stdout) } catch { return undefined }
+  const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+  if (!record(data) || typeof data.workspace_root !== 'string' ||
+      !Array.isArray(data.packages) || !data.packages.length || data.packages.length > 64 ||
+      !Array.isArray(data.workspace_members) || data.workspace_members.length !== data.packages.length) return undefined
+  const workspaceRoot = data.workspace_root
+  const within = (root: string, file: string) => file === root || file.startsWith(`${root}${path.sep}`)
+  if (!within(project, workspaceRoot) || !within(workspaceRoot, executionRoot) ||
+      await realpath(workspaceRoot).catch(() => undefined) !== workspaceRoot) return undefined
+  const members = new Set(data.workspace_members)
+  const manifests = new Set<string>()
+  const targetPaths: string[] = []
+  let packageId: string | undefined
+  let targets = 0
+  for (const pkg of data.packages) {
+    if (!record(pkg) || typeof pkg.id !== 'string' || !pkg.id || !members.delete(pkg.id) ||
+        typeof pkg.manifest_path !== 'string' || path.basename(pkg.manifest_path) !== 'Cargo.toml' ||
+        !within(workspaceRoot, pkg.manifest_path) || manifests.has(pkg.manifest_path) ||
+        !Array.isArray(pkg.targets) || !pkg.targets.length || (targets += pkg.targets.length) > 200 ||
+        await realpath(pkg.manifest_path).catch(() => undefined) !== pkg.manifest_path) return undefined
+    manifests.add(pkg.manifest_path)
+    const selected = pkg.manifest_path === manifestPath
+    if (selected) packageId = pkg.id
+    const root = path.dirname(pkg.manifest_path)
+    for (const target of pkg.targets) {
+      if (!record(target) || typeof target.src_path !== 'string') return undefined
+      const source = target.src_path
+      if (!within(root, source) || /[\\:\u0000-\u001f\u007f<>]/.test(path.relative(root, source)) ||
+          await realpath(source).catch(() => undefined) !== source) return undefined
+      if (selected) targetPaths.push(source)
+      else if (within(executionRoot, source) && !within(executionRoot, root)) return undefined
+    }
+  }
+  if (!packageId || members.size || !targetPaths.length) return undefined
+  return { executionRoot, workspaceRoot, manifestPath, packageId, targetPaths }
+}
+
 function projectHookTerminalResult(
   out: unknown,
   command: string,
@@ -1699,6 +1862,9 @@ function projectHookTerminalResult(
     executionRoot: string
     projectRoot: string
     projectRootIdentity?: DiagnosticRootIdentity
+    cargoOrigin?: DiagnosticPathContext['cargoOrigin']
+    compilerOrigin?: CompilerOrigin
+    boundCompiler: boolean
     configuredCommandHash: string
     validationRoot?: string
     validationRootIdentity?: DiagnosticRootIdentity
@@ -1726,10 +1892,15 @@ function projectHookTerminalResult(
   }
   const stdout = typeof value.stdout === 'string' ? value.stdout : ''
   const stderr = typeof value.stderr === 'string' ? value.stderr : ''
-  const pathContext: DiagnosticPathContext | undefined = context.projectRootIdentity
+  const confirmed = value.command === command && value.startingCwd === context.executionRoot &&
+    executionStatus.kind === 'exited' && executionStatus.source === 'host' && executionStatus.exitCode !== 0
+  const pathContext: DiagnosticPathContext | undefined = context.projectRootIdentity &&
+    (!context.boundCompiler || (confirmed && (context.cargoOrigin || context.compilerOrigin)))
     ? {
         projectRoot: context.projectRoot,
         projectRootIdentity: context.projectRootIdentity,
+        ...(context.cargoOrigin ? { cargoOrigin: context.cargoOrigin } : {}),
+        ...(context.compilerOrigin ? { compilerOrigin: context.compilerOrigin } : {}),
       }
     : undefined
   const diagnostics = parseLanguageDiagnostics({
@@ -1891,6 +2062,7 @@ export async function runFileChangeHooks(params: {
   const inferenceSignal = params.signal && inferenceHostSignal && params.signal !== inferenceHostSignal
     ? AbortSignal.any([params.signal, inferenceHostSignal])
     : params.signal ?? inferenceHostSignal
+  let ownershipRefusal: Refusal | undefined
   const hooks =
     explicitHooks ??
     (await (async () => {
@@ -1901,12 +2073,27 @@ export async function runFileChangeHooks(params: {
       // Inference threads the caller's signal: hook inference is driven by an
       // agent run that can be aborted, and a cancelled run must stop issuing
       // snapshot filesystem probes instead of holding the shared pool's slots.
-      return mergeFileChangeHooks(
-        await inferFileChangeHooksCached(cwd, params.fileSystem, inferenceSignal, params.inferenceScope),
-        configuredHooks!,
-      )
+      let inferred = await inferFileChangeHooksCached(cwd, params.fileSystem, inferenceSignal, params.inferenceScope)
+      if (files.some(file => file.endsWith('.rs'))) {
+        try {
+          const owners = await discoverCargoHookOwners({ cwd, files, fileSystem: params.fileSystem, signal: inferenceSignal })
+          inferred = [
+            ...inferred.filter(hook => !inferredCargoFamily.has(hook)),
+            ...owners.flatMap(owner => cargoFamilyHooks(owner.manifest, owner)),
+          ]
+        } catch (error) {
+          throwIfAborted(inferenceSignal)
+          ownershipRefusal = executionRefusal('unavailable', error instanceof Error ? error.message : 'Cargo ownership could not be established.')
+          return []
+        }
+      }
+      return mergeFileChangeHooks(inferred, configuredHooks!)
     })())
   throwIfAborted(signal)
+  if (ownershipRefusal) return [{ type: 'json', value: [{
+    validationStatus: 'hooks_unavailable', errorMessage: ownershipRefusal.cause,
+    executionRefusal: ownershipRefusal,
+  }] }] as CodebuffToolOutput<'run_file_change_hooks'>
   const matching = selectMatchingHooks(hooks, files)
   if (hooks.length === 0) {
     return [
@@ -1995,10 +2182,104 @@ export async function runFileChangeHooks(params: {
           await params.assertCheckout()
           assertActive()
         }
+        const owner = inferredCargoOwners.get(hook)
         const project = observeProjectRoot(cwd)
         const root = hook.root === undefined ? undefined : await observeHookRoot(cwd, hook.root)
+        const assertOwner = async () => {
+          if (!owner) return
+          try {
+            await owner.assertCurrent()
+            if (params.fileSystem) for (const missing of owner.absentManifests) {
+              try { await lstat(missing) }
+              catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+                throw error
+              }
+              throw new Error('The execution filesystem contains a nearer Cargo manifest.')
+            }
+          }
+          catch (error) {
+            assertActive()
+            throw new ExecutionRefusalError(executionRefusal('stale-authority', error instanceof Error ? error.message : 'Inferred Cargo ownership changed.'))
+          }
+          const actual = root ?? project
+          if (!actual || actual.target !== owner.canonicalRoot || String(actual.dev) !== owner.rootIdentity.dev ||
+              String(actual.ino) !== owner.rootIdentity.ino) {
+            throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Inferred Cargo root no longer agrees with the execution filesystem.'))
+          }
+        }
+        await assertOwner()
         assertActive()
         const executionRoot = root?.target ?? project?.target ?? cwd
+        const assertRoots = async () => {
+          await assertOwner()
+          if (inferredManifest !== undefined) {
+            assertActive()
+            await params.assertCheckout?.()
+          }
+          if (root && hook.root !== undefined) {
+            const after = await observeHookRoot(cwd, hook.root)
+            if (root.target !== after.target || root.dev !== after.dev || root.ino !== after.ino)
+              throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Validation root changed while the check was running.'))
+          }
+          if (project) {
+            const after = observeProjectRoot(cwd)
+            if (!after || project.target !== after.target || project.dev !== after.dev || project.ino !== after.ino)
+              throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Project root changed while the check was running.'))
+          }
+          if (inferredManifest !== undefined) assertActive()
+        }
+        const manifestPath = path.join(executionRoot, 'Cargo.toml')
+        const inferredManifest = inferredCargoHooks.get(hook) ?? owner?.manifest
+        const manifest = inferredManifest === undefined ? undefined : await readCargoManifest(manifestPath)
+        if (owner && (!manifest || manifest.physical !== manifestPath || String(manifest.dev) !== owner.manifestIdentity.dev ||
+            String(manifest.ino) !== owner.manifestIdentity.ino)) {
+          throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Inferred Cargo manifest no longer agrees with the execution filesystem.'))
+        }
+        if (manifest && manifest.bytes.toString('utf8') !== inferredManifest)
+          throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Inferred Cargo manifest changed.'))
+        const assertOrigin = async () => {
+          await assertRoots()
+          if (manifest) {
+            const after = await readCargoManifest(manifestPath)
+            if (!after || after.physical !== manifest.physical || after.dev !== manifest.dev ||
+                after.ino !== manifest.ino || !after.bytes.equals(manifest.bytes))
+              throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Cargo manifest changed while establishing diagnostic origin.'))
+          }
+        }
+        // Metadata uses the exact same admitted runner/context, without renewing
+        // a parent deadline. Its receipt is never emitted as validation evidence.
+        const compiler = inferredCompilers.get(hook)
+        const clippy = inferredCargoHooks.has(hook)
+        const observeSources = project && (compiler || (clippy && owner)) &&
+          (!params.fileSystem || hasHostProcessFileSystem(params.fileSystem))
+          ? await captureDiagnosticFiles(project.target, owner?.files ?? files.filter(file =>
+              compiler === 'tsc' ? /\.[cm]?tsx?$/.test(file) :
+                file.endsWith('.php') && hookCommand.command === `php -l ${shellQuote(file)}`), owner, queueSignal)
+          : undefined
+        assertActive()
+        let cargoOrigin: DiagnosticPathContext['cargoOrigin']
+        if (manifest && manifest.physical === manifestPath && clippy) {
+          await assertOrigin()
+          try {
+            const metadata = await run({
+              command: CARGO_METADATA_COMMAND, process_type: 'SYNC', cwd: executionRoot,
+              projectRoot: project?.target ?? cwd,
+              timeout_seconds: hook.timeoutSeconds ?? HOOK_DEFAULT_TIMEOUT_SECONDS,
+              env, signal: run === runTerminalCommand ? params.signal : queueSignal,
+              executionContext: context.value, executionFamily: 'configured-hook',
+              executionBranchId: 'hook.inferred-opt-in.cargo-origin',
+              terminalShell: params.terminalShell,
+              getTerminalLaunchMetadata: params.getTerminalLaunchMetadata,
+            })
+            cargoOrigin = await cargoMetadataOrigin(metadata, executionRoot, manifestPath, project?.target ?? cwd)
+          } catch (error) {
+            if (isExecutionRefusalError(error)) throw error
+            // Unsupported/unavailable metadata is display-only, not hook success.
+          }
+          await assertOrigin()
+        }
+        if (manifest) await assertOrigin()
         const out = await run({
           command: hookCommand.command,
           process_type: 'SYNC',
@@ -2015,18 +2296,13 @@ export async function runFileChangeHooks(params: {
           terminalShell: params.terminalShell,
           getTerminalLaunchMetadata: params.getTerminalLaunchMetadata,
         })
-        if (root && hook.root !== undefined) {
-          const after = await observeHookRoot(cwd, hook.root)
-          if (root.target !== after.target || root.dev !== after.dev || root.ino !== after.ino)
-            throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Validation root changed while the check was running.'))
-        }
-        if (project) {
-          const after = observeProjectRoot(cwd)
-          if (!after || project.target !== after.target || project.dev !== after.dev || project.ino !== after.ino)
-            throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Project root changed while the check was running.'))
-        }
+        const sources = await observeSources?.(cargoOrigin?.workspaceRoot)
+        await assertOrigin()
         const result = projectHookTerminalResult(out, hookCommand.command, hookName, {
           executionRoot,
+          boundCompiler: inferredCargoFamily.has(hook) || !!compiler,
+          ...(cargoOrigin && sources ? { cargoOrigin: { ...cargoOrigin, sources } } : {}),
+          ...(compiler && sources ? { compilerOrigin: { kind: compiler, command: hookCommand.command, sources } } : {}),
           projectRoot: project?.target ?? cwd,
           ...(project ? { projectRootIdentity: diagnosticRootIdentity(project) } : {}),
           configuredCommandHash: commandIdentity,

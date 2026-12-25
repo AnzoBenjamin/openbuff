@@ -103,11 +103,27 @@ describe('CI suite inventory', () => {
 describe('Offline lifecycle workflow guards', () => {
   test('source and release lanes test the relevant artifact before delivery', () => {
     expect(CI_WORKFLOW).toContain('bash scripts/run-offline-base2.sh')
+    const lifecycle = readFileSync(join(repoRoot, 'scripts/run-offline-base2.sh'), 'utf8')
+    expect(lifecycle).toContain("[[ ${1:-} == '--cargo' ]]")
+    expect(lifecycle).toContain('--setenv OPENBUFF_TEST_SHIPPED_CARGO "$cargo"')
+    expect(lifecycle).toContain('./sdk/src/__tests__/shipped-cargo-repair.integration.test.ts')
+    expect(lifecycle).toContain('required_cases=21')
+    expect(lifecycle).toContain('required_cases=24')
+    expect(lifecycle).toContain('command -v cargo cargo-clippy')
+    const candidate = readFileSync(join(repoRoot, 'sdk/scripts/verify.ts'), 'utf8')
+    expect(candidate).toContain("'require-packed-cargo-lifecycle': { type: 'boolean' }")
+    expect(candidate).toContain("options.requirePackedCargoLifecycle ? ['--cargo'] : []")
     const sdk = readFileSync(join(repoRoot, '.github/workflows/sdk-release.yml'), 'utf8')
-    expect(sdk).toContain('scripts/verify.ts --require-packed-lifecycle --candidate-dir')
+    expect(sdk).toContain('scripts/verify.ts --require-packed-cargo-lifecycle --candidate-dir')
     expect(sdk).toContain('steps.candidate.outputs.sha256')
-    expect(sdk.indexOf('scripts/verify.ts --require-packed-lifecycle')).toBeLessThan(sdk.indexOf('scripts/verify-installed.ts'))
-    expect(sdk).toContain('--require-pinned-node --fetch-locked-cache')
+    expect(sdk).toContain('components: clippy, rustfmt')
+    expect(sdk).toContain('echo "$(rustc --print sysroot)/bin" >> "$GITHUB_PATH"')
+    expect(lifecycle).toContain('--ro-bind "$sysroot/bin" /rust/bin')
+    expect(sdk).not.toContain('--host-candidate-dir')
+    expect(sdk).not.toContain('--host-only')
+    expect(sdk.indexOf('scripts/verify.ts --require-packed-cargo-lifecycle')).toBeLessThan(sdk.indexOf('scripts/verify-installed.ts'))
+    expect(sdk).toContain('--require-pinned-node --fetch-locked-cache --require-packed-cargo-lifecycle')
+    expect(readFileSync(join(repoRoot, 'sdk/scripts/verify-installed.ts'), 'utf8')).toContain('installed-esm-loopback-passed')
     expect(sdk.indexOf('scripts/verify-installed.ts')).toBeLessThan(sdk.indexOf('scripts/publish.ts --publish'))
     const cli = readFileSync(join(repoRoot, '.github/workflows/cli-release-build.yml'), 'utf8')
     const gate = cli.indexOf('test/fixtures/body/cli-release-candidate.ts')
@@ -344,8 +360,8 @@ describe('CI sdk dist build gating', () => {
           "matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'agents' || matrix.package == 'packages/code-map'",
       },
       {
-        name: 'Build SDK dist for CLI integration tests',
-        condition: "matrix.package == 'cli'",
+        name: 'Build SDK dist for CLI and SDK integration tests',
+        condition: "matrix.package == 'cli' || matrix.package == 'sdk'",
       },
     ]
     for (const [position, index] of buildIndexes.entries()) {

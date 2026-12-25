@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -23,11 +25,16 @@ import {
 
 import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
 import { toolParams } from '@codebuff/common/tools/list'
+import { createHostReadPolicy } from '@codebuff/common/util/project-path-containment'
 import { closeIndexStorage, closeRepositoryIntelligenceV2Sessions } from '@codebuff/indexer'
+import type { SourceIndexReader } from '@codebuff/indexer/source-index'
 
 import { OpenbuffClient } from '../client'
 import { runServe } from '../serve/serve'
 import { AcpSessionData } from '../services/acp/session-data'
+import { findIndexedTestReferences } from '../tools/query-index'
+import { expandIndexedTestReferences } from '../tools/query-index-datalog'
+import type { runRustDatalogPlanner } from '../services/verification/native-datalog-runner'
 import { silentLogger, startFakeLlmServer } from './fixtures/fake-llm-server'
 
 import type { OpenbuffClientOptions, RunOptions } from '../run'
@@ -381,29 +388,36 @@ function structuredOutput(result: RunState): string {
 
 const leafTurn = { agent: leaf.id, prompt: 'Query the fixture' }
 
+const affectedAgent: AgentDefinition = {
+  id: 'index-affected-tests',
+  displayName: 'Affected tests fixture',
+  toolNames: ['get_affected_tests', 'set_output'],
+  outputMode: 'structured_output',
+  handleSteps: function* () {
+    const result = yield {
+      toolName: 'get_affected_tests',
+      input: { files: ['src/engine.ts'] },
+    }
+    yield { toolName: 'set_output', input: { affected: result.toolResult } }
+  },
+}
+const affectedTurn = { agent: affectedAgent, prompt: 'Find tests' }
+const rustRoot = join(import.meta.dir, '../../../rust')
+const binaryPath = join(rustRoot, 'target/debug/openbuff-datalog')
+const rulesSha256 = createHash('sha256')
+  .update(readFileSync(join(rustRoot, 'crates/openbuff-datalog/rules/impact_v1.dl')))
+  .digest('hex')
+
 test('affected-test discovery consumes host index references as advisory candidates', async () => {
   const fixture = makeSdkIndexFixture()
   try {
-    const agent: AgentDefinition = {
-      id: 'index-affected-tests',
-      displayName: 'Affected tests fixture',
-      toolNames: ['get_affected_tests', 'set_output'],
-      outputMode: 'structured_output',
-      handleSteps: function* () {
-        const result = yield {
-          toolName: 'get_affected_tests',
-          input: { files: ['src/engine.ts'] },
-        }
-        yield { toolName: 'set_output', input: { affected: result.toolResult } }
-      },
-    }
     writeFileSync(join(fixture.cwd, 'package.json'), JSON.stringify({
       packageManager: 'bun@1.4.4', scripts: { test: 'bun test' },
     }))
     writeFileSync(join(fixture.cwd, 'bun.lock'), '')
     writeFileSync(join(fixture.cwd, 'src/engine.ts'), 'export const engine = 1\n')
     writeFileSync(join(fixture.cwd, 'src/smoke.test.ts'), "import { engine } from './engine'\nconsole.log(engine)\n")
-    const output = structuredOutput(await fixture.client.run({ agent, prompt: 'Find tests' }))
+    const output = structuredOutput(await fixture.client.run(affectedTurn))
     expect(output).toContain('"graph":["src/smoke.test.ts"]')
     expect(output).not.toContain('"scope":"file"')
     expect(fixture.provider.requests).toHaveLength(0)
@@ -411,6 +425,226 @@ test('affected-test discovery consumes host index references as advisory candida
     await fixture.close()
   }
 }, 15_000)
+
+test.skipIf(!existsSync(binaryPath))('TV-29: pinned Rust planning adds only indexed transitive tests to SDK discovery', async () => {
+  const fixture = makeSdkIndexFixture()
+  try {
+    const { cwd, client, provider } = fixture
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+      packageManager: 'bun@1.4.4', scripts: { test: 'bun test' },
+    }))
+    writeFileSync(join(cwd, 'bun.lock'), '')
+    writeFileSync(join(cwd, 'src/engine.ts'), 'export const engine = 1\n')
+    writeFileSync(join(cwd, 'src/importer.ts'), "import { engine } from './engine'\nexport const run = engine\n")
+    writeFileSync(join(cwd, 'src/direct.test.ts'), "import { engine } from './engine'\nconsole.log(engine)\n")
+    writeFileSync(join(cwd, 'src/transitive.test.ts'), "import { run } from './importer'\nconsole.log(run)\n")
+    writeFileSync(join(cwd, 'src/unrelated.ts'), 'export const other = 1\n')
+    writeFileSync(join(cwd, 'src/other.test.ts'), "import { other } from './unrelated'\nconsole.log(other)\n")
+    const discover = async (verificationDatalog?: RunOptions['verificationDatalog']) => {
+      const output = structuredOutput(await client.run({ ...affectedTurn, verificationDatalog }))
+      expect(output).not.toContain('"scope":"file"')
+      expect(output).not.toContain(binaryPath)
+      const [result] = toolParams.get_affected_tests.outputSchema.parse(JSON.parse(output).value.affected)
+      expect(result.value.evidence).toBe('discovery-only')
+      return result.value
+    }
+    const direct = await discover()
+    expect(direct.impact?.[0]?.tiers.graph).toEqual(['src/direct.test.ts'])
+    const supplied = structuredOutput(await client.run({
+      prompt: 'Find tests', verificationDatalog: { binaryPath, rulesSha256 },
+      agent: {
+        ...affectedAgent,
+        handleSteps: function* () {
+          const result = yield {
+            toolName: 'get_affected_tests',
+            input: {
+              files: ['src/engine.ts'],
+              references: [{ source: 'src/engine.ts', path: 'src/unrelated.ts' }],
+            },
+          }
+          yield { toolName: 'set_output', input: { affected: result.toolResult } }
+        },
+      },
+    }))
+    expect(supplied).toContain('src/transitive.test.ts')
+    expect(supplied).not.toContain('src/other.test.ts')
+    const expanded = await discover({ binaryPath, rulesSha256 })
+    expect(expanded.impact?.[0]?.tiers.graph).toEqual(['src/direct.test.ts', 'src/transitive.test.ts'])
+    expect(expanded.targets[0]?.candidates).toContain('src/transitive.test.ts')
+    expect(expanded.targets[0]?.selectors).toEqual(direct.targets[0]?.selectors)
+    for (const invalid of [
+      { binaryPath, rulesSha256: '0'.repeat(64) },
+      { binaryPath: join(cwd, 'missing-planner'), rulesSha256 },
+    ]) {
+      const fallback = await discover(invalid)
+      expect(fallback.impact?.[0]?.tiers.graph).toEqual(['src/direct.test.ts'])
+      expect(fallback.scan?.reasons).toContain('relationship-unavailable')
+    }
+    expect(provider.requests).toHaveLength(0)
+  } finally {
+    await fixture.close()
+  }
+}, 20_000)
+
+test('TV-29: a failed, mixed, stale or capped second hop preserves direct host hits', async () => {
+  const fixture = makeSdkIndexFixture()
+  const { cwd } = fixture
+  try {
+    for (const file of ['engine.ts', 'importer.ts', 'direct.test.ts', 'indirect.test.ts']) {
+      writeFileSync(join(cwd, 'src', file), 'export {}\n')
+    }
+    const readPolicy = createHostReadPolicy(cwd, [])
+    const status = {
+      state: 'ready', backend: 'embedded', freshness: 'verified', activity: 'idle',
+      ready: true, stale: false, refreshing: false, semantic: 'disabled',
+      totalIndexed: 4, indexAge: 0, diagnostics: [], message: 'ready',
+    } as const
+    for (const mode of [
+      'default', 'disabled', 'virtual', 'stale', 'missing', 'snapshot', 'generation',
+      'epoch', 'worktree', 'dirty', 'capped', 'oversize', 'ignored', 'missing-identity',
+    ]) {
+      const calls: string[] = []
+      const sourceIndex: SourceIndexReader = {
+        root: cwd,
+        async status() { return { ...status, diagnostics: [] } },
+        async query(_, options) {
+          const source = options!.from!
+          calls.push(source)
+          const second = source === 'src/importer.ts'
+          if (second && mode === 'missing') throw new Error('unavailable')
+          const paths = second
+            ? Array<string>(mode === 'capped' ? options!.limit! : mode === 'oversize' ? 30 : 1)
+                .fill(mode === 'ignored' ? 'src/not-on-disk.test.ts' : 'src/indirect.test.ts')
+            : ['src/direct.test.ts', 'src/importer.ts']
+          return {
+            ready: true, totalIndexed: 4, indexAge: 0,
+            status: {
+              ...status, stale: second && mode === 'stale', diagnostics: [],
+              freshness: second && mode === 'dirty' ? 'dirty' : 'verified',
+            },
+            snapshot: {
+              schemaVersion: 1, indexVersion: '2', builtAt: 1,
+              snapshotId: second && mode === 'snapshot' ? 'other' : 'basis',
+              retrievalGenerationId: mode === 'missing-identity' ? undefined : second && mode === 'generation' ? 'new' : 'old',
+              worktreeId: second && mode === 'worktree' ? 'other' : 'current',
+            },
+            indexMutationEpoch: second && mode === 'epoch' ? 2 : 1,
+            results: paths.map((path) => ({
+              path, matchedOn: ['graph'], score: 1,
+              ...(second && mode === 'oversize' ? { symbols: Array(10).fill('x'.repeat(256)) } : {}),
+              relatedFiles: [{ path: source, reason: 'references', score: 1 }],
+            })),
+          }
+        },
+      }
+      const indexed = await findIndexedTestReferences(['src/engine.ts'], {
+        callId: 'test', cwd, readPolicy,
+        binding: {
+          config: { enabled: mode !== 'disabled' }, customView: mode === 'virtual', sourceIndex,
+          verificationDatalog: mode === 'default' ? undefined : { binaryPath, rulesSha256 },
+        },
+      })
+      if (mode === 'disabled' || mode === 'virtual') {
+        expect(calls).toEqual([])
+        expect(indexed.reverseDeps).toBeUndefined()
+        continue
+      }
+      const directOnly = mode === 'default' || mode === 'missing-identity'
+      expect(calls).toEqual(directOnly ? ['src/engine.ts'] : ['src/engine.ts', 'src/importer.ts'])
+      expect(indexed.reverseDeps?.('src/engine.ts')).toEqual(['src/direct.test.ts', 'src/importer.ts'])
+      expect(indexed.referencesTruncated).toBe(mode === 'capped' || mode === 'oversize')
+      expect(indexed.referencesUnavailable).toBe(mode !== 'default')
+    }
+  } finally {
+    await fixture.close()
+  }
+})
+
+const observation = (source: string, ...paths: string[]) => ({
+  source, paths, basis: 'snapshot-A', capped: false, partial: false,
+})
+const pin = { binaryPath, rulesSha256 }
+
+test('TV-29: require matching positive planner output and preserve per-source membership', async () => {
+  const direct = [
+    observation('a.ts', 'middle.ts', 'middle.ts'),
+    observation('b.ts', 'shared.test.ts', 'other.test.ts'),
+    observation('not-indexed.ts'),
+  ]
+  const query = async (file: string) => observation(file, 'shared.test.ts', 'not-a-test.ts')
+  const requests: Parameters<typeof runRustDatalogPlanner>[0][] = []
+  for (const mode of ['valid', 'reordered', 'generation', 'changed', 'parity', 'negative', 'foreign', 'stale']) {
+    const result = await expandIndexedTestReferences(
+      mode === 'reordered' ? [...direct].reverse() : direct, pin, query, undefined,
+      (request) => {
+        requests.push(request)
+        return {
+          ok: true, oracleParity: mode !== 'parity',
+          decision: {
+            backend: 'rust-incremental-datalog', ruleVersion: 1, rulesSha256,
+            changedEntities: mode === 'changed' ? ['b.ts'] : request.changedEntities,
+            generation: request.expectedGeneration + Number(mode === 'generation'),
+            status: mode === 'stale' ? 'unknown-stale-generation' : 'complete',
+            selectedTests: ['other.test.ts', 'shared.test.ts', ...(mode === 'foreign' ? ['fake.test.ts'] : [])],
+            affectedContractConsumers: [], blockingArchitectureViolations: [],
+          },
+          snapshot: {
+            dependsTc: [['middle.ts', 'a.ts']], architectureViolation: [], contractConsumer: [],
+            untestedEntity: mode === 'negative' ? [] : null,
+            affectedTest: [
+              ['shared.test.ts', 'middle.ts'], ['shared.test.ts', 'a.ts'],
+              ['shared.test.ts', 'b.ts'], ['other.test.ts', 'b.ts'],
+            ],
+          },
+        }
+      },
+    )
+    if (mode === 'valid' || mode === 'reordered') {
+      expect(result.unavailable).toBe(false)
+      expect([...result.additions!.get('a.ts')!]).toEqual(['shared.test.ts'])
+      expect(result.additions!.has('not-indexed.ts')).toBe(false)
+    } else {
+      expect(result.unavailable).toBe(true)
+      expect(result.additions).toBeUndefined()
+    }
+  }
+  const request = requests[0]!
+  expect(request).toEqual(requests[1]!)
+  expect(request.domainComplete).toBe(false)
+  expect(request.changedEntities).toEqual(['a.ts', 'b.ts'])
+  expect(request.addFacts).toHaveLength(4)
+  expect(new Set(request.addFacts.map(fact => fact.factId)).size).toBe(4)
+  expect(request.expectedGeneration).toBe(request.initialGeneration! + 4)
+  expect(request.timeoutMs).toBeGreaterThan(0)
+})
+
+test('TV-29: bound importer fanout and fact bytes before spawning; propagate host cancellation', async () => {
+  let queries = 0
+  let plans = 0
+  const query = async (file: string) => {
+    queries++
+    return observation(file, 'shared.test.ts')
+  }
+  const plan = () => {
+    plans++
+    return { ok: false as const, reason: 'unexpected planner' }
+  }
+  const large = Array.from({ length: 40 }, (_, i) => `${'x'.repeat(980)}${i}.test.ts`)
+  const fanout = observation('a.ts', ...Array.from({ length: 20 }, (_, i) => `${i}.ts`))
+  const oversized = [observation('a.ts', 'middle.ts', ...large), observation('b.ts', ...large)]
+  for (const rows of [[fanout], oversized]) {
+    const result = await expandIndexedTestReferences(rows, pin, query, undefined, plan)
+    expect(result).toMatchObject({ unavailable: true, truncated: true })
+  }
+  expect(queries).toBe(1)
+  const controller = new AbortController()
+  const pending = expandIndexedTestReferences(
+    [observation('a.ts', 'middle.ts')], pin, () => new Promise(() => {}), controller.signal, plan,
+  )
+  controller.abort(new Error('cancelled by host'))
+  await expect(pending).rejects.toThrow('cancelled by host')
+  expect(plans).toBe(0)
+})
 
 test('bare SDK root and joined child query the admitted workspace and isolate a second cwd', async () => {
   const a = makeSdkIndexFixture({ semantic: true })

@@ -95,7 +95,6 @@ export class CodebuffRunner implements Runner {
         )
     }
 
-    const maxAgentSteps = 40
     try {
       result = await this.client.run({
         agent: this.agentId,
@@ -104,7 +103,6 @@ export class CodebuffRunner implements Runner {
         cwd: this.cwd,
         env: this.env,
         inheritEnv: this.inheritEnv,
-        maxAgentSteps,
         signal: options.signal,
         handleEvent: (event) => {
           if (
@@ -207,7 +205,15 @@ export class CodebuffRunner implements Runner {
       )
     }
 
-    // Get git diff after Codebuff has made changes
+    // Get git diff after Codebuff has made changes. Exclude harness operational
+    // directories (.openbuff, .agents/sessions) so older parent commits without
+    // those entries in .gitignore do not leak runtime metadata into the diff.
+    const diffPathspecs = [
+      '--',
+      '.',
+      ':(exclude).openbuff',
+      ':(exclude).agents/sessions',
+    ]
     let diff = ''
     try {
       if (this.execution) {
@@ -215,7 +221,7 @@ export class CodebuffRunner implements Runner {
           this.execution,
           'evaluator.post-run-diff',
         )
-        await captureEvaluationCommand('git', ['add', '--', '.'], {
+        await captureEvaluationCommand('git', ['add', ...diffPathspecs], {
           cwd: this.cwd,
           env: this.env,
           signal: options.signal,
@@ -225,7 +231,7 @@ export class CodebuffRunner implements Runner {
         diff = (
           await captureEvaluationCommand(
             'git',
-            ['diff', this.parentSha, '--'],
+            ['diff', this.parentSha, ...diffPathspecs],
             {
               cwd: this.cwd,
               env: this.env,
@@ -236,17 +242,21 @@ export class CodebuffRunner implements Runner {
           )
         ).stdout
       } else {
-        execFileSync('git', ['add', '--', '.'], {
+        execFileSync('git', ['add', ...diffPathspecs], {
           cwd: this.cwd,
           env: this.env,
           stdio: 'ignore',
         })
-        diff = execFileSync('git', ['diff', this.parentSha, '--'], {
-          cwd: this.cwd,
-          env: this.env,
-          encoding: 'utf-8',
-          maxBuffer: 10 * 1024 * 1024,
-        })
+        diff = execFileSync(
+          'git',
+          ['diff', this.parentSha, ...diffPathspecs],
+          {
+            cwd: this.cwd,
+            env: this.env,
+            encoding: 'utf-8',
+            maxBuffer: 10 * 1024 * 1024,
+          },
+        )
       }
     } catch (error) {
       if (this.execution) throw error

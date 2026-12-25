@@ -786,7 +786,390 @@ export type {
   EvidenceKind,
   EvidencePurpose,
 } from '@codebuff/common/types/evidence-graph'
+export {
+  createSqliteVerificationEvidenceStore,
+  redactEvidencePayload,
+  redactEvidenceText,
+  VERIFICATION_STORE_SCHEMA_VERSION,
+} from './services/verification/sqlite-evidence-store'
+export type {
+  EvidenceAncestryHop,
+  EvidenceExportPreview,
+  EvidenceLineageEdge,
+  EvidenceStoreMaintenanceReport,
+  StoredVerificationEvent,
+  StoredVerificationRecord,
+  VerificationAccessScope,
+  VerificationArtifactMeta,
+  VerificationEvidenceStoreOptions,
+} from './services/verification/sqlite-evidence-store'
+export {
+  createHostProposalDispatchInterceptor,
+  createProposalProfileGuard,
+  verifyAndMaterializePatchProposal,
+} from './services/verification/patch-proposal'
+export type {
+  ProposalDispatchDenial,
+  VerifiedPatchProposal,
+  VerifiedPatchProposalEdit,
+  VerifyPatchProposalResult,
+} from './services/verification/patch-proposal'
+export {
+  DEFAULT_PATCH_PROPOSAL_LIMITS,
+  evaluateProposalProfileToolCall,
+  normalizeProposalPath,
+  PATCH_PROPOSAL_SCHEMA_VERSION,
+  PROPOSAL_PROFILE_ALLOWED_TOOLS,
+  validatePatchProposal,
+} from '@codebuff/common/types/patch-proposal'
+export type {
+  PatchProposal,
+  PatchProposalEdit,
+  PatchProposalLimits,
+  PatchProposalValidationResult,
+  ProposalProfileDecision,
+} from '@codebuff/common/types/patch-proposal'
+export {
+  compareTwoRevisionResults,
+  runTwoRevisionComparison,
+} from './services/verification/two-revision-runner'
+export type {
+  RevisionIdentity,
+  TwoRevisionComparisonSummary,
+  TwoRevisionRunInput,
+  TwoRevisionRunOutcome,
+} from './services/verification/two-revision-runner'
+export {
+  runVerificationSchedule,
+  sortVerificationQueue,
+} from './services/verification/verification-scheduler'
+export type {
+  ScheduledJobOutcome,
+  ScheduledJobStatus,
+  ScheduledJobTier,
+  ScheduledVerificationJob,
+  ScheduledVerificationRun,
+  VerificationSchedulerBudgets,
+} from './services/verification/verification-scheduler'
+export {
+  computeCanonicalPostimageHash,
+  finalizeInvestigationOutcome,
+  loadInvestigationSnapshot,
+  runBoundedInvestigation,
+} from './services/verification/investigation-engine'
+export type {
+  CandidateCheckResponse,
+  FinalizeInvestigationInput,
+  RoundProposalContext,
+  RunInvestigationInput,
+} from './services/verification/investigation-engine'
+export { INVESTIGATION_SCHEMA_VERSION } from '@codebuff/common/types/verification-investigation'
+export type {
+  FailureGroup,
+  FrozenInvestigationBasis,
+  HypothesisProposal,
+  InvestigationAttemptRecord,
+  InvestigationBudgets,
+  InvestigationBudgetUsage,
+  InvestigationObjective,
+  InvestigationSelection,
+  InvestigationSnapshot,
+  InvestigationStopReason,
+  InvestigationTerminalEvent,
+  InvestigationTerminalStatus,
+} from '@codebuff/common/types/verification-investigation'
+export {
+  createVerificationIntelligenceBridge,
+  DEFAULT_EPISODE_TTL_MS,
+  DEFAULT_PACKET_LIMIT,
+  VERIFICATION_LEARNING_STORE_VERSION,
+} from './services/verification/intelligence-learning-bridge'
+export type {
+  EnqueueTerminalOutcomeInput,
+  IntelligenceLearningBridgeOptions,
+  PrepareVerificationPlanningInput,
+} from './services/verification/intelligence-learning-bridge'
+export { VERIFICATION_LEARNING_SCHEMA_VERSION } from '@codebuff/common/types/verification-learning'
+export type {
+  VerificationEpisodeCategory,
+  VerificationLearningEpisode,
+  VerificationOutboxEntry,
+  VerificationPlanningPacket,
+  VerificationRelationEdge,
+  VerificationRelationKind,
+  VerificationRelationScope,
+} from '@codebuff/common/types/verification-learning'
+export {
+  runRustBorrowRepairPilot,
+} from './services/verification/pilots/rust-borrow-runner'
+export type {
+  RustCargoRunOptions,
+  RustPilotInvestigationInput,
+} from './services/verification/pilots/rust-borrow-runner'
+export {
+  extractPublicApiExports,
+  runTsPublicApiPilot,
+} from './services/verification/pilots/ts-api-runner'
+export type {
+  RunTsPublicApiPilotInput,
+  TsConsumerFixture,
+  TsPilotCompilerOptions,
+  TsPilotCompilerOptionValue,
+  TsPublicApiPilotRunOutput,
+  TsSemverPolicy,
+} from './services/verification/pilots/ts-api-runner'
+export { parseVcdWaveform } from './services/verification/pilots/hdl-vcd-pilot'
+export {
+  checkHdlSimulatorAvailability,
+  compareVcdWithPolicy,
+  navigateVcdArtifactWindow,
+  runHdlVcdPilot,
+} from './services/verification/pilots/hdl-vcd-runner'
+export type {
+  RunHdlVcdPilotInput,
+  VcdComparisonPolicy,
+  VcdPolicyDivergence,
+  VcdUnknownValuePolicy,
+  VcdWaveformNavigationWindow,
+  VcdWaveformWindowSample,
+} from './services/verification/pilots/hdl-vcd-runner'
+export {
+  expectedMatrixCellPass,
+  runCPythonAbiPilot,
+  runOrderContractPilot,
+} from './services/verification/pilots/polyglot-contract-runner'
+export type {
+  BoundaryDigestRecord,
+  ContractVersion,
+  CPythonAbiPilotInput,
+  CPythonAbiPilotReport,
+  MatrixCellOutcome,
+  OrderContractPilotInput,
+  OrderContractPilotReport,
+  OwnershipEntry,
+} from './services/verification/pilots/polyglot-contract-runner'
+export {
+  getVerificationSupportRow,
+  VERIFICATION_SUPPORT_MATRIX,
+  VERIFICATION_SUPPORT_MATRIX_VERSION,
+} from '@codebuff/common/util/verification-support-matrix'
+export type {
+  VerificationQualificationStatus,
+  VerificationSupportRow,
+} from '@codebuff/common/util/verification-support-matrix'
+export {
+  buildPilotReceipt,
+  createProfileKillSwitch,
+  evaluateCoreReleaseGate,
+  verifyPilotReceiptIntegrity,
+  writePilotReceiptFile,
+} from './services/verification/core-release-gate'
+export type {
+  CoreReleaseGateAssessment,
+  PilotReceipt,
+  ProfileKillSwitchRegistry,
+} from './services/verification/core-release-gate'
+export {
+  certifyFrozenRegressionLifecycle,
+  reducePortableWitness,
+  renderWitnessRegressionTest,
+  replayPortableWitness,
+  validatePortableWitness,
+} from './services/verification/witness-regression'
+export type { WitnessReplayCallback } from './services/verification/witness-regression'
+export { VERIFICATION_WITNESS_SCHEMA_VERSION } from '@codebuff/common/types/verification-witness'
+export type {
+  FrozenRegressionTest,
+  PortableWitness,
+  WitnessAction,
+  WitnessOracleSource,
+  WitnessProducerKind,
+  WitnessReductionReport,
+  WitnessReplayResult,
+  WitnessReplayStatus,
+  WitnessSourceLink,
+} from '@codebuff/common/types/verification-witness'
+export {
+  applyReferenceEditorOp,
+  createReferenceEditorModel,
+  createSeededRng,
+  runStatefulPropertySearch,
+} from './services/verification/property-search'
+export type {
+  EditorModelState,
+  PropertyCommand,
+  PropertySearchEngine,
+  PropertySearchReport,
+  RunStatefulPropertySearchInput,
+} from './services/verification/property-search'
+export {
+  compareExecutionTimelines,
+} from './services/verification/differential-timeline'
+export type {
+  DifferentialComparisonPolicy,
+  DifferentialComparisonResult,
+  DifferentialMismatch,
+  ExecutionTimeline,
+  TimelineAlignmentMode,
+  TimelineObservation,
+  TimelineSpanGap,
+} from './services/verification/differential-timeline'
+export {
+  checkTemporalModel,
+  checkTlcAvailability,
+  createWorkerLeaseProtocolSpec,
+  validateHostTraceAgainstSpec,
+} from './services/verification/temporal-model-checker'
+export type {
+  TemporalCheckBounds,
+  TemporalCounterexampleStep,
+  TemporalEventMapping,
+  TemporalModelCheckReport,
+  TemporalModelSpec,
+  TemporalTransition,
+  TraceValidationReport,
+  WorkerLeaseState,
+} from './services/verification/temporal-model-checker'
+export {
+  exploreConcurrencySchedules,
+  replayExactConcurrencySchedule,
+} from './services/verification/concurrency-scheduler'
+export type {
+  ConcurrencyExplorationReport,
+  ConcurrencyRuntimeKind,
+  HappensBeforeEdge,
+  ScheduledStep,
+  ScheduleExecutionTrace,
+} from './services/verification/concurrency-scheduler'
+export {
+  checkAlloyAvailability,
+  checkStructuralModel,
+} from './services/verification/structural-model-checker'
+export type {
+  StructuralCheckReport,
+  StructuralConstraint,
+  StructuralEntity,
+  StructuralEntityKind,
+  StructuralRelationFact,
+  StructuralRelationKind,
+  StructuralSliceModel,
+  StructuralViolation,
+} from './services/verification/structural-model-checker'
+export {
+  createStratifiedDatalogEngine,
+  DATALOG_RULE_VERSION,
+} from './services/verification/datalog-derivations'
+export type {
+  DatalogBaseFact,
+  DatalogDerivationPath,
+  DatalogPredicateName,
+  DatalogQueryResult,
+  ImpactedDerivationItem,
+} from './services/verification/datalog-derivations'
+export {
+  decodeCompilerGuidedDiagnostics,
+  parseGhcOutput,
+  runGhcTypedHoleCheck,
+} from './services/verification/pilots/compiler-guided-adapters'
+export type {
+  CompilerGuidedLanguage,
+  ExhaustivenessCaseReport,
+  GhcRepairResult,
+  GhcTypedHoleFit,
+} from './services/verification/pilots/compiler-guided-adapters'
+export {
+  runJvmBinaryUpgradeRehearsal,
+} from './services/verification/pilots/jvm-binary-compat-runner'
+export type {
+  JvmConsumerCheckOutcome,
+  JvmUpgradeRehearsalInput,
+  JvmUpgradeRehearsalReport,
+} from './services/verification/pilots/jvm-binary-compat-runner'
+export {
+  checkCompatibilityToolAvailability,
+  checkGraphQlCompatibility,
+  checkJsonSchemaCompatibility,
+  checkOpenApiCompatibility,
+  checkProtobufCompatibility,
+  checkWitComponentCompatibility,
+  validateJsonPayloadAgainstSchema,
+} from './services/verification/pilots/compatibility-guards'
+export type {
+  CompatibilityBreakingItem,
+  CompatibilityGuardReport,
+  GraphQlKnownOperation,
+  GraphQlSchemaSlice,
+  JsonSchemaObject,
+  OpenApiDocument,
+  OpenApiOperationSpec,
+  ProtoMessageField,
+  ProtoSchemaSlice,
+  WitInterfaceSlice,
+} from './services/verification/pilots/compatibility-guards'
+export {
+  evaluateFeatureMatrixResults,
+  runCAddressUndefinedSanitizer,
+  runGoRaceCheck,
+} from './services/verification/pilots/runtime-sanitizers'
+export type {
+  FeatureMatrixConfigOutcome,
+  SanitizerFinding,
+  SanitizerProfile,
+  SanitizerRunReport,
+} from './services/verification/pilots/runtime-sanitizers'
+export {
+  computeSampleStats,
+  evaluatePairedMeasurements,
+  runDisposableSqlitePlanComparison,
+  runGoAllocationBenchmarkComparison,
+} from './services/verification/measurement-harness'
+export type {
+  GoBenchParsedSample,
+  MeasurementEnvironmentIdentity,
+  PairedMeasurementComparison,
+  PairedMeasurementConfig,
+  SampleStats,
+} from './services/verification/measurement-harness'
 export type {
   EvidenceDecision,
   DeclinedDecision,
 } from '@codebuff/common/util/evidence-reducer'
+export type { VerificationRepairHost } from './services/verification/base2-repair'
+export type { RustLearningOptions } from './services/verification/rust-learning'
+export { runQualifiedRustVerticalSlice } from './services/verification/rust-vertical-slice'
+export type {
+  ProposalProfileGuard,
+  QualifiedRustVerticalSliceInput,
+  QualifiedRustVerticalSliceOutcome,
+  RejectedProposalRecord,
+  RustVerticalSliceLiveReviewInput,
+  RustVerticalSliceLiveReviewOutcome,
+  RustVerticalSliceProposalRequest,
+} from './services/verification/rust-vertical-slice'
+export {
+  runRustDatalogPlanner,
+  runSouffleReferenceOracle,
+  verifyRustDatalogSouffleParity,
+} from './services/verification/native-datalog-runner'
+export type {
+  DatalogDifferentialParityResult,
+  NativeDatalogPlannerDecision,
+  NativeDatalogRunResult,
+  NativeDatalogSnapshot,
+  SouffleOracleResult,
+} from './services/verification/native-datalog-runner'
+export {
+  checkExternalLeanToolchain,
+  resolveInstalledBinary,
+  runExternalAlloyCheck,
+  runExternalCoqKernelCheck,
+  runExternalTlcCheck,
+  runExternalZ3Check,
+} from './services/verification/formal-engines'
+export type {
+  ExternalAlloyCheckResult,
+  ExternalAlloyCommandOutcome,
+  ExternalCoqCheckResult,
+  ExternalTlcCheckResult,
+  ExternalZ3CheckResult,
+} from './services/verification/formal-engines'

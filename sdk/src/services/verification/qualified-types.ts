@@ -19,6 +19,15 @@ export type QualifiedExecutionCapability =
   | 'deterministic-fuel'
   | 'capability-only-imports'
 
+export type QualifiedCargoSupportingFile = Readonly<{ path: string; sha256: string }>
+
+/** Internal host-selected observations only, not discovery or runtime-closure certification. */
+export type QualifiedCargoResources = Readonly<{
+  rustc: string
+  rustcSha256: string
+  supportingFiles: readonly QualifiedCargoSupportingFile[]
+}>
+
 export type QualifiedExecutionRequest = Readonly<{
   executable: string
   args: readonly string[]
@@ -33,6 +42,8 @@ export type QualifiedExecutionRequest = Readonly<{
   /** Existing private parent for unique per-attempt input/output allocations. */
   scratchDir: string
   readOnlyCacheDir?: string
+  /** Literal compiler/resources selected by the host; mounts remain native-registry authority. */
+  cargoResources?: QualifiedCargoResources
   effectClass: VerificationEffectClass
   requiredProfile: IsolationProfileKind
   /** Advisory selected roster only. An actual host profile is independently required. */
@@ -49,7 +60,7 @@ export type QualifiedExecutionRequest = Readonly<{
   signal?: AbortSignal
   host?: QualifiedNativeExecutionHost
   /** A host-reviewed executable expectation, never a boolean trust flag. */
-  toolchainIdentity?: Readonly<{ executableDigest?: string }>
+  toolchainIdentity?: Readonly<{ executableDigest?: string; inputDigest?: string }>
 }>
 
 export type QualifiedOutput = Readonly<{
@@ -71,6 +82,16 @@ export type QualifiedExecutionIdentity = Readonly<{
   inputDigest: string
   cacheDigest?: string
   postRunCacheDigest?: string
+  /** Observed private allocation paths, retained for interpreting literal paths after cleanup. */
+  paths?: Readonly<{ inputRoot: string; workingDirectory: string; scratchDir: string }>
+  /** Child runtime observations, not a sealed child executable or certified closure. */
+  cargo?: Readonly<{
+    rustc: string
+    rustcSha256: string
+    supportingFilesDigest: string
+    postRunSupportingFilesDigest?: string
+    postRunRustcSha256?: string
+  }>
   /** Host-registered Wasm execution metadata; absent for ordinary native execution. */
   wasm?: Readonly<{
     interfaceVersion: string
@@ -90,6 +111,7 @@ export type QualifiedExecutionRefusal = Readonly<{
     | 'UNSUPPORTED_ISOLATION_PROFILE'
     | 'MISSING_EXTERNAL_APPROVAL'
     | 'INVALID_EXECUTABLE_OR_ARGS'
+    | 'INVALID_CARGO_RESOURCES'
     | 'INVALID_BUDGET'
     | 'CACHE_SCRATCH_COLLISION'
     | 'INPUT_SNAPSHOT_FAILED'

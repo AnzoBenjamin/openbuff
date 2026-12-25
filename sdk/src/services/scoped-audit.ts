@@ -35,7 +35,7 @@ type Worker = (input: Readonly<{
   snapshot: HostConfigSnapshot
   agent: AgentDefinition
   prompt: string
-  signal: AbortSignal
+  signal?: AbortSignal
 }>) => Promise<RunState>
 
 const draftSchema = z.strictObject({ markdown: z.string().trim().min(1).max(64 * 1024) })
@@ -85,10 +85,13 @@ export async function runScopedAuditHost(
       options.filesystemPolicy || options.fileFilter || options.overrideTools || ('spending' in options && options.spending !== undefined) ||
       options.executionProfile?.policy === 'read-only' || process.platform !== 'linux' || !options.cwd)
     return inline('unwritable', 'native-audit-host-unavailable')
-  const timeout = options.runTimeoutMs ?? 120_000
-  if (!Number.isSafeInteger(timeout) || timeout <= 0) return inline(lane, 'invalid-audit-deadline')
-  const budget = AbortSignal.timeout(Math.min(timeout, 120_000))
-  const signal = caller ? AbortSignal.any([caller, budget]) : budget
+  let signal: AbortSignal | undefined = caller
+  if (options.runTimeoutMs !== undefined) {
+    const timeout = options.runTimeoutMs
+    if (!Number.isSafeInteger(timeout) || timeout <= 0) return inline(lane, 'invalid-audit-deadline')
+    const budget = AbortSignal.timeout(timeout)
+    signal = caller ? AbortSignal.any([caller, budget]) : budget
+  }
   try {
     const root = path.resolve(options.cwd)
     if (path.parse(root).root === root) return inline('unwritable', 'unsafe-audit-root')
@@ -115,11 +118,11 @@ export async function runScopedAuditHost(
       return inline('unwritable', 'audit-state-unavailable')
     const stateDir = await auditStateDirectory(realState, root)
     const broker = await WorkspaceMutationBroker.create({ cwd: root, stateDir, sandboxPolicy: snapshot.sandboxPolicy })
-    signal.throwIfAborted()
+    signal?.throwIfAborted()
     const ask = async (role: 'general-agent' | 'synthesizer', outputSchema: AgentDefinition['outputSchema'], prompt: string) => {
-      signal.throwIfAborted()
+      signal?.throwIfAborted()
       const result = await runWorker({ snapshot, agent: agent(role, outputSchema), prompt, signal })
-      signal.throwIfAborted()
+      signal?.throwIfAborted()
       return result.runOutcome?.termination === 'completed' && result.output.type === 'structuredOutput'
         ? result.output.value : undefined
     }
@@ -139,6 +142,6 @@ export async function runScopedAuditHost(
       },
     })
   } catch {
-    return inline(lane, signal.aborted ? 'cancelled' : 'host-audit-unavailable')
+    return inline(lane, signal?.aborted ? 'cancelled' : 'host-audit-unavailable')
   }
 }

@@ -1,0 +1,33 @@
+// TV-29 Version 1 Stratified Impact Datalog Rules (Souffle-compatible syntax)
+// Stratum 0: base EDB relations
+.decl depends(from: symbol, to: symbol)
+.decl tests(test_id: symbol, target: symbol)
+.decl produces_contract(producer: symbol, contract: symbol)
+.decl consumes_contract(consumer: symbol, contract: symbol)
+.decl forbidden_edge(from: symbol, to: symbol)
+.decl known_entity(entity: symbol)
+
+// Stratum 1: positive recursive IDB relations
+.decl depends_tc(from: symbol, to: symbol)
+.decl affected_test(test_id: symbol, entity: symbol)
+.decl contract_consumer(consumer: symbol, producer: symbol)
+.decl architecture_violation(from: symbol, to: symbol)
+.decl covered_by_test(entity: symbol)
+
+// Stratum 2: stratified negation (requires complete declared domain)
+.decl untested_entity(entity: symbol)
+
+depends_tc(X, Y) :- depends(X, Y).
+depends_tc(X, Z) :- depends(X, Y), depends_tc(Y, Z).
+
+affected_test(T, X) :- tests(T, X).
+affected_test(T, X) :- depends_tc(Y, X), tests(T, Y).
+
+contract_consumer(C, X) :- produces_contract(X, K), consumes_contract(C, K).
+contract_consumer(D, X) :- contract_consumer(C, X), depends_tc(D, C).
+
+architecture_violation(X, Y) :- depends_tc(X, Y), forbidden_edge(X, Y).
+
+covered_by_test(X) :- affected_test(_, X).
+
+untested_entity(X) :- known_entity(X), !covered_by_test(X).

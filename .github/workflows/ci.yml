@@ -180,7 +180,9 @@ jobs:
           bun-version: '1.4.4'
 
       - name: Install locked dependencies
-        run: bun install --frozen-lockfile
+        run: >-
+          bun install --frozen-lockfile
+          ${{ runner.os == 'macOS' && '--ignore-scripts' || '' }}
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.99.1
@@ -630,12 +632,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build SDK dist for CLI integration tests
-        if: matrix.package == 'cli'
+      - name: Build SDK dist for CLI and SDK integration tests
+        if: matrix.package == 'cli' || matrix.package == 'sdk'
         run: cd sdk && bun run build
 
       - name: Prebuild CLI agents
-        if: matrix.package == 'cli'
+        if: matrix.package == 'cli' || matrix.package == 'sdk'
         run: cd cli && bun run prebuild:agents
 
       - name: Identify required Linux tmux capability on the runner image

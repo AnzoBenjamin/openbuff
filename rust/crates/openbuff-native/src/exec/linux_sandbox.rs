@@ -9,7 +9,7 @@ use std::process::Command;
 use super::control;
 use super::control::NativePlan;
 
-pub const FILTER_VERSION: &str = "openbuff.seccomp.x86_64.v1";
+pub const FILTER_VERSION: &str = "openbuff.seccomp.x86_64.v2";
 
 /// Classic BPF: reject foreign/x32 ABI, disallow namespace clone flags,
 /// return ENOSYS for clone3 so libc may fall back to filtered clone, and deny
@@ -49,16 +49,19 @@ pub fn filter_bytes(deny_network: bool) -> Vec<u8> {
             (RET, 0, 0, ERRNO | libc::EPERM as u32),
             (LD, 0, 0, 0),
         ]);
-        // Connected anonymous stream pairs preserve subprocess stdio. Datagram
-        // pairs can reconnect to named Unix peers, so are deliberately refused.
+        // Connected anonymous stream pairs preserve subprocess stdio. Rust's
+        // fork/exec error channel additionally requires sequenced-packet pairs.
+        // Neither can reconnect to a named Unix peer; datagram pairs can, and
+        // remain refused. Ordinary AF_UNIX socket creation remains denied above.
         program.extend([
-            (JEQ, 0, 7, 53),
+            (JEQ, 0, 8, 53),
             (LD, 0, 0, 16),
             (JEQ, 1, 0, libc::AF_UNIX as u32),
             (RET, 0, 0, ERRNO | libc::EPERM as u32),
             (LD, 0, 0, 24),
             (AND, 0, 0, 0xf),
-            (JEQ, 1, 0, libc::SOCK_STREAM as u32),
+            (JEQ, 2, 0, libc::SOCK_STREAM as u32),
+            (JEQ, 1, 0, libc::SOCK_SEQPACKET as u32),
             (RET, 0, 0, ERRNO | libc::EPERM as u32),
             (LD, 0, 0, 0),
         ]);
@@ -227,15 +230,26 @@ pub(super) fn seal_target(path: &str, expected: &str, until: u64) -> Result<File
         return Err("sealed executable image identity changed".into());
     }
     drop(sealed);
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::FileExt;
-    let mut bytes = vec![0u8; meta.len() as usize];
-    for (index, chunk) in bytes.chunks_mut(buffer.len()).enumerate() {
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    let total = meta.len();
+    while offset < total {
         if control::monotonic_ns() >= until {
             return Err("deadline checking sealed executable".into());
         }
-        image.read_exact_at(chunk, (index * buffer.len()) as u64).map_err(|e| e.to_string())?;
+        let count = (total - offset).min(buffer.len() as u64) as usize;
+        image
+            .read_exact_at(&mut buffer[..count], offset)
+            .map_err(|e| e.to_string())?;
+        hasher.update(&buffer[..count]);
+        offset += count as u64;
     }
-    if control::sha256_before(&bytes, until)? != expected {
+    if control::monotonic_ns() >= until {
+        return Err("deadline checking sealed executable".into());
+    }
+    if format!("{:x}", hasher.finalize()) != expected {
         return Err("sealed executable checksum mismatch".into());
     }
     Ok(image)
@@ -378,6 +392,10 @@ pub fn build(plan: &NativePlan, socket_dir: &str) -> Result<SandboxCommand, Stri
 }
 
 #[cfg(test)]
+#[path = "linux_sandbox_tests.rs"]
+mod security_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -389,7 +407,7 @@ mod tests {
         assert!(b.len() < 4096 * 8);
         assert_eq!(
             control::sha256(&b),
-            "9dd8d9f9dff7061c7678ef8a7c73187c0bd95b23b845f5a33643c2f9610418b1"
+            "0dcdf1468bfbc851c4301086956d84fe065ab5200e3edbc03067ffec84b39753"
         );
         assert_eq!(
             control::sha256(&filter_bytes(false)),

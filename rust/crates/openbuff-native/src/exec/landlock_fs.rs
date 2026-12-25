@@ -1,4 +1,4 @@
-//! Explicit Landlock ABI1 layer, applied only inside the native entry stub.
+//! Explicit Landlock ABI1 layer, with an opt-in ABI2 REFER grant for one private scratch.
 //!
 //! This whole module is gated behind `#[cfg(target_os = "linux")]` at its
 //! declaration site (`exec/mod.rs`), so the `landlock` crate is only pulled in
@@ -6,14 +6,15 @@
 //!
 //! The ruleset is applied to the CURRENT process BEFORE it `exec`s the target
 //! (the restrictions are inherited across `exec`; see [`super::runner`]). We
-//! use the explicitly selected ABI1 rights (`ABI::V1`, read+write). Newer ABI
-//! rights are not part of this layer's reported enforcement.
+//! select ABI1 read+write rights, plus ABI2 REFER only when the native plan
+//! explicitly binds one qualified private writable scratch. Other mounts and
+//! namespace-local /tmp and /dev do not gain REFER. Newer rights are unclaimed.
 
 use std::fmt;
 
 use landlock::{
-    Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
-    RulesetStatus, ABI,
+    Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetError, RulesetStatus, ABI,
 };
 
 /// A hard configuration error building/applying the Landlock ruleset.
@@ -55,31 +56,69 @@ pub struct NativeLandlockReport {
     pub handled_rights: String,
     pub read_paths: Vec<String>,
     pub write_paths: Vec<String>,
+    pub refer_paths: Vec<String>,
 }
 
-/// The native stub records the exact V1 outcome; Partial is never upgraded to
-/// fully enforced. Namespace confinement remains a distinct mechanism.
+/// Exact pre-entry report predicate; a missing/partial ABI2 grant cannot
+/// satisfy an operation even when the ordinary Landlock layer is optional.
+pub(super) fn scratch_refer_observed(report: &serde_json::Value, scratch: &str) -> bool {
+    report["abi"] == 2
+        && report["status"] == "fully-enforced"
+        && report["referPaths"] == serde_json::json!([scratch])
+}
+
+/// The native stub reports the selected rights exactly; Partial is never
+/// upgraded to fully enforced. A requested scratch REFER requires ABI2.
+/// Namespace confinement remains a distinct mechanism.
 pub fn apply_native_ruleset(
     plan: &super::control::NativePlan,
 ) -> Result<NativeLandlockReport, LandlockError> {
     let abi = ABI::V1;
     let rights = AccessFs::from_all(abi);
-    let mut ruleset = Ruleset::default().handle_access(rights)?.create()?;
+    let handles = if plan.scratch_refer.is_some() {
+        rights | AccessFs::Refer
+    } else {
+        rights
+    };
+    let builder = Ruleset::default();
+    // Do not silently drop REFER on ABI1 kernels or apply no rules after an
+    // optional setup failure. The monitor and host require the exact report
+    // before committing this explicitly selected operation.
+    let builder = if plan.scratch_refer.is_some() {
+        builder.set_compatibility(CompatLevel::HardRequirement)
+    } else {
+        builder
+    };
+    let mut ruleset = builder.handle_access(handles)?.create()?;
     let mut read_paths = Vec::new();
     let mut write_paths = Vec::new();
+    let mut refer_paths = Vec::new();
     for mount in &plan.mounts {
         let fd = PathFd::new(&mount.destination).map_err(|source| LandlockError::PathFd {
             path: mount.destination.clone(),
             source: source.to_string(),
         })?;
-        ruleset = ruleset.add_rule(PathBeneath::new(
-            fd,
-            if mount.write {
-                rights
-            } else {
-                AccessFs::from_read(abi)
-            },
-        ))?;
+        use std::os::fd::{AsFd, AsRawFd};
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &mut stat) } != 0 {
+            return Err(LandlockError::PathFd {
+                path: mount.destination.clone(),
+                source: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        let is_directory = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let mut allowed = if mount.write { rights } else { AccessFs::from_read(abi) };
+        if !is_directory {
+            allowed &= AccessFs::from_file(abi);
+        }
+        if mount.write
+            && plan.scratch_refer.as_deref() == Some(mount.destination.as_str())
+            && is_directory
+        {
+            refer_paths.push(mount.destination.clone());
+            allowed |= AccessFs::Refer;
+        }
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, allowed))?;
         if mount.write {
             write_paths.push(mount.destination.clone());
         } else {
@@ -110,10 +149,15 @@ pub fn apply_native_ruleset(
     }
     .into();
     Ok(NativeLandlockReport {
-        abi: 1,
+        abi: if plan.scratch_refer.is_some() { 2 } else { 1 },
         status,
-        handled_rights: format!("{rights:?}"),
+        handled_rights: format!("{handles:?}"),
         read_paths,
         write_paths,
+        refer_paths,
     })
 }
+
+#[cfg(test)]
+#[path = "landlock_fs_tests.rs"]
+mod tests;

@@ -8,17 +8,27 @@
  */
 import assert from 'node:assert/strict'
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, renameSync, rmSync, symlinkSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { resolveGrammarWasmSource } from '../../packages/code-map/src/grammar-wasm-repair'
 import { LANGUAGE_WASM_FILES } from '../../packages/code-map/src/wasm-files'
 import {
-  assertNewSdkCandidateDirectory, assertPublicSdkManifest, retainSdkCandidate, sha256File,
+  assertNewSdkCandidateDirectory,
+  assertPublicSdkManifest,
+  retainSdkCandidate,
+  sha256File,
 } from './sdk-candidate'
 import {
   baseRequiredMembers,
@@ -45,7 +55,10 @@ function readJson(file: string) {
 async function assertLocalBuildInputs() {
   sha256File(join(repo, 'node_modules/web-tree-sitter/tree-sitter.wasm'))
   for (const wasmFile of LANGUAGE_WASM_FILES) {
-    const sourceName = wasmFile === 'tree-sitter-c-sharp.wasm' ? 'tree-sitter-c_sharp.wasm' : wasmFile
+    const sourceName =
+      wasmFile === 'tree-sitter-c-sharp.wasm'
+        ? 'tree-sitter-c_sharp.wasm'
+        : wasmFile
     await resolveGrammarWasmSource({
       wasmFile,
       candidates: [
@@ -171,8 +184,16 @@ function stageExistingDependencies(
 async function verify(options: {
   skipBuild?: boolean
   candidateDir?: string
+  hostCandidateDir?: string
   requirePackedLifecycle?: boolean
+  requirePackedCargoLifecycle?: boolean
 }) {
+  // Host-only retention is deliberately limited to prebuilt inspection evidence.
+  // It must never change the production inventory required by --candidate-dir.
+  const hostDir = options.hostCandidateDir === undefined
+    ? undefined : assertNewSdkCandidateDirectory(options.hostCandidateDir)
+  if (hostDir) assert(options.candidateDir === undefined && options.skipBuild && options.requirePackedCargoLifecycle,
+    '--host-candidate-dir requires --skip-build and --require-packed-cargo-lifecycle, without --candidate-dir')
   const candidateDir =
     options.candidateDir === undefined
       ? undefined
@@ -192,6 +213,16 @@ async function verify(options: {
       await assertLocalBuildInputs()
       // Native build inputs are host-selected only; consumer probes receive no
       // compiler, executable override or artifact-directory environment values.
+      const hostCargoHome =
+        process.env.CARGO_HOME ??
+        (existsSync(join(homedir(), '.cargo'))
+          ? join(homedir(), '.cargo')
+          : undefined)
+      const hostRustupHome =
+        process.env.RUSTUP_HOME ??
+        (existsSync(join(homedir(), '.rustup'))
+          ? join(homedir(), '.rustup')
+          : undefined)
       const buildRun = sdkProbeRunner({
         ...probeEnvironment,
         OPENBUFF_SDK_NATIVE_ASSETS_DIR:
@@ -202,6 +233,8 @@ async function verify(options: {
           ? 'production'
           : process.env.OPENBUFF_SDK_NATIVE_MODE,
         CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR,
+        ...(hostCargoHome ? { CARGO_HOME: hostCargoHome } : {}),
+        ...(hostRustupHome ? { RUSTUP_HOME: hostRustupHome } : {}),
       })
       buildRun(
         process.execPath,
@@ -226,6 +259,7 @@ async function verify(options: {
       join(sdkRoot, 'dist'),
       Boolean(candidateDir),
     )
+    if (hostDir) assert(!nativeMembers.some(f => f.startsWith('dist/native/')), 'Expected host-only SDK assets')
     const requiredMembers = [...baseRequiredMembers, ...nativeMembers]
     const allowed = new Set([
       ...requiredMembers,
@@ -337,7 +371,7 @@ async function verify(options: {
         `Skipped bundled ripgrep runtime cell ${hostCell}: no vendored binary in the candidate.`,
       )
     }
-    if (options.requirePackedLifecycle) {
+    if (options.requirePackedLifecycle || options.requirePackedCargoLifecycle) {
       run(
         process.execPath,
         [
@@ -350,7 +384,12 @@ async function verify(options: {
       )
       run(
         'bash',
-        ['scripts/run-offline-base2.sh', '--packed-consumer', consumer],
+        [
+          'scripts/run-offline-base2.sh',
+          ...(options.requirePackedCargoLifecycle ? ['--cargo'] : []),
+          '--packed-consumer',
+          consumer,
+        ],
         repo,
       )
     }
@@ -362,6 +401,7 @@ async function verify(options: {
       'SDK archive changed during verification',
     )
     const evidence = {
+      ...(hostDir && { scope: 'host-only' }),
       name: pkg.name,
       version: pkg.version,
       sha256: testedSha256,
@@ -383,12 +423,16 @@ async function verify(options: {
           file.endsWith('repository-intelligence-manifest.json'),
         )
         .map((file) => file.split('/').slice(0, -1).join('/')),
-      lifecycle: options.requirePackedLifecycle
+      lifecycle:
+        options.requirePackedLifecycle || options.requirePackedCargoLifecycle
+          ? 'packed-esm-loopback-passed'
+          : 'not-run',
+      cargoLifecycle: options.requirePackedCargoLifecycle
         ? 'packed-esm-loopback-passed'
         : 'not-run',
     }
-    const retained =
-      candidateDir && retainSdkCandidate(candidateDir, archive, evidence)
+    const output = candidateDir ?? hostDir
+    const retained = output && retainSdkCandidate(output, archive, evidence)
     console.log(
       'P73_CANDIDATE ' +
         JSON.stringify({ archive: filename, retained, ...evidence }),
@@ -406,13 +450,15 @@ if (import.meta.main) {
     options: {
       'skip-build': { type: 'boolean' },
       'candidate-dir': { type: 'string' },
+      'host-candidate-dir': { type: 'string' },
       'require-packed-lifecycle': { type: 'boolean' },
+      'require-packed-cargo-lifecycle': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
   if (values.help) {
     console.log(
-      'Usage from sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--require-packed-lifecycle] [--candidate-dir <new-abs-path>]',
+      'Usage from sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--require-packed-lifecycle | --require-packed-cargo-lifecycle] [--candidate-dir <new-abs-path> | --host-candidate-dir <new-abs-path>]',
     )
     console.log(
       'Choose a new directory with an existing canonical parent on POSIX. --skip-build retains inspection evidence only, not a release handoff.',
@@ -421,7 +467,9 @@ if (import.meta.main) {
     await verify({
       skipBuild: values['skip-build'],
       candidateDir: values['candidate-dir'],
+      hostCandidateDir: values['host-candidate-dir'],
       requirePackedLifecycle: values['require-packed-lifecycle'],
+      requirePackedCargoLifecycle: values['require-packed-cargo-lifecycle'],
     })
   }
 }

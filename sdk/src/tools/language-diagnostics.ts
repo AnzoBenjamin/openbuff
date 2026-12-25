@@ -22,7 +22,7 @@ export type DiagnosticRootIdentity = {
 /** Bounded producer evidence for a project-relative diagnostic path. */
 export type DiagnosticPathProvenance = {
   version: 1
-  basis: 'absolute-project'
+  basis: 'absolute-project' | 'host-cargo-json'
   /** Project-relative directory whose identity was checked by the producer. */
   sourceRoot: string
   rootIdentity: DiagnosticRootIdentity
@@ -32,6 +32,21 @@ export type DiagnosticPathProvenance = {
 export type DiagnosticPathContext = {
   projectRoot: string
   projectRootIdentity: DiagnosticRootIdentity
+  /** Exact inferred command and unchanged, physically observed changed files. */
+  compilerOrigin?: {
+    kind: 'tsc' | 'php-lint'
+    command: string
+    sources: ReadonlyMap<string, string>
+  }
+  /** Host-observed Cargo metadata; never derived from command text. */
+  cargoOrigin?: {
+    executionRoot: string
+    workspaceRoot?: string
+    sources?: ReadonlyMap<string, string>
+    manifestPath: string
+    packageId: string
+    targetPaths: readonly string[]
+  }
 }
 
 export type LanguageDiagnostic = {
@@ -140,7 +155,10 @@ function normalizeDiagnosticPath(
   input: DiagnosticParserInput,
 ): { file: string; pathProvenance?: DiagnosticPathProvenance } {
   const context = input.pathContext
-  if (context && path.isAbsolute(file) && !file.split(/[\\/]/).includes('..')) {
+  // A bound compiler must match its own parser, channel and source observation.
+  // Do not let another parser recover authority from an absolute-looking string.
+  if (context && !context.cargoOrigin && !context.compilerOrigin &&
+      path.isAbsolute(file) && !file.split(/[\\/]/).includes('..')) {
     const relative = projectRelativePath(context.projectRoot, file)
     if (relative) {
       return {
@@ -161,9 +179,22 @@ function normalizeDiagnosticPath(
   return { file: normalizeFile(file, input.cwd) }
 }
 
+function compilerSource(
+  input: DiagnosticParserInput, kind: 'tsc' | 'php-lint', file: string,
+): string | undefined {
+  const context = input.pathContext
+  const origin = context?.compilerOrigin
+  if (!context || !origin || origin.kind !== kind || origin.command !== input.command ||
+      input.cwd !== context.projectRoot) return undefined
+  const source = origin.sources.get(file)
+  return source && path.isAbsolute(source) && projectRelativePath(context.projectRoot, source) === file
+    ? source : undefined
+}
+
 function toDiagnostic(
   item: LocatedDiagnostic,
   input: DiagnosticParserInput,
+  observedSource?: string,
 ): LanguageDiagnostic {
   const column = item.column && item.column > 0 ? item.column : 1
   const start = { line: item.line, column }
@@ -175,7 +206,12 @@ function toDiagnostic(
           column:
             item.endColumn && item.endColumn > 0 ? item.endColumn : column,
         }
-  const normalizedPath = normalizeDiagnosticPath(item.file, input)
+  // Only project a verified absolute host path, never the relative spelling alone.
+  const normalizedPath = observedSource && input.pathContext
+    ? normalizeDiagnosticPath(observedSource, { ...input, pathContext: {
+        projectRoot: input.pathContext.projectRoot, projectRootIdentity: input.pathContext.projectRootIdentity,
+      } })
+    : normalizeDiagnosticPath(item.file, input)
   return {
     file: normalizedPath.file,
     range: { start, end },
@@ -196,6 +232,13 @@ function outputLines(input: DiagnosticParserInput): string[] {
   return `${input.stdout ?? ''}\n${input.stderr ?? ''}`
     .split(/\r?\n/)
     .map((line) => line.replace(/\x1b\[[0-9;]*m/g, ''))
+}
+
+function channelLines(input: DiagnosticParserInput) {
+  return [
+    ...outputLines({ stdout: input.stdout, command: input.command }).map(line => ({ line, compilerStdout: true })),
+    ...outputLines({ stderr: input.stderr, command: input.command }).map(line => ({ line, compilerStdout: false })),
+  ]
 }
 
 function isJsonDocument(text: string | undefined): boolean {
@@ -248,7 +291,7 @@ const parenthesizedParser: DiagnosticParser = {
   id: 'parenthesized-compiler',
   parse(input) {
     const diagnostics: LanguageDiagnostic[] = []
-    for (const line of outputLines(input)) {
+    for (const { line, compilerStdout } of channelLines(input)) {
       const match = line.match(
         /^(.+?)\((\d+),(\d+)\):\s*(error|warning|info)\s+([A-Za-z]+\d+):\s*(.+?)(?:\s+\[[^\]]+\])?$/i,
       )
@@ -265,6 +308,9 @@ const parenthesizedParser: DiagnosticParser = {
             source: 'compiler',
           },
           input,
+          compilerStdout && match[4] === 'error' && /^TS\d+$/.test(match[5]) &&
+            /^(?:bunx|npx) --no-install tsc --noEmit$/.test(input.command)
+            ? compilerSource(input, 'tsc', match[1]) : undefined,
         ),
       )
     }
@@ -487,6 +533,17 @@ const commandSpecificParser: DiagnosticParser = {
   parse(input) {
     const diagnostics: LanguageDiagnostic[] = []
     const command = input.command.toLowerCase()
+    if (/^php -l /.test(command)) {
+      for (const line of (input.stderr ?? '').split(/\r?\n/)) {
+        const match = line.match(/^PHP (?:Parse|Fatal) error:\s+(.+) in (.+\.php) on line ([1-9]\d*)$/)
+        if (!match) continue
+        const [, message, file, lineNumber] = match
+        const source = input.stdout?.trimEnd() === `Errors parsing ${file}`
+          ? compilerSource(input, 'php-lint', file) : undefined
+        diagnostics.push(toDiagnostic({ file, line: Number(lineNumber), severity: 'error', message, source: 'php' },
+          input, source))
+      }
+    }
     for (const line of plainTextLines(input)) {
       // A line that is itself JSON belongs to a machine-format output stream
       // handled by the structured parsers. Without this guard the structured
@@ -661,9 +718,12 @@ const cargoJsonParser: DiagnosticParser = {
   id: 'cargo-json',
   parse(input) {
     if (!/\b(?:cargo|rustc)\b/i.test(input.command)) return []
-    const lines = outputLines(input)
+    // Cargo forwards build-script stderr, which may contain forged compiler
+    // messages. Preserve it for display without merging its channel authority
+    // with the compile-only hook's compiler stdout.
+    const lines = channelLines(input)
     const diagnostics: LanguageDiagnostic[] = []
-    for (const line of lines) {
+    for (const { line, compilerStdout } of lines) {
       if (!line.trim().startsWith('{')) continue
       let parsed: unknown
       try {
@@ -726,8 +786,22 @@ const cargoJsonParser: DiagnosticParser = {
       }
 
       const codeRecord = recordAt(message, 'code')
-      diagnostics.push(
-        toDiagnostic(
+      // Rustc uses the workspace root, even for clippy launched inside a member.
+      // Never retry the same spelling under the package or checkout instead.
+      const context = input.pathContext
+      const origin = compilerStdout ? context?.cargoOrigin : undefined
+      const target = recordAt(parsed, 'target')
+      const base = origin?.workspaceRoot ?? origin?.executionRoot
+      const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(file) &&
+        !path.isAbsolute(file) && file.split('/').every(part => part && part !== '.' && part !== '..')
+      const absolute = base && safeRelative ? path.join(base, file) : file
+      const relative = context && origin && input.cwd === origin.executionRoot &&
+        primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
+        parsed.package_id === origin.packageId && parsed.manifest_path === origin.manifestPath && target &&
+        origin.targetPaths.includes(stringAt(target, 'src_path') ?? '') &&
+        path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute)
+        ? projectRelativePath(context.projectRoot, absolute) : undefined
+      const diagnostic = toDiagnostic(
           {
             file,
             line: lineStart,
@@ -741,8 +815,16 @@ const cargoJsonParser: DiagnosticParser = {
             fixes: dedupeTextEdits(fixes),
           },
           input,
-        ),
-      )
+        )
+      if (relative && context && origin &&
+          (origin.sources ? origin.sources.get(relative) === absolute : !origin.workspaceRoot && safeRelative)) {
+        diagnostic.file = relative
+        diagnostic.pathProvenance = {
+          version: 1, basis: 'host-cargo-json', sourceRoot: '',
+          rootIdentity: context.projectRootIdentity,
+        }
+      }
+      diagnostics.push(diagnostic)
     }
     return diagnostics
   },

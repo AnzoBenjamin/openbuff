@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openbuff.dev/schemas/order/v1.json",
+  "title": "OrderV1",
+  "type": "object",
+  "required": ["orderId", "amountCents", "currency"],
+  "properties": {
+    "orderId": { "type": "string", "minLength": 1 },
+    "amountCents": { "type": "integer", "minimum": 0 },
+    "currency": { "type": "string", "minLength": 3, "maxLength": 3 }
+  },
+  "additionalProperties": true
+}

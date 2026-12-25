@@ -45,7 +45,7 @@ const diagnosticRootIdentitySchema = z.object({
 
 const diagnosticPathProvenanceSchema = z.object({
   version: z.literal(1),
-  basis: z.literal('absolute-project'),
+  basis: z.enum(['absolute-project', 'host-cargo-json']),
   sourceRoot: z.string().max(1024),
   rootIdentity: diagnosticRootIdentitySchema,
 }).strict()

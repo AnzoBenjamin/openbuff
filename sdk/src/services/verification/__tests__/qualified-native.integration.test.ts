@@ -1,10 +1,14 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import dgram from 'node:dgram'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { executeQualifiedVerification } from '../qualified-executor'
+import { digestQualifiedExecutable, digestQualifiedSupportingFiles, executeQualifiedVerification } from '../qualified-executor'
+import { qualifiedNativeProfileRegistration } from '../qualified-native'
+import type { QualifiedCargoResources } from '../qualified-types'
 import {
   createQualifiedRealHost,
   qualifiedFixtureBinaries,
@@ -13,7 +17,7 @@ import {
 const enabled = process.env.OPENBUFF_TEST_QUALIFIED_NATIVE === '1'
 const artifact = qualifiedFixtureBinaries.native
 
-async function fixture(options: { cache?: boolean; onNativeEntry?: () => void; onNativePrepared?: () => void } = {}) {
+async function fixture(options: { cache?: boolean; runtimePaths?: readonly string[]; runtimeProject?: boolean; onNativeTransport?: () => void; onNativeEntry?: () => void; onNativePrepared?: () => void } = {}) {
   const root = fs.realpathSync(
     fs.mkdtempSync(path.join(tmpdir(), 'openbuff-qualified-native-')),
   )
@@ -47,8 +51,9 @@ async function fixture(options: { cache?: boolean; onNativeEntry?: () => void; o
       artifact,
       bwrap: '/usr/bin/bwrap',
       projectRoot: project,
-      runtimePaths: [fs.realpathSync(process.execPath)],
+      runtimePaths: [fs.realpathSync(process.execPath), ...(options.runtimePaths ?? []), ...(options.runtimeProject ? [project] : [])],
       onLaunchEvent(event) {
+        if (event.phase === 'native-transport-observed') options.onNativeTransport?.()
         if (event.phase === 'spawn-observed') options.onNativeEntry?.()
         if (event.phase === 'native-prepared') options.onNativePrepared?.()
       },
@@ -61,31 +66,36 @@ async function fixture(options: { cache?: boolean; onNativeEntry?: () => void; o
   const run = (
     mode: string,
     options: {
+      executable?: string
       extraArgs?: readonly string[]
       timeoutMs?: number
       maxOutputBytes?: number
       signal?: AbortSignal
+      cargoResources?: QualifiedCargoResources
+      extraEnv?: Readonly<Record<string, string>>
+      script?: string
     } = {},
   ) =>
     executeQualifiedVerification({
-      executable: fs.realpathSync(process.execPath),
+      executable: fs.realpathSync(options.executable ?? process.execPath),
       args: [
         '--no-env-file',
-        'qualified-target.mjs',
+        options.script ?? 'qualified-target.mjs',
         mode,
         ...(options.extraArgs ?? []),
       ],
       cwd: project,
       inputRoot: project,
       scratchDir: scratchParent,
-      includeFiles: ['qualified-target.mjs', 'source.txt'],
+      includeFiles: ['qualified-target.mjs', 'source.txt', ...(options.script ? [options.script] : [])],
       effectClass: 'isolated-local',
       requiredProfile: 'native-sandbox',
       supportedProfiles: ['native-sandbox'],
       timeoutMs: options.timeoutMs ?? 8_000,
       maxOutputBytes: options.maxOutputBytes ?? 16 * 1024,
       ...(options.signal ? { signal: options.signal } : {}),
-      extraEnv: { QUALIFIED_TEST_FLAG: 'explicit-fixture-value' },
+      extraEnv: { QUALIFIED_TEST_FLAG: 'explicit-fixture-value', ...options.extraEnv },
+      ...(options.cargoResources ? { cargoResources: options.cargoResources } : {}),
       ambientEnvironment: {
         PATH: '/must-not-be-inherited',
         OPENAI_API_KEY: 'fixture-secret-sentinel',
@@ -95,10 +105,292 @@ async function fixture(options: { cache?: boolean; onNativeEntry?: () => void; o
       host: native.host,
       ...(cacheDir ? { readOnlyCacheDir: cacheDir } : {}),
     })
-  return { root, run, native, cacheDir }
+  return { root, project, scratchParent, run, native, cacheDir }
 }
 
 describe('TV-02 actual Linux qualified execution', () => {
+  test.skipIf(!enabled)(
+    'preserves authenticated sealing refusal causes without preparing or entering a target',
+    async () => {
+      const resources = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'openbuff-startup-refusal-')))
+      const executable = path.join(resources, 'owned-true')
+      fs.copyFileSync('/usr/bin/true', executable)
+      fs.chmodSync(executable, 0o700)
+      let transports = 0
+      let prepared = 0
+      let entered = 0
+      let active: Awaited<ReturnType<typeof fixture>> | undefined
+      try {
+        active = await fixture({
+          runtimePaths: [executable],
+          onNativeTransport() {
+            transports++
+            // Mutate only this fixture-owned image, after host identity capture
+            // and before the real entry stub seals it. No production file changes.
+            fs.appendFileSync(executable, Buffer.from([0]))
+          },
+          onNativePrepared: () => { prepared++ },
+          onNativeEntry: () => { entered++ },
+        })
+        const { scratchParent, run, native } = active
+        const result = await run('success', { executable })
+        expect(transports).toBe(1)
+        expect(prepared).toBe(0)
+        expect(entered).toBe(0)
+        expect(result, JSON.stringify(result)).toMatchObject({
+          status: 'unavailable', exitCode: null, cleanupConfirmed: true,
+          eligibleForPropertyAnalysis: false, notice: 'sealed executable checksum mismatch',
+          enforcedCapabilities: [],
+        })
+        if (result.status === 'refused') throw new Error(JSON.stringify(result))
+        expect(result.identity.postRunExecutableSha256).toBeUndefined()
+        expect(result.identity.postRunInputDigest).toBeUndefined()
+        expect(result.cleanup.observationsComplete).toBe(false)
+        expect(result.cleanup.processScope?.status).toBe('complete')
+        expect(fs.readdirSync(scratchParent)).toEqual([])
+        expect(native.retainedScopes()).toBe(0)
+      } finally {
+        if (active) {
+          await active.native.dispose()
+          fs.rmSync(active.root, { recursive: true, force: true })
+        }
+        fs.rmSync(resources, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
+
+  test.skipIf(!enabled)(
+    'checks original-source exclusion independently of a relocated qualified allocation',
+    async () => {
+      for (const overlap of [false, true]) {
+        const { root, project, native } = await fixture({ runtimeProject: overlap })
+        try {
+          const registration = qualifiedNativeProfileRegistration(native.host)
+          if (overlap) expect(() => registration.assertSourceExcluded(project)).toThrow(/overlaps the original source/)
+          else expect(() => registration.assertSourceExcluded(project)).not.toThrow()
+          expect(native.retainedScopes()).toBe(0)
+        } finally {
+          await native.dispose()
+          fs.rmSync(root, { recursive: true, force: true })
+        }
+      }
+    },
+    60_000,
+  )
+
+  test.skipIf(!enabled)(
+    'checks cancellation and the absolute deadline during pre-entry and post-run Cargo hashing without losing confirmed cleanup',
+    async () => {
+      for (const phase of ['pre-entry', 'post-run'] as const) {
+        for (const stop of ['deadline', 'cancelled'] as const) {
+          const resourceRoot = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'openbuff-cargo-hash-deadline-')))
+          const rustc = path.join(resourceRoot, 'observed-rustc')
+          const support = path.join(resourceRoot, 'observed-support.rmeta')
+          fs.writeFileSync(rustc, 'inert host-selected compiler')
+          fs.writeFileSync(support, Buffer.alloc(2 * 1024 ** 2, 17))
+          const resources = {
+            rustc, rustcSha256: digestQualifiedExecutable(rustc),
+            supportingFiles: [{ path: support, sha256: digestQualifiedExecutable(support) }],
+          }
+          let prepared = false
+          let entries = 0
+          const { root, scratchParent, run, native } = await fixture({
+            runtimePaths: [resourceRoot],
+            onNativePrepared: () => { prepared = true },
+            onNativeEntry: () => { entries++ },
+          })
+          const realNow = performance.now.bind(performance)
+          let clockOffset = 0
+          const clock = spyOn(performance, 'now').mockImplementation(() => realNow() + clockOffset)
+          const controller = new AbortController()
+          const originalRead = fs.readSync
+          let interrupted = false
+          const read = spyOn(fs, 'readSync').mockImplementation(((...args: unknown[]) => {
+            const count = Reflect.apply(originalRead, fs, args)
+            const armed = phase === 'pre-entry' ? prepared && entries === 0 : entries > 0
+            if (!interrupted && armed && fs.readlinkSync(`/proc/self/fd/${args[0]}`) === support) {
+              interrupted = true
+              if (stop === 'deadline') clockOffset = 30_000
+              else controller.abort(new Error('cancelled during resource hashing'))
+            }
+            return count
+          }) as typeof fs.readSync)
+          try {
+            const result = await run('success', { cargoResources: resources, signal: controller.signal, timeoutMs: 15_000 })
+            expect(interrupted).toBe(true)
+            expect(result, JSON.stringify({ phase, stop, result })).toMatchObject({
+              status: stop === 'deadline' ? 'timeout' : 'cancelled',
+              cleanupConfirmed: true, eligibleForPropertyAnalysis: false,
+            })
+            if (result.status === 'refused') throw new Error(JSON.stringify(result))
+            expect(entries).toBe(phase === 'pre-entry' ? 0 : 1)
+            expect(result.cleanup.processScope?.status).toBe('complete')
+            expect(result.cleanup.privateScratch).toBe(true)
+            expect(result.identity.cargo?.postRunSupportingFilesDigest).toBeUndefined()
+            expect(result.identity.cargo?.postRunRustcSha256).toBeUndefined()
+            if (phase === 'post-run') {
+              expect(result.stdout).toBe('qualified-ok\n')
+              expect(result.output.stdout.complete).toBe(true)
+              expect(result.cleanup.observationsComplete).toBe(true)
+            }
+            expect(fs.readdirSync(scratchParent)).toEqual([])
+            expect(native.retainedScopes()).toBe(0)
+          } finally {
+            read.mockRestore()
+            clock.mockRestore()
+            await native.dispose()
+            fs.rmSync(root, { recursive: true, force: true })
+            fs.rmSync(resourceRoot, { recursive: true, force: true })
+          }
+        }
+      }
+    },
+    60_000,
+  )
+
+  test.skipIf(!enabled)(
+    'uses fixed Cargo resource env in the actual writable scratch and records frozen observed generations',
+    async () => {
+      const resourceRoot = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'openbuff-cargo-runtime-')))
+      const support = path.join(resourceRoot, 'host-selected.rmeta')
+      fs.writeFileSync(support, 'explicit host runtime manifest\n')
+      const rustc = fs.realpathSync(process.execPath)
+      const rustcSha256 = digestQualifiedExecutable(rustc)
+      const supportSha256 = createHash('sha256').update(fs.readFileSync(support)).digest('hex')
+      const expectedSupportDigest = digestQualifiedSupportingFiles([{ path: support, sha256: supportSha256 }])
+      const { root, project, scratchParent, run, native } = await fixture({ runtimePaths: [support] })
+      try {
+        fs.writeFileSync(path.join(project, 'resource-observer.mjs'), `
+          import fs from 'node:fs'; import path from 'node:path';
+          let inputReadOnly = false;
+          try { fs.writeFileSync('source.txt', 'changed'); } catch { inputReadOnly = true; }
+          const names = ['HOME', 'TMPDIR', 'CARGO_HOME', 'CARGO_TARGET_DIR'];
+          const directories = Object.fromEntries(names.map(name => {
+            const selected = process.env[name];
+            const exists = fs.statSync(selected).isDirectory();
+            fs.writeFileSync(path.join(selected, 'owned-resource-write'), 'private');
+            return [name, exists];
+          }));
+          console.log(JSON.stringify({ env: process.env, cwd: process.cwd(), argv: process.argv.slice(2),
+            directories, inputReadOnly, support: fs.readFileSync(process.argv[3], 'utf8') }));
+        `)
+        const selected = [{ path: support, sha256: supportSha256 }]
+        const resources = { rustc, rustcSha256, supportingFiles: selected }
+        const pending = run('resources', {
+          script: 'resource-observer.mjs',
+          extraArgs: [support, '$CARGO_TARGET_DIR'],
+          cargoResources: resources,
+          extraEnv: {
+            CARGO_HOME: '/must-not-be-selected', CARGO_TARGET_DIR: '/must-not-be-selected',
+            CARGO_NET_OFFLINE: 'false', CARGO_INCREMENTAL: '1', RUSTC: '/must-not-be-selected',
+            cargo_home: '/lowercase-must-not-survive', RUSTDOC: '/must-not-be-selected',
+            RUSTC_WRAPPER: '/must-not-be-selected',
+          },
+        })
+        // Mutation after the first await must not change selected nested data or identity.
+        resources.rustc = '/mutated-after-await'
+        resources.rustcSha256 = '0'.repeat(64)
+        selected[0]!.path = '/mutated-support-after-await'
+        selected[0]!.sha256 = '0'.repeat(64)
+        selected.length = 0
+        const result = await pending
+        expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', exitCode: 0, cleanupConfirmed: true, eligibleForPropertyAnalysis: true })
+        if (result.status === 'refused') throw new Error(JSON.stringify(result))
+        const observed = JSON.parse(result.stdout)
+        const paths = result.identity.paths!
+        expect(paths.inputRoot).not.toBe(project)
+        expect(paths.scratchDir).not.toBe(scratchParent)
+        expect(paths.workingDirectory).toBe(paths.inputRoot)
+        expect(observed.cwd).toBe(paths.workingDirectory)
+        expect(observed.inputReadOnly).toBe(true)
+        expect(observed.support).toBe('explicit host runtime manifest\n')
+        expect(observed.directories).toEqual({ HOME: true, TMPDIR: true, CARGO_HOME: true, CARGO_TARGET_DIR: true })
+        expect(observed.env).toMatchObject({
+          HOME: path.join(paths.scratchDir, 'home'), TMPDIR: path.join(paths.scratchDir, 'tmp'),
+          CARGO_HOME: path.join(paths.scratchDir, 'cargo-home'), CARGO_TARGET_DIR: path.join(paths.scratchDir, 'cargo-target'),
+          CARGO_NET_OFFLINE: 'true', CARGO_INCREMENTAL: '0', RUSTC: rustc,
+        })
+        expect(observed.env.RUSTDOC).toBeUndefined()
+        expect(observed.env.RUSTC_WRAPPER).toBeUndefined()
+        expect(observed.env.cargo_home).toBeUndefined()
+        expect(observed.argv).toEqual(['resources', support, '$CARGO_TARGET_DIR'])
+        const orderedEnv = Object.entries(observed.env).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+        expect(result.identity.environmentDigest).toBe(createHash('sha256').update(JSON.stringify(orderedEnv)).digest('hex'))
+        const args = ['--no-env-file', 'resource-observer.mjs', 'resources', support, '$CARGO_TARGET_DIR']
+        expect(result.identity.argumentDigest).toBe(createHash('sha256').update(JSON.stringify(args)).digest('hex'))
+        expect(result.identity.cargo).toEqual({
+          rustc, rustcSha256, supportingFilesDigest: expectedSupportDigest,
+          postRunRustcSha256: rustcSha256, postRunSupportingFilesDigest: expectedSupportDigest,
+        })
+        expect(Object.isFrozen(result.identity.cargo)).toBe(true)
+        expect(Object.isFrozen(paths)).toBe(true)
+        expect(fs.existsSync(paths.inputRoot)).toBe(false)
+        expect(fs.existsSync(paths.scratchDir)).toBe(false)
+        expect(fs.readdirSync(scratchParent)).toEqual([])
+        // The generic plumbing accepts an empty manifest; strict Cargo recipes may refuse it.
+        const empty = await run('success', { cargoResources: { rustc, rustcSha256, supportingFiles: [] } })
+        expect(empty, JSON.stringify(empty)).toMatchObject({ status: 'completed', cleanupConfirmed: true, eligibleForPropertyAnalysis: true })
+        expect(native.retainedScopes()).toBe(0)
+      } finally {
+        await native.dispose()
+        fs.rmSync(root, { recursive: true, force: true })
+        fs.rmSync(resourceRoot, { recursive: true, force: true })
+      }
+    },
+    60_000,
+  )
+
+  test.skipIf(!enabled)(
+    'rejects missing or changed child runtime generations before target entry and after the run with confirmed cleanup',
+    async () => {
+      for (const phase of ['pre-entry', 'post-entry'] as const) {
+        for (const change of ['missing-support', 'replaced-support', 'changed-rustc'] as const) {
+          const resourceRoot = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'openbuff-cargo-drift-')))
+          const rustc = path.join(resourceRoot, 'selected-child-rustc')
+          // A deliberately inert selected child fixture: it is observed, never invoked as a compiler.
+          fs.writeFileSync(rustc, 'host-selected child generation')
+          const support = path.join(resourceRoot, 'selected-runtime.rmeta')
+          fs.writeFileSync(support, 'host-selected support generation')
+          const resources = {
+            rustc, rustcSha256: digestQualifiedExecutable(rustc),
+            supportingFiles: [{ path: support, sha256: digestQualifiedExecutable(support) }],
+          }
+          let entries = 0
+          const mutate = () => {
+            if (change === 'missing-support') fs.unlinkSync(support)
+            if (change === 'replaced-support') {
+              const replacement = path.join(resourceRoot, 'replacement')
+              fs.writeFileSync(replacement, fs.readFileSync(support))
+              fs.renameSync(replacement, support)
+            }
+            if (change === 'changed-rustc') fs.writeFileSync(rustc, 'mutated compiler generation')
+          }
+          const { root, scratchParent, run, native } = await fixture({
+            runtimePaths: [resourceRoot],
+            onNativePrepared: () => { if (phase === 'pre-entry') mutate() },
+            onNativeEntry: () => { entries++; if (phase === 'post-entry') mutate() },
+          })
+          try {
+            const result = await run('success', { cargoResources: resources })
+            expect(result, JSON.stringify({ phase, change, result })).toMatchObject({ status: 'unavailable', cleanupConfirmed: true, eligibleForPropertyAnalysis: false })
+            if (result.status === 'refused') throw new Error(JSON.stringify(result))
+            expect(entries).toBe(phase === 'pre-entry' ? 0 : 1)
+            expect(result.identity.cargo?.postRunSupportingFilesDigest).toBeUndefined()
+            expect(result.identity.cargo?.postRunRustcSha256).toBeUndefined()
+            expect(fs.readdirSync(scratchParent)).toEqual([])
+            expect(native.retainedScopes()).toBe(0)
+          } finally {
+            await native.dispose()
+            fs.rmSync(root, { recursive: true, force: true })
+            fs.rmSync(resourceRoot, { recursive: true, force: true })
+          }
+        }
+      }
+    },
+    60_000,
+  )
+
   test.skipIf(!enabled)(
     'observes successful and genuine nonzero tools and excludes ambient credentials',
     async () => {
@@ -160,6 +452,41 @@ describe('TV-02 actual Linux qualified execution', () => {
         }
         expect(native.retainedScopes()).toBe(0)
       } finally {
+        await native.dispose()
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    },
+    60_000,
+  )
+
+  test.skipIf(!enabled)(
+    'retains a private network namespace and denies the owned UDP endpoint after the IPC revision',
+    async () => {
+      const { root, run, native } = await fixture()
+      const server = dgram.createSocket('udp4')
+      let messages = 0
+      server.on('message', (_message, peer) => {
+        messages++
+        server.send(Buffer.from('owned-ack'), peer.port, peer.address)
+      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.bind(0, '127.0.0.1', resolve)
+        })
+        const address = server.address()
+        const result = await run('udp-network', { extraArgs: [JSON.stringify({ port: address.port })] })
+        expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', exitCode: 42,
+          stdout: 'udp-denied\n', cleanupConfirmed: true, eligibleForPropertyAnalysis: true })
+        expect(messages).toBe(0)
+        const namespace = await run('network-namespace')
+        expect(namespace.status).toBe('completed')
+        if (namespace.status === 'refused') throw new Error(namespace.reason)
+        expect(namespace.stdout.trim()).toMatch(/^net:\[\d+\]$/)
+        expect(namespace.stdout.trim()).not.toBe(fs.readlinkSync('/proc/self/ns/net'))
+        expect(native.retainedScopes()).toBe(0)
+      } finally {
+        server.close()
         await native.dispose()
         fs.rmSync(root, { recursive: true, force: true })
       }

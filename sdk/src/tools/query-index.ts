@@ -16,6 +16,11 @@ import { statProjectFiles } from '@codebuff/indexer/file-walker'
 import { sanitizeIndexCacheDir } from '@codebuff/indexer/index-store'
 
 import { getSystemProcessEnv } from '../env'
+import {
+  expandIndexedTestReferences,
+  type IndexedReferences,
+  type VerificationDatalog,
+} from './query-index-datalog'
 
 import type { ClientToolCall } from '@codebuff/common/tools/list'
 import type { NativeToolResultErrorOutputV1 } from '@codebuff/common/tools/results/filesystem'
@@ -47,6 +52,8 @@ export type NativeQueryIndexBinding = Readonly<{
    */
   semanticOptIn?: boolean
   embedder?: EmbedFn
+  /** Host-only opt-in for bounded TV-29 index-to-planning expansion. */
+  verificationDatalog?: VerificationDatalog
 }>
 
 type QueryInput = ClientToolCall<'query_index'>['input']
@@ -262,38 +269,55 @@ export async function findIndexedTestReferences(
 ) {
   const maxSeeds = 10
   const limit = 50
-  const seeds = [...new Set(files.filter(isQueryablePath))]
+  const seeds = new Set<string>()
+  const maxInputs = 500
+  for (const file of files.slice(0, maxInputs)) {
+    if (isQueryablePath(file)) seeds.add(file)
+    if (seeds.size > maxSeeds) break
+  }
+  const datalog = context.binding?.verificationDatalog
+  const queryReferences = async (source: string, queryLimit: number, signal = context.signal) => {
+    let basis: string | undefined
+    let payloadLimited = false
+    const result = queryIndexParams.outputSchema.safeParse(
+      await runNativeQueryIndex({
+        ...context,
+        signal,
+        input: { query: '', mode: 'references', from: source, limit: queryLimit },
+      }, datalog ? (value, limited) => { basis = value; payloadLimited = limited } : undefined),
+    )
+    const value = result.success ? result.data[0]?.value : undefined
+    if (
+      !value?.status?.ready ||
+      value.status.stale ||
+      value.status.state === 'stale' ||
+      value.status.freshness === 'dirty' ||
+      value.status.refreshing ||
+      !value.snapshot
+    )
+      return undefined
+    return {
+      source,
+      generation:
+        value.snapshot.retrievalGenerationId ?? value.snapshot.snapshotId,
+      basis,
+      unknownClosure: value.unknownClosure,
+      partial: value.status.state !== 'ready',
+      capped: payloadLimited || value.results.length >= queryLimit || value.status.coverage?.truncated === true ||
+        value.results.some(row => row.relatedFilesOmittedForLength),
+      paths: value.results.slice(0, queryLimit)
+        .filter(
+          (row) =>
+            row.path !== source &&
+            row.provenance?.eligibility !== 'filtered' &&
+            row.matchedOn.includes('graph') &&
+            row.relatedFiles?.some((related) => related.path === source),
+        )
+        .map((row) => row.path),
+    } satisfies IndexedReferences & { generation: string }
+  }
   const references = await Promise.all(
-    seeds.slice(0, maxSeeds).map(async (source) => {
-      const result = queryIndexParams.outputSchema.safeParse(
-        await runNativeQueryIndex({
-          ...context,
-          input: { query: '', mode: 'references', from: source, limit },
-        }),
-      )
-      const value = result.success ? result.data[0]?.value : undefined
-      if (
-        !value?.status?.ready ||
-        value.status.stale ||
-        value.status.refreshing ||
-        !value.snapshot
-      )
-        return undefined
-      return {
-        source,
-        generation:
-          value.snapshot.retrievalGenerationId ?? value.snapshot.snapshotId,
-        partial: value.status.state !== 'ready',
-        capped: value.results.length === limit,
-        paths: value.results
-          .filter(
-            (row) =>
-              row.matchedOn.includes('graph') &&
-              row.relatedFiles?.some((related) => related.path === source),
-          )
-          .map((row) => row.path),
-      }
-    }),
+    [...seeds].slice(0, maxSeeds).map((source) => queryReferences(source, limit)),
   )
   const observed = references.filter((row) => row !== undefined)
   const mixedGenerations =
@@ -303,16 +327,30 @@ export async function findIndexedTestReferences(
       ? []
       : observed.map((row) => [row.source, row.paths] as const),
   )
+  let referencesTruncated = files.length > maxInputs || seeds.size > maxSeeds ||
+    observed.some((row) => row.capped)
+  let referencesUnavailable = mixedGenerations || observed.some((row) => row.partial) ||
+    observed.length < references.length
+
+  // Only admitted native reads can produce a basis. Do not consult overrides
+  // or the separate advisory references supplied to get_affected_tests.
+  if (datalog && !referencesUnavailable) {
+    const expansion = referencesTruncated
+      ? { unavailable: true, truncated: true, additions: undefined }
+      : await expandIndexedTestReferences(observed, datalog, queryReferences, context.signal)
+    referencesTruncated ||= expansion.truncated
+    referencesUnavailable ||= expansion.unavailable
+    for (const [source, tests] of expansion.additions ?? []) {
+      bySource.set(source, [...new Set([...(bySource.get(source) ?? []), ...tests])])
+    }
+  }
+  referencesUnavailable ||= observed.some(row => row.unknownClosure)
   return {
     reverseDeps: bySource.size
       ? (file: string) => bySource.get(file) ?? []
       : undefined,
-    referencesTruncated:
-      seeds.length > maxSeeds || observed.some((row) => row.capped),
-    referencesUnavailable:
-      mixedGenerations ||
-      observed.some((row) => row.partial) ||
-      observed.length < references.length,
+    referencesTruncated,
+    referencesUnavailable,
   }
 }
 
@@ -331,7 +369,7 @@ export async function runNativeQueryIndex({
   readPolicy?: HostReadPolicy
   binding?: NativeQueryIndexBinding
   signal?: AbortSignal
-}): Promise<ToolResultOutput[]> {
+}, captureReferenceBasis?: (basis: string | undefined, limited: boolean) => void): Promise<ToolResultOutput[]> {
   signal?.throwIfAborted()
   if (!binding || !cwd || !readPolicy || isProjectOnlyReadPolicy(readPolicy)) {
     return failed(callId, 'No supported local host workspace is admitted.')
@@ -461,7 +499,9 @@ export async function runNativeQueryIndex({
     const withheldColdCache =
       result.status.backend === 'embedded' &&
       result.status.freshness === 'unverified'
-    const rows = withheldColdCache ? [] : result.results
+    const rows = withheldColdCache ? [] : captureReferenceBasis
+      ? result.results.slice(0, input.limit)
+      : result.results
     const resultCoverageTruncated = Boolean(result.status.coverage?.truncated)
     const nativeLivePathOmitted = result.livePathOmitted === true
     signal?.throwIfAborted()
@@ -550,6 +590,23 @@ export async function runNativeQueryIndex({
         ? 'degraded'
         : resultState
     const ready = resultReady && !withheldColdCache
+    // Keep native-only identity fields out of the public schema. Capture the
+    // entire admitted basis, including graph-only and worktree changes, before
+    // the tool schema strips the embedded index's private snapshot fields.
+    if (captureReferenceBasis && ready && !stale && !partial && !resultRefreshing &&
+        result.status.freshness === 'verified' && (!result.status.activity || result.status.activity === 'idle') &&
+        (!snapshot?.freshness || snapshot.freshness === 'verified') &&
+        snapshot?.snapshotId && snapshot.retrievalGenerationId && Number.isSafeInteger(indexMutationEpoch)) {
+      captureReferenceBasis(JSON.stringify([
+        root, rootIdentity, result.status.backend, result.sourceDigest,
+        snapshot.repositoryId, snapshot.worktreeId, snapshot.generationId,
+        snapshot.indexedJournalCursor, snapshot.indexVersion, snapshot.snapshotId,
+        snapshot.retrievalGenerationId, snapshot.workspaceRevision, snapshot.builtAt,
+        indexMutationEpoch,
+      ]), false)
+    } else if (limited) {
+      captureReferenceBasis?.(undefined, true)
+    }
     const semantic = resultSemantic
     const message = [
       `Local index ${state}; ${results.length} ranked discovery hint(s).`,

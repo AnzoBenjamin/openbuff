@@ -532,10 +532,15 @@ export async function runProgrammaticStep(
               selectSpecialistReviewers,
               // Captured by the runtime, never taken from a spawn/model payload.
               gateProjectRoot: projectRoot ?? null,
-              gateWorkspace: params.resolveGateWorkspace?.({
-                actor: { runId: params.runId, rootRunId: params.ancestorRunIds[0] ?? params.runId, agentId: agentState.agentId },
-                userInputId,
-              }) ?? null,
+              gateWorkspace: (() => {
+                const workspace = params.resolveGateWorkspace?.({
+                  actor: { runId: params.runId, rootRunId: params.ancestorRunIds[0] ?? params.runId, agentId: agentState.agentId },
+                  userInputId,
+                })
+                if (!workspace?.verifyProject) return workspace ?? null
+                const { verifyProject: _privateOperation, ...exposed } = workspace
+                return Object.freeze(exposed)
+              })(),
               ...(canTriageReview
                 ? { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact, getSourceLanguageIdentityForPath } }
                 : {}),
@@ -834,6 +839,19 @@ export async function runProgrammaticStep(
         params.hasParentCompactionPermit?.() === false
       ) {
         toolResult = []
+        continue
+      }
+      if (String(yieldedCall.toolName) === 'verify_project') {
+        // No provider dispatch, replay, custom tool expansion or descendant authority.
+        const verify = params.ancestorRunIds.length === 0 && template.programmaticConfig?.base2TurnContext === true &&
+          template.programmaticConfig.planOnly !== true && template.programmaticConfig.automaticValidation === true &&
+          params.resolveGateWorkspace?.({ actor: { runId: params.runId, rootRunId: params.runId, agentId: agentState.agentId }, userInputId })?.verifyProject
+        if (observation) await observation.gap(stepNumber, 'unrecordable_data')
+        params.signal.throwIfAborted()
+        const result = verify ? await verify(yieldedCall.input, params.signal)
+          : { status: 'refused', changedFiles: [], reason: 'Verification is unavailable in this run.' }
+        params.signal.throwIfAborted()
+        toolResult = [{ type: 'json', value: result }]
         continue
       }
       if (yieldedCall.toolName === CHECK_SELECTED_TESTS) {

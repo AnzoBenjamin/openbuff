@@ -1,3 +1,4 @@
+import { promises as nodeFs } from 'node:fs'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
 import {
   getHostReadProjectRoot,
@@ -54,6 +55,15 @@ const strictReadTools = new Set([
 ])
 export const isStrictProjectReadToolSupported = (toolName: string): boolean =>
   strictReadTools.has(toolName)
+
+/** Physical process view only; custom/decorated readers must not be bypassed. */
+export function hasHostProcessFileSystem(source: CodebuffFileSystem): boolean {
+  const rawNode = ['readFile', 'lstat', 'stat', 'realpath'] as const
+  if (rawNode.every(key => source[key] === nodeFs[key])) return true
+  return source.hostProcessView === true && Boolean(
+    projectReaders.has(source) || captureNodeProjectReadFactory(source),
+  )
+}
 
 /** Capture adapter methods without changing ordinary receivers or bounded-read views. */
 export function bindHostFileSystem(

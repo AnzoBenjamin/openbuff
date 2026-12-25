@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
 import { createHostReadPolicy } from '@codebuff/common/util/project-path-containment'
-import { bindHostFileSystem } from '../services/host-filesystem'
+import { bindHostFileSystem, hasHostProcessFileSystem } from '../services/host-filesystem'
 import { getDefaultFilesystemAuthority } from '../tools/filesystem-authority'
 import { createNodeFileSystem } from '../tools/node-filesystem'
 import type { CodebuffFileSystem, CodebuffTextRangeReadResult } from '@codebuff/common/types/filesystem'
@@ -56,6 +56,20 @@ function privateAdapter() {
   // still see the complete Node overload surface on CodebuffFileSystem.
   return { source: adapter as unknown as CodebuffFileSystem, calls, get released() { return released } }
 }
+
+test('physical process filesystem recognition refuses decorated and self-labeled custom readers', () => {
+  const source = createNodeFileSystem()
+  expect(hasHostProcessFileSystem(source)).toBe(true)
+  expect(hasHostProcessFileSystem(bindHostFileSystem(source, policy()))).toBe(true)
+  expect(hasHostProcessFileSystem(fs.promises)).toBe(true)
+  const custom = privateAdapter().source
+  expect(hasHostProcessFileSystem(custom)).toBe(false)
+  expect(hasHostProcessFileSystem(bindHostFileSystem(custom, policy()))).toBe(false)
+  const decorated = Object.assign(Object.create(source), { readFile: custom.readFile })
+  expect(hasHostProcessFileSystem(decorated)).toBe(false)
+  source.readFile = custom.readFile
+  expect(hasHostProcessFileSystem(source)).toBe(false)
+})
 
 test('host filesystem wrapper preserves private-class receivers even for detached calls', async () => {
   const fixture = privateAdapter()

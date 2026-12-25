@@ -179,6 +179,18 @@ export function qualifiedNativeProfileRegistration(
     throw new Error('Native host is not registered by this SDK process')
   return Object.freeze({
     cache: value.cache,
+    /** A relocated snapshot must not hide an overlap with the operator's original checkout. */
+    assertSourceExcluded(sourceRoot: string): void {
+      const source = fs.realpathSync(sourceRoot)
+      if (source !== sourceRoot) throw new Error('Original qualified source must be canonical.')
+      for (const runtime of [...value.native.runtimePaths, ...(value.cache ? [value.cache.directory] : [])]) {
+        const canonical = fs.realpathSync(runtime)
+        const encloses = (parent: string, child: string) => parent === child || child.startsWith(parent + path.sep)
+        if (encloses(canonical, source) || encloses(source, canonical)) {
+          throw new Error('Qualified runtime mount overlaps the original source checkout.')
+        }
+      }
+    },
     bindAttempt(input: {
       inputRoot: string
       scratchDir: string

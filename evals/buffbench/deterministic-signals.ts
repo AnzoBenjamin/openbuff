@@ -23,7 +23,7 @@ import type { FinalCheckOutput } from './types'
 import type { JudgingResult } from './judge'
 
 /** Classification of a single final-check command based on its command string. */
-export type CheckCategory = 'compile' | 'test' | 'lint' | 'generic'
+export type CheckCategory = 'compile' | 'test' | 'lint' | 'generic' | 'telemetry'
 
 /** Per-command parsed result. */
 export interface ParsedCheck {
@@ -116,8 +116,16 @@ const LINT_TOKENS = [
  * `npm run build:test` is classified as compile because a build step is more
  * severe. Unknown commands fall through to `generic`.
  */
+const TELEMETRY_COMMANDS = new Set([
+  'buffbench cache-usage eval',
+  'buffbench cache-recall eval',
+])
+
 export function classifyCommand(command: string): CheckCategory {
   const normalized = command.toLowerCase().trim()
+  if (TELEMETRY_COMMANDS.has(normalized)) {
+    return 'telemetry'
+  }
   if (COMPILE_TOKENS.some((token) => matchesToken(normalized, token))) {
     return 'compile'
   }
@@ -169,8 +177,12 @@ export function computeDeterministicSignals(
   const commandCount = all.length
   const preexistingFailureCount = all.filter((p) => p.preexisting).length
   // A check that already fails on the parent commit carries no signal about
-  // the change, so it counts toward neither failures nor category signals.
-  const parsed = all.filter((p) => !p.preexisting)
+  // the change, and synthetic telemetry checks (e.g. provider cache-usage
+  // ratio) measure transport/provider caching rather than code correctness,
+  // so neither should clamp code-quality or completion scores.
+  const parsed = all.filter(
+    (p) => !p.preexisting && p.category !== 'telemetry',
+  )
   const failCount = parsed.filter((p) => !p.passed).length
   const hasAnyFailure = failCount > 0
 
@@ -204,7 +216,7 @@ export function computeDeterministicSignals(
  * failures are the mildest (style), so they cap gently.
  */
 const CAP_BY_CATEGORY_FAILED: Record<
-  Exclude<CheckCategory, 'generic'>,
+  Exclude<CheckCategory, 'generic' | 'telemetry'>,
   number
 > = {
   compile: 3,

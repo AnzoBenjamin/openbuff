@@ -11,6 +11,7 @@ import { handleUsageCommand } from './usage'
 import { handleContextCommand } from './context'
 import { createQueuedPromptDrainer } from '../hooks/helpers/exit-queue-drain'
 import { handleIndexCommandBlocks } from './index-command'
+import { handleVerifyCommandBlocks } from './verify-command'
 import { handleHelpCommand } from './help'
 import { handleImageCommand, parseImageCommandArgs } from './image'
 import { handleInfoCommand } from './info'
@@ -1431,6 +1432,16 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
         params.inputValue.trim() || '/memory',
         'Memory',
         () => handleMemoryCommandBlocks(args),
+      ),
+  }),
+  defineCommandWithArgs({
+    name: 'verify',
+    handler: (params, args) =>
+      runLocalCommandOperation(
+        params,
+        params.inputValue.trim() || '/verify',
+        'Verify',
+        () => handleVerifyCommandBlocks(args),
       ),
   }),
   defineCommandWithArgs({

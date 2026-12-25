@@ -28,6 +28,8 @@ export type CandidateCompilerRecipe = Readonly<{
   inputs: readonly string[]
   /** Host-selected checksums of every verifier config, dependency lock, and protected expectation. */
   protectedInputs: Readonly<Record<string, string>>
+  /** Host-selected Cargo child runtime generation; does not claim sealed child execution. */
+  supportingToolchain?: Readonly<{ rustc: string; rustcSha256: string; supportingFilesDigest: string }>
 }>
 
 export type CandidateClaimDecision = Readonly<{
@@ -46,7 +48,10 @@ const same = (left: readonly string[], right: readonly string[]) =>
   left.length === right.length && left.every((value, index) => value === right[index])
 
 export function candidateCompilerConfigurationDigest(recipe: CandidateCompilerRecipe): string {
-  return sha(Object.entries(recipe.protectedInputs).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+  const entries = Object.entries(recipe.protectedInputs).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+  return sha(recipe.supportingToolchain
+    ? { protectedInputs: entries, supportingToolchain: recipe.supportingToolchain, arguments: recipe.args }
+    : entries)
 }
 
 export function admitsCandidateCompilerRecipe(input: {
@@ -104,6 +109,15 @@ export function createCandidateClaimReducer() {
       result.outcome !== 'pass' || result.freshness !== 'fresh' ||
       result.claimKind !== 'check' || result.payload.kind !== 'diagnostics') return undefined
 
+    if (recipe.supportingToolchain) {
+      const runtime = recipe.supportingToolchain
+      const observed = execution.identity.cargo
+      if (!isSha(runtime.rustcSha256) || !isSha(runtime.supportingFilesDigest) ||
+          observed?.rustc !== runtime.rustc || observed.rustcSha256 !== runtime.rustcSha256 ||
+          observed.postRunRustcSha256 !== runtime.rustcSha256 ||
+          observed.supportingFilesDigest !== runtime.supportingFilesDigest ||
+          observed.postRunSupportingFilesDigest !== runtime.supportingFilesDigest) return undefined
+    }
     const protect = new Set(Object.keys(recipe.protectedInputs))
     const files = [...input.files].sort((a, b) => a.selector < b.selector ? -1 : a.selector > b.selector ? 1 : 0)
     if (!same(files.map((file) => file.selector), [...recipe.inputs].sort()) ||
@@ -122,7 +136,9 @@ export function createCandidateClaimReducer() {
       dependencyDigest: sha([input.baselineDigest, manifestDigest, execution.identity.cacheDigest ?? null]),
       configurationDigest: candidateCompilerConfigurationDigest(recipe),
       environmentDigest: execution.identity.environmentDigest,
-      toolDigests: { [recipe.adapterId]: recipe.executableSha256 },
+      toolDigests: { [recipe.adapterId]: recipe.executableSha256,
+        ...(recipe.supportingToolchain ? { rustc: recipe.supportingToolchain.rustcSha256,
+          'rustc-supporting-files': recipe.supportingToolchain.supportingFilesDigest } : {}) },
       inputManifest: {
         manifestDigest,
         entries: files.map((file) => ({ ...file, kind: protect.has(file.selector) ? 'config' as const : 'source' as const })),
@@ -158,7 +174,9 @@ export function createCandidateClaimReducer() {
     const property = makeEvidenceRecord({ kind: 'property', data: {
       subjectId: subject.id,
       basisId: basis.id,
-      predicate: `Pinned compiler check '${recipe.check}' succeeds with complete diagnostics on the declared snapshot`,
+      predicate: recipe.supportingToolchain
+        ? `Selected Cargo library and test targets typecheck with complete compiler output and the host-observed runtime generation; no test execution or sealed-child claim`
+        : `Pinned compiler check '${recipe.check}' succeeds with complete diagnostics on the declared snapshot`,
       quantifier: 'forall-in-scope',
       scope: { root: recipe.projectRoot, unit: 'package', selectors: [recipe.target] },
     }, causalParents: [subject.id, basis.id] })

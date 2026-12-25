@@ -21,6 +21,81 @@ mod native {
         process::{self, Command},
     };
 
+    fn authenticated_peer_output(
+        bytes: &[u8],
+        nonce: &str,
+        digest: &str,
+        sha: &str,
+    ) -> Result<serde_json::Value, String> {
+        let output = control::strict_json::<control::PeerOutput>(bytes)?;
+        let value = serde_json::to_value(output).map_err(|e| e.to_string())?;
+        if value["nonce"] == nonce
+            && value["planDigest"] == digest
+            && value["artifactSha256"] == sha
+        {
+            Ok(value)
+        } else {
+            Err("stub schema/identity mismatch".into())
+        }
+    }
+
+    fn drain_terminal_peer_failure(
+        peer: &mut Channel,
+        nonce: &str,
+        digest: &str,
+        sha: &str,
+        target_present: bool,
+        intent: bool,
+        cause: &mut Option<String>,
+    ) {
+        if cause.is_some() || target_present || intent {
+            return;
+        }
+        for _ in 0..8 {
+            match peer.read_turn(control::FRAME_LIMIT) {
+                Ok(frames) => {
+                    let empty = frames.is_empty();
+                    for bytes in frames {
+                        if let Ok(v) = authenticated_peer_output(&bytes, nonce, digest, sha) {
+                            if v["type"].as_str() == Some("stub-failed") {
+                                if let Some(msg) = v["cause"].as_str() {
+                                    cause.get_or_insert(
+                                        msg.chars().take(control::MAX_CAUSE_CHARS).collect(),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if empty || peer.eof {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn missing_target_wait_cause(
+        entry: &str,
+        wrapper_exit_code: Option<i32>,
+        wrapper_signal: Option<i32>,
+        prepared: bool,
+        committed: bool,
+    ) -> String {
+        let reason = match entry {
+            "entered" => "Genuine native target wait status unavailable",
+            "unknown" => "Native target entry and wait status unavailable",
+            _ => "Native target was not entered",
+        };
+        // Diagnostic observations only: a wrapper's status never substitutes
+        // for target entry or a genuine target wait. Keep enough context when
+        // the waiter died without a deliverable authenticated failure report.
+        format!(
+            "{reason} (wrapperExitCode={wrapper_exit_code:?}, wrapperSignal={wrapper_signal:?}, prepared={prepared}, committed={committed})"
+        )
+    }
+
     fn expiry(arg: Option<&String>) -> Result<Option<u64>, String> {
         match arg.map(String::as_str) {
             Some("none") => Ok(None),
@@ -660,14 +735,21 @@ mod native {
                 match p.read_turn(control::FRAME_LIMIT) {
                     Ok(frames) => {
                         for bytes in frames {
-                            match control::strict_json::<control::PeerOutput>(&bytes).and_then(|v|serde_json::to_value(v).map_err(|e|e.to_string())) {
-                                Ok(v)
-                                    if v["nonce"] == nonce
-                                        && v["planDigest"] == digest
-                                        && v["artifactSha256"] == sha =>
-                                {
+                            match authenticated_peer_output(&bytes, &nonce, &digest, &sha) {
+                                Ok(v) => {
                                     match v["type"].as_str() {
-                                        Some("stub-prepared") if !prepared && !committed => {
+                                        Some("stub-failed") if target.is_none() && !intent => {
+                                            cause.get_or_insert(
+                                                v["cause"]
+                                                    .as_str()
+                                                    .unwrap()
+                                                    .chars()
+                                                    .take(control::MAX_CAUSE_CHARS)
+                                                    .collect(),
+                                            );
+                                            stop.get_or_insert(now);
+                                        }
+                                        Some("stub-prepared") if !prepared && !committed && stop.is_none() => {
                                             let selected = plan.as_ref().unwrap();
                                             if v["sealedExecutableSha256"].as_str() != selected.sealed_executable_sha256.as_deref() {
                                                 cause.get_or_insert("qualified sealed executable not observed".into());
@@ -680,6 +762,13 @@ mod native {
                                                 );
                                                 stop.get_or_insert(now);
                                                 continue;
+                                            }
+                                            if let Some(scratch) = &selected.scratch_refer {
+                                                if !crate::exec::landlock_fs::scratch_refer_observed(&v["landlock"], scratch) {
+                                                    cause.get_or_insert(format!("required scratch REFER unavailable/partial: {}", v["landlock"].to_string().chars().take(1024).collect::<String>()));
+                                                    stop.get_or_insert(now);
+                                                    continue;
+                                                }
                                             }
                                             if selected.landlock == "required"
                                                 && v["landlock"]["status"] != "fully-enforced"
@@ -1044,6 +1133,17 @@ mod native {
                 let observed_at = control::monotonic_ns();
                 if complete || stop.is_some_and(|s| observed_at >= s.saturating_add(1_400_000_000))
                 {
+                    if let Some(p) = peer.as_mut() {
+                        drain_terminal_peer_failure(
+                            p,
+                            &nonce,
+                            &digest,
+                            &sha,
+                            target.is_some(),
+                            intent,
+                            &mut cause,
+                        );
+                    }
                     let wrapper_code = wait_status
                         .filter(|s| libc::WIFEXITED(*s))
                         .map(|s| libc::WEXITSTATUS(s));
@@ -1063,16 +1163,15 @@ mod native {
                         .filter(|s| libc::WIFSIGNALED(*s))
                         .map(|s| libc::WTERMSIG(s));
                     if genuine.is_none() {
-                        cause.get_or_insert(
-                            if entry == "entered" {
-                                "Genuine native target wait status unavailable"
-                            } else if entry == "unknown" {
-                                "Native target entry and wait status unavailable"
-                            } else {
-                                "Native target was not entered"
-                            }
-                            .into(),
-                        );
+                        cause.get_or_insert_with(|| {
+                            missing_target_wait_cause(
+                                entry,
+                                wrapper_code,
+                                wrapper_signal,
+                                prepared,
+                                committed,
+                            )
+                        });
                     }
                     if let Some(capture) = output.take() {
                         for observation in capture.finish(&nonce, &digest, &sha, &scope_id) {
@@ -1132,6 +1231,32 @@ mod native {
     mod tests {
         use super::*;
         #[test]
+        fn missing_target_wait_keeps_wrapper_status_diagnostic_only() {
+            assert_eq!(
+                missing_target_wait_cause("not-entered", Some(125), None, false, false),
+                "Native target was not entered (wrapperExitCode=Some(125), wrapperSignal=None, prepared=false, committed=false)"
+            );
+            assert_eq!(
+                missing_target_wait_cause("unknown", None, Some(libc::SIGKILL), true, true),
+                "Native target entry and wait status unavailable (wrapperExitCode=None, wrapperSignal=Some(9), prepared=true, committed=true)"
+            );
+            assert!(missing_target_wait_cause("entered", Some(0), None, true, true)
+                .starts_with("Genuine native target wait status unavailable"));
+        }
+        #[test]
+        fn stub_failure_requires_the_original_nonce_digest_and_artifact() {
+            let digest = "a".repeat(64);
+            let sha = "b".repeat(64);
+            let report = control::stub_failed("nonce", &digest, &sha, "seal refused").unwrap();
+            let bytes = serde_json::to_vec(&report).unwrap();
+            let value = authenticated_peer_output(&bytes, "nonce", &digest, &sha).unwrap();
+            assert_eq!(value["type"], "stub-failed");
+            assert_eq!(value["cause"], "seal refused");
+            assert!(authenticated_peer_output(&bytes, "other", &digest, &sha).is_err());
+            assert!(authenticated_peer_output(&bytes, "nonce", &sha, &sha).is_err());
+            assert!(authenticated_peer_output(&bytes, "nonce", &digest, &digest).is_err());
+        }
+        #[test]
         fn adopted_wait_requires_original_generation_and_monitor_parent_before_reap() {
             let mut child = Command::new("/usr/bin/sleep").arg("10").spawn().unwrap();
             let pid = child.id() as i32;
@@ -1143,6 +1268,23 @@ mod native {
             child.kill().unwrap();
             child.wait().unwrap();
             assert!(!original_adopted_target(&(pid, start), monitor));
+        }
+        #[test]
+        fn terminal_peer_drain_recovers_buffered_stub_failed_before_fallback() {
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            let mut peer = Channel::new(reader.as_raw_fd(), reader.as_raw_fd()).unwrap();
+            let digest = "a".repeat(64);
+            let sha = "b".repeat(64);
+            let report = control::stub_failed("nonce", &digest, &sha, "seal refused").unwrap();
+            let body = serde_json::to_vec(&report).unwrap();
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            use std::io::Write;
+            writer.write_all(&frame).unwrap();
+            drop(writer);
+            let mut cause = None;
+            drain_terminal_peer_failure(&mut peer, "nonce", &digest, &sha, false, false, &mut cause);
+            assert_eq!(cause.as_deref(), Some("seal refused"));
         }
         #[test]
         fn closed_stub_read_half_does_not_busy_poll() {

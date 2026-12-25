@@ -1,5 +1,4 @@
 import { getErrorObject } from '@codebuff/common/util/error'
-import { withTimeout } from '@codebuff/common/util/promise'
 
 import { truncateTrace } from './trace-utils'
 
@@ -202,29 +201,22 @@ Analyze how these agents approached the problem, focusing on their processes and
 Focus on the HOW, not the WHAT: We want to understand and improve how agents work, not evaluate their specific code output.`
 
     const agentOutput: string[] = []
-    const controller = new AbortController()
-    const analyzerResult = await withTimeout(
-      client.run({
-        signal: controller.signal,
-        env,
-        inheritEnv,
-        agent: 'trace-analyzer',
-        prompt,
-        agentDefinitions: [traceAnalyzerAgent],
-        handleEvent: (event) => {
-          if (event.type === 'text') {
-            agentOutput.push(event.text)
-          } else if (event.type === 'tool_call') {
-            agentOutput.push(JSON.stringify(event, null, 2))
-          } else if (event.type === 'error') {
-            console.warn('[Trace Analyzer] Error event:', event.message)
-          }
-        },
-      }),
-      20 * 60 * 1000,
-      'Trace analyzer agent timed out after 20 minutes',
-      { controller },
-    )
+    const analyzerResult = await client.run({
+      env,
+      inheritEnv,
+      agent: 'trace-analyzer',
+      prompt,
+      agentDefinitions: [traceAnalyzerAgent],
+      handleEvent: (event) => {
+        if (event.type === 'text') {
+          agentOutput.push(event.text)
+        } else if (event.type === 'tool_call') {
+          agentOutput.push(JSON.stringify(event, null, 2))
+        } else if (event.type === 'error') {
+          console.warn('[Trace Analyzer] Error event:', event.message)
+        }
+      },
+    })
 
     const { output } = analyzerResult
 

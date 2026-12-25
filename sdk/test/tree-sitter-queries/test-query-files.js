@@ -169,7 +169,6 @@ async function testTreeSitterFunctionality() {
       knowledgeFiles: {},
       agentDefinitions: [],
       customToolDefinitions: [],
-      maxAgentSteps: 25,
     })
 
     console.log('✅ initialSessionState completed successfully')
