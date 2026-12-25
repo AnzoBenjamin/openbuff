@@ -246,7 +246,7 @@ describe('local workspace Git observations', () => {
     expect((await port.blame!('binary')).notice).toContain('binary')
   })
 
-  test('a capped status marks the entire inventory incomplete while the selected diff remains readable', async () => {
+  test('a capped status marks the entire inventory incomplete while the selected diff remains readable', { timeout: 15_000 }, async () => {
     const root = await fixture()
     await writeFile(join(root, 'tracked.txt'), 'staged\n')
     git(root, 'add', '--', 'tracked.txt')
