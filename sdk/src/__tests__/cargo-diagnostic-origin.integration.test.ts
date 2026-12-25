@@ -282,13 +282,20 @@ describe('host inferred Cargo diagnostic origin', () => {
       expect(rows).toHaveLength(3)
       const row = rows.find(item => 'command' in item && item.command === clippy)
       expect(row).toMatchObject({ validationRoot: child, exitCode: 101 })
+      if (!row || !('diagnostics' in row) || !Array.isArray(row.diagnostics)) {
+        throw new Error('Missing structured clippy diagnostics')
+      }
       const stdout = row && 'stdout' in row ? row.stdout : undefined
       if (typeof stdout !== 'string') throw new Error('Missing clippy stdout')
       expect(stdout.replaceAll('\\\\', '/')).toContain('"file_name":"crates/member/src/lib.rs"')
-      expect(row.diagnostics?.find(item => item.code === 'E0308')).toMatchObject({
+      expect(row.diagnostics.find(item => item.code === 'E0308')).toMatchObject({
         file: `${child}/src/lib.rs`, pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
       })
-      expect(rows.filter(item => 'diagnostics' in item && item.diagnostics?.some(d => d.pathProvenance))).toEqual([row])
+      const withDiagnostics = rows.filter((item): item is typeof row & { diagnostics: readonly { pathProvenance?: unknown }[] } =>
+        'diagnostics' in item && Array.isArray(item.diagnostics))
+      const withProvenance = withDiagnostics.filter(item => item.diagnostics.some(d => d.pathProvenance))
+      expect(withProvenance).toHaveLength(1)
+      expect(withProvenance[0]).toMatchObject({ command: clippy })
     } finally { f.dispose() }
   }, 30_000)
 
