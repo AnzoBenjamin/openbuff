@@ -5826,6 +5826,50 @@ describe('read_files unified five-selector surface (M2)', () => {
       fileProcessingState.readAuthorizationsByPath?.['src/big.ts'],
     ).toBeUndefined()
   })
+
+  it('clamps out-of-range high window requests to the final window with a valid editAnchor', async () => {
+    const fileProcessingState = createFileProcessingState()
+    const content = ['line 1', 'line 2', 'line 3', 'line 4', 'line 5'].join('\n')
+
+    const result = await handleReadFiles({
+      ...defaultTestHandlerAuthority,
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: {
+        toolCallId: 'read-window-clamped',
+        toolName: 'read_files',
+        input: {
+          windows: [{ path: 'src/clamped.ts', windowSize: 3, window: 9 }],
+        },
+      },
+      fileContext: mockFileContext,
+      fileProcessingState,
+      requestFiles: async (input: Parameters<RequestFilesFn>[0]) =>
+        buildReadFilesResponseV1(input, () => content),
+      requestOptionalFile: async ({ filePath }: { filePath: string }) =>
+        filePath === 'src/clamped.ts' ? content : null,
+      logger,
+    } as any)
+
+    expect(result.output[0]?.type).toBe('json')
+    if (result.output[0]?.type !== 'json') return
+    const value = result.output[0].value as any
+    expect(value.results).toHaveLength(1)
+    expect(value.results[0]).toMatchObject({
+      selector: 'window',
+      path: 'src/clamped.ts',
+      status: 'ok',
+      window: 2,
+      windowCount: 2,
+      startLine: 4,
+      endLine: 5,
+      content: 'line 4\nline 5',
+    })
+    expect(value.results[0].editAnchor).toMatchObject({
+      startLine: 4,
+      endLine: 5,
+      readCapability: expect.stringMatching(/^cap\.v4\./),
+    })
+  })
 })
 
 // === End-to-end cross-turn test for processStream → read_files → str_replace ===

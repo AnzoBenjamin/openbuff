@@ -294,8 +294,16 @@ export function startParentBridgeServer(
   const reply = (socket: net.Socket, message: BridgeReply): void => {
     try {
       socket.write(encodeBridgeMessage(message))
-    } catch {
-      // Unencodable reply (e.g. oversized result): fail closed.
+    } catch (error) {
+      // Unencodable reply (e.g. oversized result): fail closed with diagnostics.
+      logger.warn(
+        {
+          id: message.id,
+          ok: message.ok,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        'bridge reply encode failed; closing socket',
+      )
       socket.destroy()
     }
   }
@@ -305,12 +313,17 @@ export function startParentBridgeServer(
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
-    } catch {
+    } catch (error) {
       // Malformed line: fail closed.
+      logger.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'bridge received malformed JSON line; closing socket',
+      )
       socket.destroy()
       return
     }
     if (!isBridgeRequest(parsed)) {
+      logger.warn('bridge received non-request line; closing socket')
       socket.destroy()
       return
     }

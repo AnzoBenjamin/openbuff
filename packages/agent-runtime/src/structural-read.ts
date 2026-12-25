@@ -664,21 +664,11 @@ export async function buildWindowBlock(
   const totalLines = lines.length
   const windowSize = request.windowSize ?? DEFAULT_WINDOW_SIZE
   const windowCount = Math.max(1, Math.ceil(totalLines / windowSize))
-  const window = request.window ?? 1
-  if (window > windowCount) {
-    return {
-      selector: 'window',
-      requestIndex,
-      path,
-      status: 'error',
-      error: {
-        code: 'invalid_request',
-        message: `read_files window ${window} is out of range for ${path}: the file has ${totalLines} lines (${windowCount} window(s) of ${windowSize} lines). Omit window to get the manifest plus the first window.`,
-        retryable: true,
-        recovery: 'read_smaller_range',
-      },
-    }
-  }
+  const requestedWindow = request.window ?? 1
+  // Clamp out-of-range high window requests to the final window so callers
+  // receive the real tail slice with an exact editAnchor instead of burning a
+  // retry turn on a guessed window index.
+  const window = Math.min(requestedWindow, windowCount)
   const startLine = (window - 1) * windowSize + 1
   const endLine = Math.min(totalLines, window * windowSize)
   const blockContent = lines.slice(startLine - 1, endLine).join('\n')

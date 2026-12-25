@@ -3734,4 +3734,35 @@ describe('handleSetOutput enum-prose repair', () => {
       'warning — thin evidence for claim 2',
     )
   })
+
+  test('completes omitted family and schemaVersion protocol constants on reviewer receipts without overriding explicit wrong values', async () => {
+    const reviewerTemplate = enumTemplate(
+      z.object({
+        schemaVersion: z.literal(1),
+        family: z.literal('reviewer'),
+        verdict: z.enum(['LOOKS_GOOD', 'NON_BLOCKING', 'BLOCKING']),
+        reviewedFiles: z.array(z.string()),
+      }),
+    )
+
+    const ok = await runHandler(reviewerTemplate, {
+      verdict: 'LOOKS_GOOD',
+      reviewedFiles: ['src/a.ts'],
+    })
+    expect(ok.output).toEqual([{ type: 'json', value: { message: 'Output set' } }])
+    expect(ok.agentState.output).toEqual({
+      schemaVersion: 1,
+      family: 'reviewer',
+      verdict: 'LOOKS_GOOD',
+      reviewedFiles: ['src/a.ts'],
+    })
+
+    const wrongFamily = await runHandler(reviewerTemplate, {
+      schemaVersion: 1,
+      family: 'not-reviewer',
+      verdict: 'LOOKS_GOOD',
+      reviewedFiles: ['src/a.ts'],
+    })
+    expect(wrongFamily.agentState.output).toBeUndefined()
+  })
 })

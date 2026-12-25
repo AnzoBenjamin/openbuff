@@ -983,9 +983,10 @@ export const handleSetOutput = (async (params: {
       if (triageEnvelopeSource && candidate.source !== triageEnvelopeSource) continue
       try {
         const parsedOutput = agentTemplate.outputSchema.parse(
-          isReviewTriage ? completeReviewTriageOutput(candidate.value)
-            : agentTemplate.programmaticConfig?.nativeReviewerOutput === true
-              ? completeNativeReviewerVersion(candidate.value)
+          isReviewTriage
+            ? completeReviewTriageOutput(candidate.value)
+            : isNativeReviewerSchema(agentTemplate)
+              ? completeNativeReviewerHeader(candidate.value)
               : candidate.value,
         )
         // With an all-optional object schema, parsing { data: receipt } at
@@ -1181,14 +1182,39 @@ function completeReviewTriageOutput(value: unknown): unknown {
   }
 }
 
-// A missing protocol constant is not missing evidence. An explicitly
-// supplied version (including a wrong one) still reaches normal validation.
-function completeNativeReviewerVersion(value: unknown): unknown {
+function isNativeReviewerSchema(agentTemplate: AgentTemplate): boolean {
+  if (agentTemplate.programmaticConfig?.nativeReviewerOutput === true) return true
+  const schema = agentTemplate.outputSchema as unknown as
+    | { shape?: Record<string, unknown> }
+    | undefined
+  const familyField = schema?.shape?.family as
+    | { value?: unknown; values?: unknown[] }
+    | undefined
+  return (
+    familyField?.value === 'reviewer' ||
+    (Array.isArray(familyField?.values) &&
+      familyField.values.length === 1 &&
+      familyField.values[0] === 'reviewer')
+  )
+}
+
+// A missing protocol constant is not missing evidence. Complete omitted
+// `family: 'reviewer'` and `schemaVersion: 1` on reviewer receipts without
+// overwriting explicitly supplied (including wrong) values or inventing coverage.
+function completeNativeReviewerHeader(value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value
   const record = value as Record<string, unknown>
-  return record.family === 'reviewer' && !Object.hasOwn(record, 'schemaVersion')
-    ? { ...record, schemaVersion: 1 }
-    : value
+  const looksLikeReviewerReceipt =
+    record.family === 'reviewer' ||
+    (typeof record.verdict === 'string' &&
+      (Array.isArray(record.reviewedFiles) ||
+        (record.dimensions !== null && typeof record.dimensions === 'object')))
+  if (!looksLikeReviewerReceipt) return value
+  return {
+    ...record,
+    ...(!Object.hasOwn(record, 'family') && { family: 'reviewer' }),
+    ...(!Object.hasOwn(record, 'schemaVersion') && { schemaVersion: 1 }),
+  }
 }
 
 function getZodIssueCount(error: unknown): number {

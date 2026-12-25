@@ -1,6 +1,10 @@
 # SDK Package Knowledge
 
 
+## Search tool flag parsing ergonomics
+
+- `tools/find-files-matching-content.ts` (`parseSafeRipgrepFlags`) accepts standard ripgrep attached numeric context flags (`-A3`, `-B2`, `-C5`) when the corresponding short context flag is allowlisted by the caller (`code_search`), and returns an actionable count example when a context flag is passed without a value.
+
 ## Compatibility guards, runtime sanitizers & measurement harness (TV-10, TV-11, TV-12)
 
 - `pilots/compatibility-guards.ts` (TV-10) provides dialect-aware JSON Schema compatibility & real payload validation (`checkJsonSchemaCompatibility`), OpenAPI 3.x breaking-change checks (`checkOpenApiCompatibility`), GraphQL schema + named known-operation checks (`checkGraphQlCompatibility`), Protobuf `WIRE`/`FILE`/`PACKAGE` compatibility (`checkProtobufCompatibility`), WIT component-model diffs (`checkWitComponentCompatibility`), and optional external tool probing (`checkCompatibilityToolAvailability`).
