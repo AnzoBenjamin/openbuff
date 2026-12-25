@@ -142,7 +142,7 @@ describe('structured diagnostic handoff cross-platform lane', () => {
     expect(editorPlatform).toContain('path: ${{ runner.temp }}/tv-05a-${{ matrix.platform }}.json')
     expect(editorPlatform).toContain('if-no-files-found: error')
     expect(editorPlatform).toContain('ubuntu-26.04')
-    expect(editorPlatform).toContain('macos-15-intel')
+    expect(editorPlatform).toContain('macos-26-intel')
     expect(editorPlatform).toContain('windows-latest')
   })
 })
