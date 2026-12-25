@@ -907,9 +907,18 @@ async function runChildWithDeps(
     })
     // Fail-closed: a socket closed/disconnected mid-loop rejects this promise
     // promptly, racing the loop instead of hanging to the supervisor deadline.
+    // Preserve specific protocol/timeout/transport causes (e.g. oversized
+    // message) while keeping generic closes on the pinned message.
     const bridgeFailure = new Promise<never>((_, reject) => {
-      client.onClose(() => {
-        reject(new Error('bridge socket closed mid-run'))
+      client.onClose((reason) => {
+        const detail =
+          reason instanceof Error &&
+          reason.message &&
+          reason.message !== 'bridge socket closed' &&
+          reason.message !== 'bridge closed by parent'
+            ? ` (${reason.message})`
+            : ''
+        reject(new Error(`bridge socket closed mid-run${detail}`))
       })
     })
     bridgeFailure.catch(() => {}) // never unhandled; raced against the loop

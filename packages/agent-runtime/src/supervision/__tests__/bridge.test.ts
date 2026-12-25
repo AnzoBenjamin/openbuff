@@ -3557,4 +3557,166 @@ describe('telemetry relay (onRequestContextTrimmed + onCacheDebug* across the br
       await bridge.teardown()
     }
   })
+
+  it('startAgentRun, addAgentStep, finishAgentRun, fetchAgentFromDatabase, and promptAiSdk strip oversized non-contract handler bags', async () => {
+    const seen: Record<string, Record<string, unknown>> = {}
+    const bridge = await startBridge({
+      startAgentRun: async (params: unknown) => {
+        seen.startAgentRun = params as Record<string, unknown>
+        return 'run-123'
+      },
+      addAgentStep: async (params: unknown) => {
+        seen.addAgentStep = params as Record<string, unknown>
+        return 'step-1'
+      },
+      finishAgentRun: async (params: unknown) => {
+        seen.finishAgentRun = params as Record<string, unknown>
+        return undefined
+      },
+      fetchAgentFromDatabase: async (params: unknown) => {
+        seen.fetchAgentFromDatabase = params as Record<string, unknown>
+        return null
+      },
+      promptAiSdk: async (params: unknown) => {
+        seen.promptAiSdk = params as Record<string, unknown>
+        return { aborted: false, value: 'ok' }
+      },
+      trackEvent: async () => null,
+    })
+    try {
+      const deps = buildBridgedChildDeps(bridge.client)
+      const hugeBlob = 'x'.repeat(18 * 1024 * 1024)
+      const hugeBag = {
+        fileContext: { agentTemplates: { giant: hugeBlob } },
+        localAgentTemplates: { giant: hugeBlob },
+        agentState: {
+          agentId: 'editor-child-1',
+          messageHistory: [{ role: 'user', content: hugeBlob }],
+        },
+      }
+      const startTime = new Date('2026-12-25T12:00:00.000Z')
+
+      const runId = await withTimeout(
+        deps.startAgentRun({
+          ...hugeBag,
+          apiKey: 'k',
+          userId: 'u1',
+          agentId: 'editor',
+          ancestorRunIds: ['root-1'],
+          userInputId: 'ui-1',
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never),
+        CALL_BUDGET_MS,
+        'startAgentRun strips oversized bag',
+      )
+      expect(runId).toBe('run-123')
+      expect(seen.startAgentRun.agentId).toBe('editor')
+      expect(seen.startAgentRun.agentState).toEqual({
+        agentId: 'editor-child-1',
+      })
+      expect(seen.startAgentRun.userInputId).toBe('ui-1')
+      expect('fileContext' in seen.startAgentRun).toBe(false)
+      expect('localAgentTemplates' in seen.startAgentRun).toBe(false)
+
+      const stepId = await withTimeout(
+        deps.addAgentStep({
+          ...hugeBag,
+          apiKey: 'k',
+          userId: 'u1',
+          agentRunId: 'run-123',
+          stepNumber: 1,
+          credits: 0,
+          childRunIds: [],
+          messageId: null,
+          status: 'completed',
+          startTime,
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never),
+        CALL_BUDGET_MS,
+        'addAgentStep strips oversized bag',
+      )
+      expect(stepId).toBe('step-1')
+      expect(seen.addAgentStep.agentRunId).toBe('run-123')
+      expect('fileContext' in seen.addAgentStep).toBe(false)
+      expect('agentState' in seen.addAgentStep).toBe(false)
+
+      await withTimeout(
+        deps.finishAgentRun({
+          ...hugeBag,
+          apiKey: 'k',
+          userId: 'u1',
+          runId: 'run-123',
+          status: 'completed',
+          totalSteps: 1,
+          directCredits: 0,
+          totalCredits: 0,
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never),
+        CALL_BUDGET_MS,
+        'finishAgentRun strips oversized bag',
+      )
+      expect(seen.finishAgentRun.runId).toBe('run-123')
+      expect('fileContext' in seen.finishAgentRun).toBe(false)
+      expect('agentState' in seen.finishAgentRun).toBe(false)
+
+      await withTimeout(
+        deps.fetchAgentFromDatabase({
+          ...hugeBag,
+          apiKey: 'k',
+          parsedAgentId: { publisherId: 'codebuff', agentId: 'editor' },
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never),
+        CALL_BUDGET_MS,
+        'fetchAgentFromDatabase strips oversized bag',
+      )
+      expect(seen.fetchAgentFromDatabase.parsedAgentId).toEqual({
+        publisherId: 'codebuff',
+        agentId: 'editor',
+      })
+      expect('fileContext' in seen.fetchAgentFromDatabase).toBe(false)
+
+      await withTimeout(
+        deps.promptAiSdk({
+          fileContext: hugeBag.fileContext,
+          agentState: hugeBag.agentState,
+          apiKey: 'k',
+          runId: 'run-123',
+          messages: [],
+          clientSessionId: 's1',
+          fingerprintId: 'fp1',
+          userInputId: 'ui-1',
+          userId: 'u1',
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never),
+        CALL_BUDGET_MS,
+        'promptAiSdk strips oversized bag',
+      )
+      expect(seen.promptAiSdk.runId).toBe('run-123')
+      expect('fileContext' in seen.promptAiSdk).toBe(false)
+      expect('agentState' in seen.promptAiSdk).toBe(false)
+    } finally {
+      await bridge.teardown()
+    }
+  })
+
+  it('onClose receives the underlying BridgeProtocolError when a child write exceeds the 16 MiB cap', async () => {
+    const bridge = await startBridge({
+      trackEvent: async () => null,
+    })
+    let closeReason: unknown
+    bridge.client.onClose((reason) => {
+      closeReason = reason
+    })
+    try {
+      await expect(
+        bridge.client.call('requestToolCall', {
+          payload: 'z'.repeat(17 * 1024 * 1024),
+        }),
+      ).rejects.toThrow()
+      expect(closeReason).toBeInstanceOf(BridgeProtocolError)
+      expect((closeReason as Error).message).toContain('exceeds the')
+    } finally {
+      await bridge.teardown()
+    }
+  })
 })
