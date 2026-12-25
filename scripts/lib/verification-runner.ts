@@ -37,26 +37,63 @@ export function helpText(lane: string, profiles: readonly string[]) {
 type ChildResult = { stdout?: string | Buffer | null; stderr?: string | Buffer | null; status: number | null; signal: string | null; error?: Error }
 type Spawn = (executable: string, args: string[], options: { cwd: string; encoding: 'utf8'; stdio: ['ignore', 'pipe', 'pipe']; maxBuffer: number }) => ChildResult
 
+export type VerificationTestSelection = string | Readonly<{
+  file: string
+  testNamePattern?: string
+}>
+
+function selectionFile(selection: VerificationTestSelection): string {
+  return typeof selection === 'string' ? selection : selection.file
+}
+
+function selectionPattern(selection: VerificationTestSelection): string | undefined {
+  if (typeof selection === 'string') return undefined
+  const pattern = selection.testNamePattern?.trim()
+  return pattern || undefined
+}
+
+function validSelectionPattern(pattern: string | undefined): boolean {
+  return pattern === undefined || (pattern.length <= 512 && !/[\x00-\x1f\x7f]/.test(pattern))
+}
+
+function selectionLabel(selection: VerificationTestSelection): string {
+  const file = selectionFile(selection)
+  const pattern = selectionPattern(selection)
+  return pattern ? `${file} (test-name-pattern=${pattern})` : file
+}
+
 // Run each file separately: an aggregate pass cannot hide an empty selected suite.
-export function runTestFiles(repoRoot: string, files: readonly string[], deps: {
+export function runTestFiles(repoRoot: string, files: readonly VerificationTestSelection[], deps: {
   spawn?: Spawn; isFile?: (file: string) => boolean
 } = {}) {
   const isFile = deps.isFile ?? ((file) => { try { return fs.statSync(file).isFile() } catch { return false } })
   const errors: string[] = []
   if (!files.length) errors.push('No test files selected')
-  for (const file of files) {
+  for (const selection of files) {
+    const file = selectionFile(selection)
     if (!isFile(path.resolve(repoRoot, file))) errors.push(`Missing selected test file: ${file}`)
+    if (typeof selection !== 'string') {
+      const pattern = selectionPattern(selection)
+      if (Object.prototype.hasOwnProperty.call(selection, 'testNamePattern')) {
+        if (!pattern) errors.push(`Empty test-name pattern for selected test file: ${file}`)
+        else if (!validSelectionPattern(pattern)) errors.push(`Invalid or oversized test-name pattern for selected test file: ${file}`)
+      }
+    }
   }
-  const runs: { file: string; passed: boolean; executed: number; output: string }[] = []
+  const runs: { file: string; testNamePattern?: string; passed: boolean; executed: number; output: string }[] = []
   if (errors.length) return { passed: false, errors, runs, output: errors.join('\n') }
-  for (const file of files) {
+  for (const selection of files) {
+    const file = selectionFile(selection)
+    const testNamePattern = selectionPattern(selection)
     let child: ChildResult
     try {
+      const testArgs = ['--no-env-file', '--no-install', 'test', '--isolate', path.resolve(repoRoot, file)]
+      if (testNamePattern) testArgs.push('--test-name-pattern', testNamePattern)
       child = (deps.spawn ?? spawnSync)(process.execPath,
-        ['--no-env-file', '--no-install', 'test', '--isolate', path.resolve(repoRoot, file)],
+        testArgs,
         { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 })
     } catch (error) {
-      errors.push(`${file}: ${String(error)}`)
+      errors.push(`${selectionLabel(selection)}: ${String(error)}`)
       continue
     }
     const output = `${child.stdout ?? ''}\n${child.stderr ?? ''}`
@@ -70,8 +107,8 @@ export function runTestFiles(repoRoot: string, files: readonly string[], deps: {
     const passed = !child.error && child.status === 0 && child.signal === null &&
       pass.length === 1 && executed > 0 && fail.length === 1 && fail[0] === 0 &&
       summaries.length === 1 && Number(summaries[0]![1]) === executed && Number(summaries[0]![2]) === 1 && !rejected
-    if (!passed) errors.push(`${file}: incomplete or rejected test evidence (status=${child.status}, signal=${child.signal}, error=${child.error?.message ?? 'none'}); require nonzero executed tests and zero skips/todos/failures`)
-    runs.push({ file, passed, executed, output })
+    if (!passed) errors.push(`${selectionLabel(selection)}: incomplete or rejected test evidence (status=${child.status}, signal=${child.signal}, error=${child.error?.message ?? 'none'}); require nonzero executed tests and zero skips/todos/failures`)
+    runs.push({ file, ...(testNamePattern ? { testNamePattern } : {}), passed, executed, output })
   }
   return { passed: errors.length === 0, errors, runs, output: [...runs.map((r) => `${r.file}\n${r.output}`), ...errors].join('\n') }
 }

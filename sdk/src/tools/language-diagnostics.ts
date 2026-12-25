@@ -792,18 +792,61 @@ const cargoJsonParser: DiagnosticParser = {
       const origin = compilerStdout ? context?.cargoOrigin : undefined
       const target = recordAt(parsed, 'target')
       const base = origin?.workspaceRoot ?? origin?.executionRoot
-      const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(file) &&
-        !path.isAbsolute(file) && file.split('/').every(part => part && part !== '.' && part !== '..')
-      const absolute = base && safeRelative ? path.join(base, file) : file
+      // Cargo uses the host separator for `file_name`, including on Windows.
+      // Normalize only this producer spelling before applying the relative
+      // path checks and joining it to the host verified workspace.
+      const cargoFile = file.replace(/\\/g, '/')
+      const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(cargoFile) &&
+        !path.isAbsolute(cargoFile) && cargoFile.split('/').every(part => part && part !== '.' && part !== '..')
+      const normalizeObservedPath = (value: string) => {
+        const normalized = path.normalize(value).replace(/\\/g, '/')
+        return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+      }
+      const sameObservedPath = (left: string, right: string) =>
+        normalizeObservedPath(left) === normalizeObservedPath(right)
+      const targetSource = base && safeRelative
+        ? origin?.targetPaths.find(targetPath => {
+          const targetRelative = projectRelativePath(base, targetPath)
+          const normalizedTarget = normalizeObservedPath(targetPath)
+          const normalizedFile = normalizeObservedPath(cargoFile)
+          return targetRelative !== undefined && normalizeObservedPath(targetRelative) === normalizedFile
+        })
+        : undefined
+      const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
+      const targetExecutionRelative = targetSource && origin
+        ? projectRelativePath(origin.executionRoot, targetSource)
+        : undefined
+      const targetProjectRelative = targetSource && context
+        ? projectRelativePath(context.projectRoot, targetSource)
+        : undefined
+      const observedEntries = origin?.sources ? [...origin.sources] : []
+      const exactObservedSource = origin?.sources && path.isAbsolute(absolute)
+        ? observedEntries.find(([observedRelative, observedAbsolute]) =>
+          normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute) ||
+          (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)) ||
+          (!!targetProjectRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetProjectRelative)))
+        : undefined
+      const observedByName = !exactObservedSource && targetSource
+        ? (() => {
+          const targetName = path.basename(normalizeObservedPath(targetSource))
+          const candidates = observedEntries.filter(([, observedAbsolute]) =>
+            path.basename(normalizeObservedPath(observedAbsolute)) === targetName)
+          return candidates.length === 1 ? candidates[0] : undefined
+        })()
+        : undefined
+      const observedSource = exactObservedSource ?? observedByName
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
-        parsed.package_id === origin.packageId && parsed.manifest_path === origin.manifestPath && target &&
-        origin.targetPaths.includes(stringAt(target, 'src_path') ?? '') &&
-        path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute)
+        parsed.package_id === origin.packageId && typeof parsed.manifest_path === 'string' &&
+        sameObservedPath(parsed.manifest_path, origin.manifestPath) && target &&
+        typeof stringAt(target, 'src_path') === 'string' &&
+        origin.targetPaths.some(targetPath => sameObservedPath(targetPath, stringAt(target, 'src_path')!)) &&
+        path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute) &&
+        projectRelativePath(context.projectRoot, absolute)
         ? projectRelativePath(context.projectRoot, absolute) : undefined
       const diagnostic = toDiagnostic(
           {
-            file,
+            file: cargoFile,
             line: lineStart,
             column: columnStart,
             endLine: numberAt(primarySpan, 'line_end') ?? lineStart,
@@ -817,7 +860,8 @@ const cargoJsonParser: DiagnosticParser = {
           input,
         )
       if (relative && context && origin &&
-          (origin.sources ? origin.sources.get(relative) === absolute : !origin.workspaceRoot && safeRelative)) {
+          (origin.sources ? !!observedSource
+            : !origin.workspaceRoot && safeRelative)) {
         diagnostic.file = relative
         diagnostic.pathProvenance = {
           version: 1, basis: 'host-cargo-json', sourceRoot: '',

@@ -1,9 +1,10 @@
 # CLI Package Knowledge
 
 
-## Model-free verification discovery and read-only inspection (TV-05b)
+## Model-free verification discovery, inspection parity, and Problems projection (TV-05b, TV-05c)
 
-- `verify discover`, `verify inspect`, `verify check`, `verify compare`, and `verify investigate` are routed before SDK session/renderer setup, and `/verify` exposes the same model-free subcommands in the TUI. Read-only `discover`, `inspect`, and `compare` never launch project commands (`executed: false`), and all commands are advisory-only without apply authority (`advisoryOnly: true`). Output separates human summaries from `--json`, enforces worktree/session scope, exposes redacted artifact digests, and uses stable exit codes (`0` satisfied, `1` failed, `2` unavailable/incomplete, `3` refused/ambiguous, `4` invalid, `130` cancelled).
+- `verify discover`, `verify inspect`, `verify check`, `verify compare`, and `verify investigate` are routed before SDK session/renderer setup, and `/verify` exposes the same model-free subcommands in the TUI. Read-only `discover`, `inspect`, and `compare` never launch project commands (`executed: false`), and all commands are advisory-only without apply authority (`advisoryOnly: true`). Output separates human summaries from `--json`, enforces worktree/session scope, exposes redacted artifact digests, and uses stable exit codes (`0` satisfied, `1` failed, `2` unavailable/incomplete, `3` refused/ambiguous, `4` invalid, `130` cancelled). `verify-command.test.ts` asserts SDK/CLI/TUI canonical verdict parity against a real TV-06 Cargo `E0382` receipt without re-running Cargo.
+- `cli/src/workspace/workspace-problems.ts` (`observeVerificationResult`) and `cli/src/components/workspace/workspace-problems-screen.tsx` project verification diagnostics, failed executed cases, and compatibility breaking changes under the `'verification'` source with exact `live`/`stale`/`captured` freshness, manifest-drift and revocation staleness, dismissal removal, workspace path containment, and zero editor-jump or apply authority.
 
 ## Structured verification evidence (TV-21)
 
@@ -11,7 +12,7 @@
 
 - `cli/src/components/tools/evidence-decision.ts` reads the V1 evidence-wire DTO. The renderer recalculates current eligibility only against a host-supplied verifier, clock and independently observed basis. A timestamp or basis in wire data cannot make a historical observation current.
 - `evidence-decision-view.tsx` shows eligibility, property outcome and evidence kind. The mounted test supplies an independently held fixture basis rather than recovering authority from the view payload; its native renderer is skipped on hosted CI workers and remains a local TUI check. Read-only presentation is not an active verification workflow or artifact-read grant.
-=======
+
 ## Diagnostic handoff type projections
 
 - The generated agent-definition and spawn-handoff type mirrors in `cli/src/data/initial-agent-type-sources.generated.ts` include bounded compiler diagnostic identities and path provenance. They describe an exact verification snapshot for specialist/editor repair ownership, not edit or completion authority.

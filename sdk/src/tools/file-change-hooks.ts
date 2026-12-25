@@ -1755,7 +1755,7 @@ async function captureDiagnosticFiles(
     let dir = owner.canonicalRoot
     while (dir !== project && dir !== path.dirname(dir)) {
       dir = path.dirname(dir)
-      paths.add(path.relative(project, path.join(dir, 'Cargo.toml')))
+      paths.add(toPosixPath(path.relative(project, path.join(dir, 'Cargo.toml'))))
     }
   }
   const observe = (absolute: string) => withFilesystemSlot(async () => {
@@ -1791,7 +1791,7 @@ async function captureDiagnosticFiles(
       sources.set(file, absolute)
     }
     if (workspace && owner && workspace !== owner.canonicalRoot &&
-        !sources.has(path.relative(project, path.join(workspace, 'Cargo.toml')))) sources.clear()
+        !sources.has(toPosixPath(path.relative(project, path.join(workspace, 'Cargo.toml'))))) sources.clear()
     return sources
   }
 }
@@ -1824,6 +1824,12 @@ async function cargoMetadataOrigin(
       !Array.isArray(data.workspace_members) || data.workspace_members.length !== data.packages.length) return undefined
   const workspaceRoot = data.workspace_root
   const within = (root: string, file: string) => file === root || file.startsWith(`${root}${path.sep}`)
+  const projectRelativePath = (root: string, file: string) => {
+    const relative = path.relative(root, file).replace(/\\/g, '/')
+    return relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative) &&
+      !/[\\:\u0000-\u001f\u007f<>]/.test(relative) &&
+      relative.split('/').every(part => part && part !== '.' && part !== '..')
+  }
   if (!within(project, workspaceRoot) || !within(workspaceRoot, executionRoot) ||
       await realpath(workspaceRoot).catch(() => undefined) !== workspaceRoot) return undefined
   const members = new Set(data.workspace_members)
@@ -1844,7 +1850,10 @@ async function cargoMetadataOrigin(
     for (const target of pkg.targets) {
       if (!record(target) || typeof target.src_path !== 'string') return undefined
       const source = target.src_path
-      if (!within(root, source) || /[\\:\u0000-\u001f\u007f<>]/.test(path.relative(root, source)) ||
+      // `path.relative` uses the native separator. Normalize the resulting
+      // project-relative spelling before applying the path safety checks so a
+      // Windows Cargo response is admitted under the same rules as POSIX.
+      if (!within(root, source) || !projectRelativePath(root, source) ||
           await realpath(source).catch(() => undefined) !== source) return undefined
       if (selected) targetPaths.push(source)
       else if (within(executionRoot, source) && !within(executionRoot, root)) return undefined

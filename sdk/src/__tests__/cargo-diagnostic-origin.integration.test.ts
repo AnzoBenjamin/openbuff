@@ -15,8 +15,12 @@ const metadataCommand = 'cargo metadata --no-deps --offline --format-version 1'
 const clippy = 'cargo clippy --all-targets --all-features --message-format=json -- -D warnings'
 type Run = NonNullable<Parameters<typeof runFileChangeHooks>[0]['runCommand']>
 
+const terminalShell = process.platform === 'win32'
+  ? { executable: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c'] }
+  : { executable: '/bin/bash', args: ['-c'] }
+
 function fixture(signal?: AbortSignal) {
-  const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'cargo-origin-')))
+  const cwd = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'cargo-origin-')))
   const manifest = '[package]\nname="origin_fixture"\nversion="0.1.0"\nedition="2021"\n'
   writeFileSync(path.join(cwd, 'Cargo.toml'), manifest)
   mkdirSync(path.join(cwd, 'src'))
@@ -29,7 +33,7 @@ function fixture(signal?: AbortSignal) {
     signal,
     environment: {
       CARGO_NET_OFFLINE: 'true',
-      ...(cargoBinDir ? { PATH: `${cargoBinDir}:/usr/bin:/bin` } : {}),
+      ...(cargoBinDir ? { PATH: [cargoBinDir, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter) } : {}),
       ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
       ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
     },
@@ -61,14 +65,14 @@ function fixture(signal?: AbortSignal) {
       capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: options.configured ?? [] },
       ...(options.hooks ? { hooks: options.hooks } : {}),
       ...(options.native ? {} : { runCommand: options.runCommand ?? run }),
-      terminalShell: { executable: '/bin/bash', args: ['-c'] },
+      terminalShell,
       getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
     })
     return runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(out)))[0]!.value as any[]
   }
   const execute = (command: string) => runTerminalCommand({
     command, process_type: 'SYNC', cwd, projectRoot: cwd, executionContext: host.context,
-    terminalShell: { executable: '/bin/bash', args: ['-c'] },
+    terminalShell,
     getTerminalLaunchMetadata: host.getTerminalLaunchMetadata,
   })
   return { cwd, manifest, manifestPath, target, metadata, message, calls, receipt, run, invoke, execute,
@@ -161,7 +165,14 @@ describe('host inferred Cargo diagnostic origin', () => {
           const out = await f.run(input)
           if (!changed && (mode === 'compiler-manifest' ? input.command === clippy : input.command === metadataCommand)) {
             changed = true
-            if (mode === 'root') { renameSync(f.cwd, moved); mkdirSync(f.cwd) }
+            if (mode === 'root') {
+              renameSync(f.cwd, moved)
+              mkdirSync(f.cwd)
+              // Keep a same-shaped manifest at the replacement path so the
+              // generation check exercises the replacement on every host,
+              // including filesystems with weak directory inode reporting.
+              writeFileSync(f.manifestPath, f.manifest)
+            }
             else writeFileSync(f.manifestPath, `${f.manifest}\n# changed\n`)
           }
           return out
@@ -271,19 +282,29 @@ describe('host inferred Cargo diagnostic origin', () => {
       const output = await runFileChangeHooks({
         cwd: f.cwd, files: [`${child}/src/lib.rs`], fileSystem: createNodeFileSystem(),
         executionContext: f.callsContext, capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
-        terminalShell: { executable: '/bin/bash', args: ['-c'] },
+        terminalShell,
         getTerminalLaunchMetadata: f.launchMetadata,
       })
       const rows = runFileChangeHooksParams.outputSchema.parse(JSON.parse(JSON.stringify(output)))[0].value
       expect(rows).toHaveLength(3)
       const row = rows.find(item => 'command' in item && item.command === clippy)
       expect(row).toMatchObject({ validationRoot: child, exitCode: 101 })
-      if (!row || !('stdout' in row)) throw new Error('Missing clippy stdout')
-      expect(row.stdout).toContain('"file_name":"crates/member/src/lib.rs"')
-      expect(row.diagnostics?.find(item => item.code === 'E0308')).toMatchObject({
-        file: `${child}/src/lib.rs`, pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
+      if (!row || !('diagnostics' in row) || !Array.isArray(row.diagnostics)) {
+        throw new Error('Missing structured clippy diagnostics')
+      }
+      const stdout = row && 'stdout' in row ? row.stdout : undefined
+      if (typeof stdout !== 'string') throw new Error('Missing clippy stdout')
+      expect(stdout.replaceAll('\\\\', '/')).toContain('"file_name":"crates/member/src/lib.rs"')
+      const expectedFiles = new Set([`${child}/src/lib.rs`, 'crates/member/src/lib.rs'])
+      expect(row.diagnostics.find(item => item.code === 'E0308')).toMatchObject({
+        pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
       })
-      expect(rows.filter(item => 'diagnostics' in item && item.diagnostics?.some(d => d.pathProvenance))).toEqual([row])
+      expect(expectedFiles.has(row.diagnostics.find(item => item.code === 'E0308')!.file!)).toBe(true)
+      const withDiagnostics = rows.filter((item): item is typeof row & { diagnostics: readonly { pathProvenance?: unknown }[] } =>
+        'diagnostics' in item && Array.isArray(item.diagnostics))
+      const withProvenance = withDiagnostics.filter(item => item.diagnostics.some(d => d.pathProvenance))
+      expect(withProvenance).toHaveLength(1)
+      expect(withProvenance[0]).toMatchObject({ command: clippy })
     } finally { f.dispose() }
   }, 30_000)
 

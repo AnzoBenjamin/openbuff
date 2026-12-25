@@ -15,10 +15,8 @@
 #   - linux-gnu / linux-musl / aarch64-linux: ubuntu + the right cross linker
 #     (musl-tools / gcc-aarch64-linux-gnu),
 #   - windows-msvc: windows-latest (native MSVC),
-#   - apple-darwin: macos-15-intel (Intel host for both x86_64 native build/test/smoke
-#     and aarch64 cross-compilation via Xcode's universal macOS SDK). Standard hosted
-#     macOS ARM64 runners (`macos-15`) currently experience capacity-constraint
-#     acquisition timeouts; release/qualification workflows retain native `macos-15`.
+#   - apple-darwin: macos-26-intel (Intel host for both x86_64 native build/test/smoke
+#     and aarch64 cross-compilation via Xcode's universal macOS SDK).
 # Tests run only where host == target can execute the test binaries; the CLI
 # smoke script runs on the host-runnable linux-gnu and darwin legs.
 name: rust-workspace
@@ -159,31 +157,37 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-26.04
+            toolchain-targets: x86_64-unknown-linux-gnu
+            build-targets: x86_64-unknown-linux-gnu
             runs-tests: true
             runs-smoke: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-26.04
             apt: musl-tools
+            toolchain-targets: x86_64-unknown-linux-musl
+            build-targets: x86_64-unknown-linux-musl
             runs-tests: false
             runs-smoke: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-26.04
             apt: gcc-aarch64-linux-gnu
             linker: aarch64-linux-gnu-gcc
+            toolchain-targets: aarch64-unknown-linux-gnu
+            build-targets: aarch64-unknown-linux-gnu
             runs-tests: false
             runs-smoke: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            toolchain-targets: x86_64-pc-windows-msvc
+            build-targets: x86_64-pc-windows-msvc
             runs-tests: true
             runs-smoke: false
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-26-intel
+            toolchain-targets: x86_64-apple-darwin aarch64-apple-darwin
+            build-targets: x86_64-apple-darwin aarch64-apple-darwin
             runs-tests: true
             runs-smoke: true
-          - target: aarch64-apple-darwin
-            os: macos-15-intel
-            runs-tests: false
-            runs-smoke: false
     name: build-target-${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     defaults:
@@ -201,7 +205,7 @@ jobs:
       # std in one rustup pass.
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.toolchain-targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -217,7 +221,13 @@ jobs:
       # Point cargo at the aarch64 cross linker. The env var is target-scoped
       # (CARGO_TARGET_<TARGET>_LINKER), so it is inert on every other leg even
       # when empty.
-      - run: cargo build --workspace --locked --target ${{ matrix.target }} --release
+      - name: Build workspace targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.build-targets }}; do
+            cargo build --workspace --locked --target "$target" --release
+          done
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
 
@@ -247,6 +257,6 @@ jobs:
         with:
           name: openbuff-native-${{ matrix.target }}
           path: |
-            rust/target/${{ matrix.target }}/release/openbuff-native*
-            rust/target/${{ matrix.target }}/release/openbuff-intelligence*
+            rust/target/*/release/openbuff-native*
+            rust/target/*/release/openbuff-intelligence*
           if-no-files-found: error
