@@ -122,6 +122,7 @@
  */
 import { ensureAgentTemplateZodSchemas } from '@codebuff/common/templates/agent-validation'
 import { agentReceiptSchema } from '@codebuff/common/types/agent-handoff'
+import { SETTLE_STDOUT_CAP_BYTES } from './process-supervisor'
 import type { AgentReceipt } from '@codebuff/common/types/agent-handoff'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type {
@@ -907,9 +908,18 @@ async function runChildWithDeps(
     })
     // Fail-closed: a socket closed/disconnected mid-loop rejects this promise
     // promptly, racing the loop instead of hanging to the supervisor deadline.
+    // Preserve specific protocol/timeout/transport causes (e.g. oversized
+    // message) while keeping generic closes on the pinned message.
     const bridgeFailure = new Promise<never>((_, reject) => {
-      client.onClose(() => {
-        reject(new Error('bridge socket closed mid-run'))
+      client.onClose((reason) => {
+        const detail =
+          reason instanceof Error &&
+          reason.message &&
+          reason.message !== 'bridge socket closed' &&
+          reason.message !== 'bridge closed by parent'
+            ? ` (${reason.message})`
+            : ''
+        reject(new Error(`bridge socket closed mid-run${detail}`))
       })
     })
     bridgeFailure.catch(() => {}) // never unhandled; raced against the loop
@@ -1160,8 +1170,159 @@ export async function runChildEntryMain(
       message: error instanceof Error ? error.message : String(error),
     })
   }
-  await write(`${JSON.stringify(envelope)}\n`)
+  const line = boundChildReceiptEnvelopeForStdout(envelope)
+  await write(line)
   return 0
+}
+
+/**
+ * Ensures the single newline-terminated receipt JSON line written to stdout
+ * stays strictly under the process supervisor's {@link SETTLE_STDOUT_CAP_BYTES}
+ * capture cap (8 MiB). If a child produces a giant `output` or evidence array,
+ * we progressively trim bulky non-essential fields while preserving a valid
+ * `agentReceiptSchema` envelope rather than letting the supervisor truncate
+ * mid-JSON and classify the completed child as `truncated`.
+ */
+export function boundChildReceiptEnvelopeForStdout(
+  envelope: AgentReceipt,
+  maxBytes: number = SETTLE_STDOUT_CAP_BYTES,
+): string {
+  const initialLine = `${JSON.stringify(envelope)}\n`
+  const initialBytes = Buffer.byteLength(initialLine, 'utf8')
+  if (initialBytes <= maxBytes) {
+    return initialLine
+  }
+
+  const trimmed: AgentReceipt = {
+    ...envelope,
+    truncated: {
+      omittedItems: (envelope.truncated?.omittedItems ?? 0) + 1,
+      omittedChars: (envelope.truncated?.omittedChars ?? 0) + initialBytes,
+      ...(envelope.truncated?.artifact
+        ? { artifact: envelope.truncated.artifact }
+        : {}),
+    },
+  }
+
+  const fits = (): string | null => {
+    const candidate = `${JSON.stringify(trimmed)}\n`
+    return Buffer.byteLength(candidate, 'utf8') <= maxBytes ? candidate : null
+  }
+
+  const warn = (finalBytes: number): void => {
+    process.stderr.write(
+      `child-entry: bounded receipt stdout envelope from ${initialBytes} to ${finalBytes} bytes (cap ${maxBytes})\n`,
+    )
+  }
+
+  // Step 1: replace bulky output payload with a compact truncation marker.
+  if (trimmed.output !== undefined) {
+    trimmed.output = {
+      truncated: true,
+      reason: 'receipt_stdout_cap_exceeded',
+      originalBytes: initialBytes,
+      maxBytes,
+    }
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+
+  // Step 2: drop optional telemetry/evidence arrays in order of least criticality.
+  if (trimmed.sessionEvidence !== undefined) {
+    trimmed.sessionEvidence = undefined
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+  if (trimmed.actionOutcomes !== undefined) {
+    trimmed.actionOutcomes = undefined
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+  if (trimmed.evidence.length > 0) {
+    trimmed.evidence = []
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+  trimmed.assumptions = []
+  trimmed.unresolved = []
+  trimmed.requestedValidation = []
+  trimmed.requirementsAddressed = []
+  trimmed.acceptanceCriteriaAddressed = []
+  trimmed.findingsAddressed = []
+  trimmed.artifacts = []
+  const afterLists = fits()
+  if (afterLists) {
+    warn(Buffer.byteLength(afterLists, 'utf8'))
+    return afterLists
+  }
+
+  // Step 3: bound error messages and changedFiles summaries if still over cap.
+  if (trimmed.errors.length > 0) {
+    trimmed.errors = trimmed.errors.slice(0, 16).map((err) => ({
+      ...err,
+      message:
+        err.message.length > 512
+          ? `${err.message.slice(0, 512)}…`
+          : err.message,
+    }))
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+  if (trimmed.changedFiles.length > 0) {
+    trimmed.changedFiles = trimmed.changedFiles.slice(0, 64)
+    const candidate = fits()
+    if (candidate) {
+      warn(Buffer.byteLength(candidate, 'utf8'))
+      return candidate
+    }
+  }
+
+  // Last-resort minimal schema-valid receipt.
+  const minimal: AgentReceipt = agentReceiptSchema.parse({
+    schemaVersion: 1,
+    receiptId: envelope.receiptId,
+    taskId: envelope.taskId,
+    role: envelope.role,
+    agentId: envelope.agentId,
+    status: envelope.status,
+    changedFiles: [],
+    requirementsAddressed: [],
+    acceptanceCriteriaAddressed: [],
+    findingsAddressed: [],
+    evidence: [],
+    assumptions: [],
+    unresolved: [],
+    requestedValidation: [],
+    artifacts: [],
+    errors: [
+      {
+        code: 'receipt_stdout_cap_exceeded',
+        message: `Receipt envelope (${initialBytes} bytes) exceeded stdout cap (${maxBytes} bytes).`,
+      },
+    ],
+    truncated: {
+      omittedItems: (envelope.truncated?.omittedItems ?? 0) + 1,
+      omittedChars: initialBytes,
+    },
+  })
+  const finalLine = `${JSON.stringify(minimal)}\n`
+  warn(Buffer.byteLength(finalLine, 'utf8'))
+  return finalLine
 }
 
 if (import.meta.main) {

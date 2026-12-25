@@ -368,4 +368,99 @@ describe('supervised bridge e2e (P2-T8b, real child, linux-only)', () => {
       expect(namesTheGap).toBe(true)
     },
   )
+
+  it.skipIf(process.platform !== 'linux')(
+    'real-repo-scale E2E: a supervised child with a >16 MiB fileContext completes startAgentRun, addAgentStep, requestFiles, and finishAgentRun without tripping BRIDGE_MAX_MESSAGE_BYTES',
+    async () => {
+      const deps = buildMinimalBridgeDeps()
+      let startCalls = 0
+      let stepCalls = 0
+      let finishCalls = 0
+      let readCalls = 0
+      deps.startAgentRun = async () => {
+        startCalls++
+        return 'scale-e2e-run-1'
+      }
+      deps.addAgentStep = async () => {
+        stepCalls++
+        return 'scale-e2e-step-1'
+      }
+      deps.finishAgentRun = async () => {
+        finishCalls++
+      }
+      deps.requestFiles = async ({ filePaths }) => {
+        readCalls++
+        return buildReadFilesResultV1(
+          filePaths.map((path, requestIndex) => ({
+            selector: 'file',
+            path,
+            requestIndex,
+            status: 'ok',
+            complete: true,
+            template: false,
+            content: `content for ${path}`,
+          })),
+        )
+      }
+      let turn = 0
+      deps.promptAiSdkStream = async function* () {
+        turn++
+        if (turn === 1) {
+          yield {
+            type: 'tool-call',
+            toolCallId: 'scale-read-1',
+            toolName: 'read_files',
+            input: { paths: ['src/index.ts'] },
+          }
+        } else {
+          yield {
+            type: 'tool-call',
+            toolCallId: 'scale-done-1',
+            toolName: 'end_turn',
+            input: {},
+          }
+        }
+        return { aborted: false, value: `scale-turn-${turn}` }
+      }
+
+      // Build a >16 MiB fileContext mirroring large monorepos (~17 MiB of
+      // knowledgeFiles + fileTokenScores) that previously blew past the
+      // 16 MiB bridge frame cap whenever child-bridge-client spread `{ ...params }`.
+      const giantKnowledgeFiles: Record<string, string> = {}
+      const chunk512K = 'k'.repeat(512 * 1024)
+      for (let i = 0; i < 34; i++) {
+        giantKnowledgeFiles[`pkg-${i}/knowledge.md`] = chunk512K
+      }
+      const req = makeBridgeRequest({
+        localAgentTemplates: {
+          'test-bridge-echo': {
+            ...buildMinimalTemplate('test-bridge-echo'),
+            toolNames: ['read_files', 'end_turn'],
+          },
+        },
+      })
+      req.fileContext = {
+        ...(req.fileContext as NonNullable<typeof req.fileContext>),
+        knowledgeFiles: giantKnowledgeFiles,
+      }
+      expect(
+        Buffer.byteLength(JSON.stringify(req.fileContext), 'utf8'),
+      ).toBeGreaterThan(16 * 1024 * 1024)
+
+      const seam = buildDefaultSpawnSupervised(
+        {},
+        buildSupervisedBridgeHandlers(deps),
+      )
+      const result = await settleBounded(seam, req)
+      expect(result.outcome).toBe('ok')
+      const receipt = result.receipt as AgentReceipt
+      expect(receipt?.status).toBe('completed')
+      expect(receipt?.outcome).toBe('ok')
+      expect(startCalls).toBe(1)
+      expect(stepCalls).toBeGreaterThanOrEqual(1)
+      expect(finishCalls).toBe(1)
+      expect(readCalls).toBe(1)
+    },
+    E2E_TIMEOUT_MS + 10_000,
+  )
 })

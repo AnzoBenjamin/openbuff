@@ -599,4 +599,25 @@ describe('findFilesMatchingContent', () => {
     expect(args).toContain('--json')
     expect(args).not.toContain('-l')
   })
+
+  it('parseSafeRipgrepFlags accepts attached numeric context flags and gives actionable missing-value guidance', async () => {
+    const { parseSafeRipgrepFlags } = await import(
+      '../tools/find-files-matching-content'
+    )
+    const attached = parseSafeRipgrepFlags(['-A3', '-B2', '-C5'], {
+      toolName: 'code_search',
+      extraSwitchesWithValue: ['-A', '-B', '-C'],
+    })
+    expect(attached).toEqual({ flags: ['-A', '3', '-B', '2', '-C', '5'] })
+
+    const missing = parseSafeRipgrepFlags('-C', {
+      toolName: 'code_search',
+      extraSwitchesWithValue: ['-A', '-B', '-C'],
+    })
+    expect('errorMessage' in missing).toBe(true)
+    if ('errorMessage' in missing) {
+      expect(missing.errorMessage).toContain("Invalid ripgrep flag '-C': missing value.")
+      expect(missing.errorMessage).toContain("'-C 3'")
+    }
+  })
 })

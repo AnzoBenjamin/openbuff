@@ -93,6 +93,20 @@ export const getAgentStreamFromTemplate = (params: {
     ? spawnCatalog.targets.map(({ agentType }) => agentType)
     : []
 
+  // Only forward templates for agents this step can actually spawn. Leaf
+  // supervised children (editor, basher, reviewers) have no spawnable agents,
+  // and shipping the entire repo template catalog (~10+ MiB) on every LLM
+  // stream RPC wastes bandwidth and risks blowing past the bridge cap.
+  const spawnableLocalAgentTemplates: Record<string, AgentTemplate> = {}
+  if (spawnableAgents.length > 0) {
+    const wanted = new Set(spawnableAgents)
+    for (const [key, tpl] of Object.entries(localAgentTemplates)) {
+      if (wanted.has(key) || wanted.has(tpl.id)) {
+        spawnableLocalAgentTemplates[key] = tpl
+      }
+    }
+  }
+
   const aiSdkStreamParams: ParamsOf<PromptAiSdkStreamFn> = {
     agentId: resolvedAgentId,
     apiKey,
@@ -103,7 +117,7 @@ export const getAgentStreamFromTemplate = (params: {
     includeCacheControl,
     cacheControlToolBreakpoint,
     logger,
-    localAgentTemplates,
+    localAgentTemplates: spawnableLocalAgentTemplates,
     maxRetries: 3,
     ...(params.contextOverflowRecoveryOwner && {
       contextOverflowRecoveryOwner: params.contextOverflowRecoveryOwner,

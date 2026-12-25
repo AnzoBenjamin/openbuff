@@ -1,6 +1,11 @@
 # SDK Package Knowledge
 
 
+## Search tool flag parsing ergonomics
+
+- `tools/find-files-matching-content.ts` (`parseSafeRipgrepFlags`) accepts standard ripgrep attached numeric context flags (`-A3`, `-B2`, `-C5`) when the corresponding short context flag is allowlisted by the caller (`code_search`), and returns an actionable count example when a context flag is passed without a value.
+- `services/sidecar-supervisor.ts` (`SidecarSupervisor`) defaults its stdout line-reassembly cap (`maxStdoutBufferBytes`) to 16 MiB (aligned with the supervised bridge frame limit), discards the remainder of an oversized line cleanly until the next newline, and immediately rejects any pending JSON-RPC request whose response id appears in the overflowed line prefix instead of hanging until timeout.
+
 ## Compatibility guards, runtime sanitizers & measurement harness (TV-10, TV-11, TV-12)
 
 - `pilots/compatibility-guards.ts` (TV-10) provides dialect-aware JSON Schema compatibility & real payload validation (`checkJsonSchemaCompatibility`), OpenAPI 3.x breaking-change checks (`checkOpenApiCompatibility`), GraphQL schema + named known-operation checks (`checkGraphQlCompatibility`), Protobuf `WIRE`/`FILE`/`PACKAGE` compatibility (`checkProtobufCompatibility`), WIT component-model diffs (`checkWitComponentCompatibility`), and optional external tool probing (`checkCompatibilityToolAvailability`).

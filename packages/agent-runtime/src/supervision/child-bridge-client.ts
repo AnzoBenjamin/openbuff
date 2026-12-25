@@ -260,7 +260,7 @@ export type ChildBridgeClient = {
   /** Idempotent; closes the socket and rejects pending calls. */
   close: () => void
   /** Invoked once when the socket closes/errors (fail-closed signal). */
-  onClose: (callback: () => void) => void
+  onClose: (callback: (reason?: unknown) => void) => void
 }
 
 const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 2 * 60 * 1000
@@ -352,7 +352,7 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
     }
   >()
   const timedOutRequests = new Set<string>()
-  const closeCallbacks = new Set<() => void>()
+  const closeCallbacks = new Set<(reason?: unknown) => void>()
   let nextRequestId = 0
   let nextNotifyId = 0
   let closed = false
@@ -376,7 +376,7 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
     pending.clear()
     for (const callback of closeCallbacks) {
       try {
-        callback()
+        callback(rejection)
       } catch {
         // A close callback must never break fail-closed teardown.
       }
@@ -483,6 +483,14 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
       )
       return true
     } catch (error) {
+      logger.warn(
+        {
+          method,
+          id,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        'bridge request write/encode failed; failing closed',
+      )
       failClosed(error)
       return false
     }
@@ -830,14 +838,111 @@ export function buildBridgedChildDeps(
       | PromptAiSdkParams
       | PromptAiSdkStructuredParams,
   ): Record<string, unknown> => {
+    // Strip parent-reinjected channel deps and any full-handler-bag fields
+    // accidentally spread into promptAiSdk({ ...params, ... }): fileContext
+    // (10+ MiB with agentTemplates), agentState, clientEnv, etc. are never
+    // part of the LLM wire contract and would blow past BRIDGE_MAX_MESSAGE_BYTES.
     const {
       sendAction: _sendAction,
       trackEvent: _trackEvent,
       logger: _logger,
       signal: _signal,
+      fileContext: _fileContext,
+      agentState: _agentState,
+      clientEnv: _clientEnv,
+      ciEnv: _ciEnv,
+      agentTemplate: _agentTemplate,
+      fileProcessingState: _fileProcessingState,
+      journalWriter: _journalWriter,
       ...rest
     } = params as Record<string, unknown>
     return rest
+  }
+
+  // Pick only exact contract fields for runtime methods frequently invoked via
+  // `{ ...params, ... }` spreads (startAgentRun, finishAgentRun, addAgentStep,
+  // fetchAgentFromDatabase). Without picking, the spread carries `fileContext`
+  // (~13 MiB in this repo) + `localAgentTemplates` (~10 MiB) + `agentState`
+  // (~23+ MiB total), deterministically exceeding the 16 MiB bridge cap and
+  // closing the socket mid-run.
+  const pickStartAgentRunParams = (
+    params: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = {}
+    for (const key of [
+      'apiKey',
+      'userId',
+      'agentId',
+      'ancestorRunIds',
+      'logger',
+      'userInputId',
+      'executionIdentity',
+      'executionHostOperation',
+    ] as const) {
+      if (params[key] !== undefined) out[key] = params[key]
+    }
+    const agentState = params.agentState as
+      | { agentId?: unknown }
+      | undefined
+    if (agentState && typeof agentState.agentId === 'string') {
+      out.agentState = { agentId: agentState.agentId }
+    }
+    return out
+  }
+
+  const pickFinishAgentRunParams = (
+    params: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = {}
+    for (const key of [
+      'apiKey',
+      'userId',
+      'runId',
+      'status',
+      'totalSteps',
+      'directCredits',
+      'totalCredits',
+      'errorMessage',
+      'runOutcome',
+      'taskAcceptance',
+      'actionOutcomes',
+      'logger',
+    ] as const) {
+      if (params[key] !== undefined) out[key] = params[key]
+    }
+    return out
+  }
+
+  const pickAddAgentStepParams = (
+    params: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = {}
+    for (const key of [
+      'apiKey',
+      'userId',
+      'agentRunId',
+      'stepNumber',
+      'credits',
+      'childRunIds',
+      'messageId',
+      'status',
+      'errorMessage',
+      'startTime',
+      'logger',
+    ] as const) {
+      if (params[key] !== undefined) out[key] = params[key]
+    }
+    return out
+  }
+
+  const pickFetchAgentFromDatabaseParams = (
+    params: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = {}
+    for (const key of ['apiKey', 'parsedAgentId', 'logger'] as const) {
+      if (params[key] !== undefined) out[key] = params[key]
+    }
+    return out
   }
 
   /**
@@ -1457,19 +1562,42 @@ export function buildBridgedChildDeps(
     },
     fetch: bridgedFetch as typeof globalThis.fetch,
     startAgentRun: (params) =>
-      client.call('startAgentRun', callParams(params)) as ReturnType<
+      client.call(
+        'startAgentRun',
+        callParams(
+          pickStartAgentRunParams(params as unknown as Record<string, unknown>),
+        ),
+      ) as ReturnType<
         import('@codebuff/common/types/contracts/database').StartAgentRunFn
       >,
     finishAgentRun: (params) =>
-      client.call('finishAgentRun', callParams(params)).then(() => undefined),
+      client
+        .call(
+          'finishAgentRun',
+          callParams(
+            pickFinishAgentRunParams(
+              params as unknown as Record<string, unknown>,
+            ),
+          ),
+        )
+        .then(() => undefined),
     addAgentStep: (params) =>
-      client.call('addAgentStep', callParams(params)) as ReturnType<
+      client.call(
+        'addAgentStep',
+        callParams(
+          pickAddAgentStepParams(params as unknown as Record<string, unknown>),
+        ),
+      ) as ReturnType<
         import('@codebuff/common/types/contracts/database').AddAgentStepFn
       >,
     fetchAgentFromDatabase: (params) =>
       client.call(
         'fetchAgentFromDatabase',
-        callParams(params),
+        callParams(
+          pickFetchAgentFromDatabaseParams(
+            params as unknown as Record<string, unknown>,
+          ),
+        ),
       ) as ReturnType<FetchAgentFromDatabaseFn>,
     consumeCreditsWithFallback: (params) =>
       client.call(

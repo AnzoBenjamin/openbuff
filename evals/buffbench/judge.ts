@@ -184,8 +184,9 @@ You will receive:
 **Judge based on what the agent was asked to do, not on perfection.**
 
 - If the prompt is vague or high-level (e.g., "add authentication"), be lenient and accept any reasonable implementation that achieves the goal
-- If the prompt or task specification is specific and detailed, expect the implementation to match those details more closely
-- Focus on whether the agent understood and addressed the user's intent and the task specification
+- The agent ONLY saw the **User Prompt** — it never saw the Task Specification or Ground Truth Changes. Enforce details that were explicitly requested in the User Prompt; treat internal variable names, helper names, log key spellings, and internal data-structure shapes that appear only in the Task Specification or Ground Truth as ONE valid design, NOT mandatory requirements
+- Do NOT deduct points for unrequested internal naming or shape differences when the agent achieves the same functional, privacy, performance, and observability outcomes
+- Focus on whether the agent understood and addressed the user's intent, edge cases, and code quality
 - Consider that there are often multiple valid ways to implement the same feature
 
 ## Evaluation Criteria
@@ -355,6 +356,7 @@ export async function judgeCommitResult(
 ${prompt}
 
 ## Task Specification (Expected observable outcome)
+Note: Derived from ground truth for judge reference only — the agent only saw ## User Prompt. Do not penalize unrequested internal naming or shape differences when functional, privacy, performance, and observability goals are met.
 ${spec || '(No task specification)'}
 
 ## Context Files (from parent commit)

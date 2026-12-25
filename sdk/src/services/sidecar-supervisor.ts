@@ -17,13 +17,16 @@ const MAX_PENDING_REQUESTS = 256
 const BACKOFF_CAP_MULTIPLIER = 10
 const STDERR_TAIL_LIMIT = 4_096
 /**
- * Upper bound on the stdout line-reassembly buffer. Bytes buffered without a
+ * Default upper bound on the stdout line-reassembly buffer (16 MiB, aligned
+ * with the supervised bridge per-message cap). Bytes buffered without a
  * newline cannot become a valid line-delimited JSON-RPC message, so a
- * sidecar that crashes mid-line, emits binary garbage, or streams one
+ * sidecar that crashes mid-line, emits binary garbage, or streams a
  * pathological multi-MB line must not grow host memory without bound: the
- * overflow is discarded (counted in `stdoutBufferDrops`) instead of retained.
+ * overflow is discarded (counted in `stdoutBufferDrops`) instead of retained,
+ * and if the oversized line belonged to a pending JSON-RPC request id, that
+ * request is rejected immediately rather than hanging until timeout.
  */
-const MAX_STDOUT_BUFFER_BYTES = 1_048_576
+const DEFAULT_MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
 const HANDSHAKE_REQUEST_ID = 1
 const KILL_GRACE_MS = 200
 
@@ -54,6 +57,7 @@ export type SidecarSupervisorOptions = {
   restartBackoffMs?: number
   maxRestartAttempts?: number
   requestTimeoutMs?: number
+  maxStdoutBufferBytes?: number
   onEvent?: (event: SidecarSupervisorEvent) => void
   /** Trusted host seams. Injected children do not establish real group coverage. */
   spawn?: typeof spawn
@@ -120,6 +124,7 @@ type SidecarGeneration = {
   nextRequestId: number
   stdoutBuffer: Buffer
   stdoutBufferDropCount: number
+  discardingOversizedLine: boolean
   stdoutSeenBytes: number
   stderrSeenBytes: number
   stderrTail: Buffer
@@ -185,6 +190,7 @@ export class SidecarSupervisor {
   private readonly restartBackoffMs: number
   private readonly maxRestartAttempts: number
   private readonly requestTimeoutMs: number
+  private readonly maxStdoutBufferBytes: number
   private readonly onEvent?: (event: SidecarSupervisorEvent) => void
   private readonly spawnProcess: typeof spawn
   private readonly createProcessScope: NonNullable<
@@ -203,6 +209,14 @@ export class SidecarSupervisor {
       options.maxRestartAttempts ?? DEFAULT_MAX_RESTART_ATTEMPTS
     this.requestTimeoutMs =
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.maxStdoutBufferBytes =
+      options.maxStdoutBufferBytes ?? DEFAULT_MAX_STDOUT_BUFFER_BYTES
+    if (
+      !Number.isSafeInteger(this.maxStdoutBufferBytes) ||
+      this.maxStdoutBufferBytes < 1024
+    ) {
+      throw new RangeError('Invalid sidecar maxStdoutBufferBytes.')
+    }
     this.onEvent = options.onEvent
     this.spawnProcess = options.spawn ?? spawn
     this.createProcessScope =
@@ -418,6 +432,7 @@ export class SidecarSupervisor {
       nextRequestId: HANDSHAKE_REQUEST_ID + 1,
       stdoutBuffer: Buffer.alloc(0),
       stdoutBufferDropCount: 0,
+      discardingOversizedLine: false,
       stdoutSeenBytes: 0,
       stderrSeenBytes: 0,
       stderrTail: Buffer.alloc(0),
@@ -602,12 +617,35 @@ export class SidecarSupervisor {
   }
 
   private consumeStdout(generation: SidecarGeneration, chunk: Buffer): void {
+    let data = chunk
+    if (generation.discardingOversizedLine) {
+      const nl = data.indexOf(0x0a)
+      if (nl === -1) {
+        return
+      }
+      generation.discardingOversizedLine = false
+      data = data.subarray(nl + 1)
+      if (data.length === 0) return
+    }
+
     generation.stdoutBuffer =
       generation.stdoutBuffer.length === 0
-        ? chunk
-        : Buffer.concat([generation.stdoutBuffer, chunk])
+        ? data
+        : Buffer.concat([generation.stdoutBuffer, data])
     let newlineIndex = generation.stdoutBuffer.indexOf(0x0a)
     while (newlineIndex !== -1 && this.isProtocolCurrent(generation)) {
+      if (newlineIndex > this.maxStdoutBufferBytes) {
+        const head = generation.stdoutBuffer
+          .subarray(0, Math.min(512, newlineIndex))
+          .toString('utf8')
+        generation.stdoutBuffer = generation.stdoutBuffer.subarray(
+          newlineIndex + 1,
+        )
+        generation.stdoutBufferDropCount++
+        this.rejectOversizedPendingFromHead(generation, head)
+        newlineIndex = generation.stdoutBuffer.indexOf(0x0a)
+        continue
+      }
       const line = generation.stdoutBuffer
         .subarray(0, newlineIndex)
         .toString('utf8')
@@ -617,10 +655,32 @@ export class SidecarSupervisor {
       this.handleLine(generation, line)
       newlineIndex = generation.stdoutBuffer.indexOf(0x0a)
     }
-    if (generation.stdoutBuffer.length > MAX_STDOUT_BUFFER_BYTES) {
+    if (generation.stdoutBuffer.length > this.maxStdoutBufferBytes) {
+      const head = generation.stdoutBuffer.subarray(0, 512).toString('utf8')
       generation.stdoutBuffer = Buffer.alloc(0)
       generation.stdoutBufferDropCount++
+      generation.discardingOversizedLine = true
+      this.rejectOversizedPendingFromHead(generation, head)
     }
+  }
+
+  private rejectOversizedPendingFromHead(
+    generation: SidecarGeneration,
+    head: string,
+  ): void {
+    const match = /^\s*\{[^}]*"id"\s*:\s*(\d+)/.exec(head)
+    if (!match) return
+    const id = Number(match[1])
+    if (!Number.isSafeInteger(id)) return
+    const entry = generation.pending.get(id)
+    if (!entry) return
+    generation.pending.delete(id)
+    const msg = `Sidecar stdout response for request id ${id} exceeded the ${this.maxStdoutBufferBytes}-byte line buffer limit.`
+    entry.reject(
+      entry.kind === 'handshake'
+        ? new SidecarHandshakeError(msg)
+        : new SidecarRequestError(msg, { reason: 'protocol' }),
+    )
   }
 
   private handleLine(generation: SidecarGeneration, line: string): void {

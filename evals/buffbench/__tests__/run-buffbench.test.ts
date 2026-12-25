@@ -529,6 +529,7 @@ describe('judgeCommitResult', () => {
       expect(prompt).toContain(
         '## Task Specification (Expected observable outcome)',
       )
+      expect(prompt).toContain('the agent only saw ## User Prompt')
       expect(prompt).toContain(
         'The implementation must update the cache and expose a new status line.',
       )

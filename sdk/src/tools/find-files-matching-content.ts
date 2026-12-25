@@ -758,11 +758,28 @@ export function parseSafeRipgrepFlags(
       continue
     }
 
+    // Support standard ripgrep attached numeric context flags like -A3, -B2, -C5
+    // when the corresponding short context flag is allowed.
+    const attachedContextMatch = /^(-[ABC])(\d+)$/.exec(token)
+    if (attachedContextMatch && switchesWithValue.has(attachedContextMatch[1])) {
+      result.push(attachedContextMatch[1], attachedContextMatch[2])
+      continue
+    }
+
     if (switchesWithValue.has(token)) {
       const value = tokenList[i + 1]
       if (value === undefined) {
+        const isContextFlag =
+          token === '-A' ||
+          token === '-B' ||
+          token === '-C' ||
+          token === '--after-context' ||
+          token === '--before-context' ||
+          token === '--context'
         return {
-          errorMessage: `Invalid ripgrep flag '${token}': missing value.`,
+          errorMessage: isContextFlag
+            ? `Invalid ripgrep flag '${token}': missing value. Provide a line count, e.g. '${token} 3'.`
+            : `Invalid ripgrep flag '${token}': missing value.`,
         }
       }
       result.push(token, value)
