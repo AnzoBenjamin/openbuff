@@ -1755,7 +1755,7 @@ async function captureDiagnosticFiles(
     let dir = owner.canonicalRoot
     while (dir !== project && dir !== path.dirname(dir)) {
       dir = path.dirname(dir)
-      paths.add(path.relative(project, path.join(dir, 'Cargo.toml')))
+      paths.add(toPosixPath(path.relative(project, path.join(dir, 'Cargo.toml'))))
     }
   }
   const observe = (absolute: string) => withFilesystemSlot(async () => {
@@ -1791,7 +1791,7 @@ async function captureDiagnosticFiles(
       sources.set(file, absolute)
     }
     if (workspace && owner && workspace !== owner.canonicalRoot &&
-        !sources.has(path.relative(project, path.join(workspace, 'Cargo.toml')))) sources.clear()
+        !sources.has(toPosixPath(path.relative(project, path.join(workspace, 'Cargo.toml'))))) sources.clear()
     return sources
   }
 }
