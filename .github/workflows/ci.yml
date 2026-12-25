@@ -155,7 +155,7 @@ jobs:
         include:
           - os: ubuntu-26.04
             platform: linux
-          - os: macos-15-intel
+          - os: macos-14
             platform: darwin
           - os: windows-latest
             platform: win32

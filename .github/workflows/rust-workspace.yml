@@ -15,10 +15,9 @@
 #   - linux-gnu / linux-musl / aarch64-linux: ubuntu + the right cross linker
 #     (musl-tools / gcc-aarch64-linux-gnu),
 #   - windows-msvc: windows-latest (native MSVC),
-#   - apple-darwin: macos-15-intel (Intel host for both x86_64 native build/test/smoke
-#     and aarch64 cross-compilation via Xcode's universal macOS SDK). Standard hosted
-#     macOS ARM64 runners (`macos-15`) currently experience capacity-constraint
-#     acquisition timeouts; release/qualification workflows retain native `macos-15`.
+#   - apple-darwin: macos-14 (Intel host for both x86_64 native build/test/smoke
+#     and aarch64 cross-compilation via Xcode's universal macOS SDK). The macos-14
+#     hosted label has stable capacity for this workspace lane.
 # Tests run only where host == target can execute the test binaries; the CLI
 # smoke script runs on the host-runnable linux-gnu and darwin legs.
 name: rust-workspace
@@ -185,7 +184,7 @@ jobs:
             runs-tests: true
             runs-smoke: false
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-14
             toolchain-targets: x86_64-apple-darwin aarch64-apple-darwin
             build-targets: x86_64-apple-darwin aarch64-apple-darwin
             runs-tests: true
