@@ -813,10 +813,13 @@ const cargoJsonParser: DiagnosticParser = {
         })
         : undefined
       const absolute = targetSource ?? (base && safeRelative ? path.join(base, cargoFile) : file)
+      const targetExecutionRelative = targetSource && origin
+        ? projectRelativePath(origin.executionRoot, targetSource)
+        : undefined
       const observedSource = origin?.sources && path.isAbsolute(absolute)
         ? [...origin.sources].find(([observedRelative, observedAbsolute]) =>
           normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute) ||
-          (!!targetSource && normalizeObservedPath(observedRelative).endsWith(`/${normalizeObservedPath(cargoFile)}`)))
+          (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)))
         : undefined
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
@@ -826,7 +829,7 @@ const cargoJsonParser: DiagnosticParser = {
         origin.targetPaths.some(targetPath => sameObservedPath(targetPath, stringAt(target, 'src_path')!)) &&
         path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute) &&
         projectRelativePath(context.projectRoot, absolute)
-        ? observedSource ? observedSource[0].replace(/\\/g, '/') : projectRelativePath(context.projectRoot, absolute) : undefined
+        ? projectRelativePath(context.projectRoot, absolute) : undefined
       const diagnostic = toDiagnostic(
           {
             file: cargoFile,
