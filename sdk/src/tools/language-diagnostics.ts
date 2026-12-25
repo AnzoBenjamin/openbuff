@@ -819,12 +819,22 @@ const cargoJsonParser: DiagnosticParser = {
       const targetProjectRelative = targetSource && context
         ? projectRelativePath(context.projectRoot, targetSource)
         : undefined
-      const observedSource = origin?.sources && path.isAbsolute(absolute)
-        ? [...origin.sources].find(([observedRelative, observedAbsolute]) =>
+      const observedEntries = origin?.sources ? [...origin.sources] : []
+      const exactObservedSource = origin?.sources && path.isAbsolute(absolute)
+        ? observedEntries.find(([observedRelative, observedAbsolute]) =>
           normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute) ||
           (!!targetExecutionRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetExecutionRelative)) ||
           (!!targetProjectRelative && normalizeObservedPath(observedRelative) === normalizeObservedPath(targetProjectRelative)))
         : undefined
+      const singletonObservedSource = !exactObservedSource && targetSource && observedEntries.length === 1
+        ? (() => {
+          const candidate = observedEntries[0]!
+          const targetName = path.basename(normalizeObservedPath(targetSource))
+          const observedName = path.basename(normalizeObservedPath(candidate[1]))
+          return targetName === observedName ? candidate : undefined
+        })()
+        : undefined
+      const observedSource = exactObservedSource ?? singletonObservedSource
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
         parsed.package_id === origin.packageId && typeof parsed.manifest_path === 'string' &&
