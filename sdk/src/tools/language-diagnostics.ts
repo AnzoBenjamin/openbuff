@@ -799,12 +799,21 @@ const cargoJsonParser: DiagnosticParser = {
       const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(cargoFile) &&
         !path.isAbsolute(cargoFile) && cargoFile.split('/').every(part => part && part !== '.' && part !== '..')
       const absolute = base && safeRelative ? path.join(base, cargoFile) : file
+      const normalizeObservedPath = (value: string) => {
+        const normalized = path.normalize(value).replace(/\\/g, '/')
+        return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+      }
+      const observedSource = origin?.sources && path.isAbsolute(absolute)
+        ? [...origin.sources].find(([, observedAbsolute]) =>
+          normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute))
+        : undefined
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
         parsed.package_id === origin.packageId && parsed.manifest_path === origin.manifestPath && target &&
         origin.targetPaths.includes(stringAt(target, 'src_path') ?? '') &&
-        path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute)
-        ? projectRelativePath(context.projectRoot, absolute) : undefined
+        path.isAbsolute(absolute) && projectRelativePath(origin.executionRoot, absolute) &&
+        projectRelativePath(context.projectRoot, absolute)
+        ? observedSource ? observedSource[0].replace(/\\/g, '/') : projectRelativePath(context.projectRoot, absolute) : undefined
       const diagnostic = toDiagnostic(
           {
             file: cargoFile,
@@ -821,14 +830,8 @@ const cargoJsonParser: DiagnosticParser = {
           input,
         )
       if (relative && context && origin &&
-          (origin.sources ? [...origin.sources].some(([observedRelative, observedAbsolute]) => {
-            const normalizeObservedPath = (value: string) => {
-              const normalized = path.normalize(value).replace(/\\/g, '/')
-              return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-            }
-            return normalizeObservedPath(observedRelative) === normalizeObservedPath(relative) &&
-              normalizeObservedPath(observedAbsolute) === normalizeObservedPath(absolute)
-          }) : !origin.workspaceRoot && safeRelative)) {
+          (origin.sources ? !!observedSource && normalizeObservedPath(observedSource[0]) === normalizeObservedPath(relative)
+            : !origin.workspaceRoot && safeRelative)) {
         diagnostic.file = relative
         diagnostic.pathProvenance = {
           version: 1, basis: 'host-cargo-json', sourceRoot: '',
