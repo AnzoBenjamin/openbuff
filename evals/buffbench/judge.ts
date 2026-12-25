@@ -355,7 +355,8 @@ export async function judgeCommitResult(
   const judgePrompt = `## User Prompt (What the agent was asked to do)
 ${prompt}
 
-## Task Specification (Reference derived from ground truth — agent only saw User Prompt; do not penalize unrequested internal naming or shape differences)
+## Task Specification (Expected observable outcome)
+Note: Derived from ground truth for judge reference only — the agent only saw ## User Prompt. Do not penalize unrequested internal naming or shape differences when functional, privacy, performance, and observability goals are met.
 ${spec || '(No task specification)'}
 
 ## Context Files (from parent commit)
