@@ -93,6 +93,15 @@ const PROFILE_TEST_SELECTIONS: Record<string, readonly VerificationTestSelection
   'tv-05a': TV_05A_TESTS,
 }
 
+const TV_05A_LIMITATIONS = ['source test lane only', 'not a packed release receipt or release qualification'] as const
+const TV_05A_CONTROLS = [
+  'real structured producer output survives hook clipping',
+  'root and nested Cargo ownership with nested-only writable scope',
+  'stable IDs and canonical/serialized helper parity',
+  'malformed, warning, conflict, unavailable, stale, escape, no-op and unrelated-mutation refusals',
+  'exact rerun count and surviving sibling finding preservation',
+] as const
+
 function main() {
   const args = parseArgs(process.argv.slice(2))
   const repoRoot = path.resolve(import.meta.dir, '..')
@@ -170,17 +179,8 @@ function main() {
         lane: 'TV-05a structured diagnostic handoff',
         maturity: 'working-integration',
         host: args.host,
-        controls: [
-          'real structured producer output survives hook clipping',
-          'root and nested Cargo ownership with nested-only writable scope',
-          'stable IDs and canonical/serialized helper parity',
-          'malformed, warning, conflict, unavailable, stale, escape, no-op and unrelated-mutation refusals',
-          'exact rerun count and surviving sibling finding preservation',
-        ],
-        limitations: [
-          'source test lane only',
-          'not a packed release receipt or release qualification',
-        ],
+        controls: TV_05A_CONTROLS,
+        limitations: TV_05A_LIMITATIONS,
       },
     } : {}),
     supportMatrixCount: VERIFICATION_SUPPORT_MATRIX.length,

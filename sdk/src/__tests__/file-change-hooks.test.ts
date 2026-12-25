@@ -1,5 +1,5 @@
 import { preflightDiagnosticDelta } from '../services/diagnostic-delta'
-import { mkdtempSync, promises as fs, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'fs'
+import { mkdtempSync, promises as fs, realpathSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'fs'
 import { tmpdir } from 'os'
 import path from 'path'
 
@@ -69,7 +69,7 @@ function runCapturedHooks(params: Parameters<typeof runFileChangeHooks>[0]) {
 }
 
 function withTempDir(run: (dir: string) => void): void {
-  const dir = mkdtempSync(path.join(tmpdir(), 'openbuff-hooks-'))
+  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'openbuff-hooks-')))
   try {
     run(dir)
   } finally {
@@ -80,7 +80,7 @@ function withTempDir(run: (dir: string) => void): void {
 async function withTempDirAsync(
   run: (dir: string) => Promise<void>,
 ): Promise<void> {
-  const dir = mkdtempSync(path.join(tmpdir(), 'openbuff-hooks-'))
+  const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'openbuff-hooks-')))
   // Inference is explicitly enabled by the captured fixture view below.
   try {
     await run(dir)

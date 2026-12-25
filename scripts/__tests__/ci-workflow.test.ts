@@ -132,13 +132,13 @@ describe('Offline lifecycle workflow guards', () => {
   })
 })
 
-describe('TV-05a cross-platform qualification lane', () => {
+describe('structured diagnostic handoff cross-platform lane', () => {
   test('runs the focused receipt lane and uploads one artifact per editor platform', () => {
     const editorPlatform = CI_WORKFLOW.split('  editor-platform:')[1]!.split('  # Template for test jobs')[0]!
-    expect(editorPlatform).toContain('Run TV-05a structured diagnostic handoff qualification')
+    expect(editorPlatform).toContain('Run structured diagnostic handoff qualification')
     expect(editorPlatform).toContain('--profile tv-05a')
     expect(editorPlatform).toContain('--receipt-out "${{ runner.temp }}/tv-05a-${{ matrix.platform }}.json"')
-    expect(editorPlatform).toContain('name: tv-05a-${{ matrix.platform }}')
+    expect(editorPlatform).toContain('name: structured-diagnostic-handoff-${{ matrix.platform }}')
     expect(editorPlatform).toContain('path: ${{ runner.temp }}/tv-05a-${{ matrix.platform }}.json')
     expect(editorPlatform).toContain('if-no-files-found: error')
     expect(editorPlatform).toContain('ubuntu-26.04')

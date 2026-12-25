@@ -23,6 +23,19 @@ const withWorktrees = (run: (left: string, right: string) => void) => {
 
 const linuxTest = process.platform === 'linux' ? test : test.skip
 
+test('captures and observes a regular workspace on every supported editor host', () => withWorktrees((left) => {
+  const exact = Buffer.from('portable workspace\n')
+  fs.writeFileSync(path.join(left, 'src.ts'), exact)
+  const workspace = captureGateWorkspace(left)
+  expect(workspace).toBeDefined()
+  expect(workspace?.matchesCheckout(left)).toBe(true)
+  expect(workspace?.observe('src.ts')).toEqual({
+    kind: 'file',
+    digest: createHash('sha256').update(exact).digest('hex'),
+    byteLength: exact.length,
+  })
+}))
+
 linuxTest('a linked Git worktree resolves its own HEAD and shared packed refs', () => withWorktrees((left, right) => {
   // A pre-push hook in a linked worktree can export GIT_DIR. Never let a
   // fixture's init, commit or pack-refs address the calling checkout.

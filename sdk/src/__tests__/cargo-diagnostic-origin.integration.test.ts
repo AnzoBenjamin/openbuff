@@ -16,7 +16,7 @@ const clippy = 'cargo clippy --all-targets --all-features --message-format=json 
 type Run = NonNullable<Parameters<typeof runFileChangeHooks>[0]['runCommand']>
 
 function fixture(signal?: AbortSignal) {
-  const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'cargo-origin-')))
+  const cwd = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'cargo-origin-')))
   const manifest = '[package]\nname="origin_fixture"\nversion="0.1.0"\nedition="2021"\n'
   writeFileSync(path.join(cwd, 'Cargo.toml'), manifest)
   mkdirSync(path.join(cwd, 'src'))

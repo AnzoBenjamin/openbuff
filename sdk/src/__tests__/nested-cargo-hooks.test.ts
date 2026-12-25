@@ -17,7 +17,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => { mock.restore(); for (const cleanup of cleanups.splice(0)) cleanup(); clearFileChangeHooksCache() })
 
 function fixture(roots = ['packages/nested-crate']) {
-  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'nested-cargo-hooks-')))
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), 'nested-cargo-hooks-')))
   fs.mkdirSync(path.join(cwd, 'src'))
   fs.writeFileSync(path.join(cwd, 'src/lib.rs'), 'pub fn repository_root() {}\n')
   fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { typecheck: 'root-only-check' } }))

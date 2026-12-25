@@ -151,12 +151,21 @@ const unavailable = (reason: Extract<GateFileObservation, { kind: 'unavailable' 
 const sameIdentity = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino
 const sameGeneration = (a: BigIntStats, b: BigIntStats) =>
   sameIdentity(a, b) && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size && a.mode === b.mode
+const samePhysicalPath = (a: string, b: string) => process.platform === 'win32'
+  ? path.win32.normalize(a).replace(/[\\/]+$/, '').toLowerCase() === path.win32.normalize(b).replace(/[\\/]+$/, '').toLowerCase()
+  : a === b
 
 /** Capture the admitted physical worktree once; do not recapture after replacement. */
 export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, options?: { standaloneDelivery?: boolean }): CapturedGateWorkspace | undefined {
   const descriptorWalk = process.platform === 'linux' && fs.existsSync('/proc/self/fd') &&
     !!fs.constants.O_NOFOLLOW && !!fs.constants.O_DIRECTORY && !!fs.constants.O_NONBLOCK
-  if (!path.isAbsolute(projectRoot) || (!descriptorWalk && !options?.standaloneDelivery)) return undefined
+  // Linux can anchor every component to a held descriptor through /proc. The
+  // other supported hosts use the checked path walk below, which holds the
+  // opened file, rejects aliases and hard links, and verifies every ancestor
+  // and file generation before and after the body read. Delivery-only callers
+  // keep using the same implementation, but normal workspace admission is no
+  // longer disabled solely because /proc/self/fd is unavailable.
+  if (!path.isAbsolute(projectRoot)) return undefined
   let root: string
   let initial: BigIntStats
   try {
@@ -201,10 +210,10 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, 
       }
       const attached = () => ancestors.every(target => {
         const current = fs.lstatSync(target.absolute, { bigint: true })
-        return current.isDirectory() && sameIdentity(target.stat, current) && fs.realpathSync(target.absolute) === target.absolute
+        return current.isDirectory() && sameIdentity(target.stat, current) && samePhysicalPath(fs.realpathSync(target.absolute), target.absolute)
       }) && held.every(target => {
         const current = fs.lstatSync(target.entry, { bigint: true })
-        return fs.realpathSync(descriptorWalk ? procFd(target.fd) : target.entry) === target.absolute &&
+        return samePhysicalPath(fs.realpathSync(descriptorWalk ? procFd(target.fd) : target.entry), target.absolute) &&
           (target.stat.isDirectory()
             ? current.isDirectory() && sameIdentity(target.stat, current)
             : current.isFile() && current.nlink === 1n && sameGeneration(target.stat, current))
@@ -221,7 +230,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, 
               current = open(path.join(procFd(current!.fd), part), absolute, i < parts.length - 1 ? dirFlags : readFlags)
             } else {
               const before = fs.lstatSync(absolute, { bigint: true })
-              if (fs.realpathSync(absolute) !== absolute) return unavailable('unsafe-path')
+              if (!samePhysicalPath(fs.realpathSync(absolute), absolute)) return unavailable('unsafe-path')
               if (i < parts.length - 1) {
                 if (!before.isDirectory()) return unavailable('unsafe-path')
                 ancestors.push({ absolute, stat: before })
@@ -289,7 +298,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, 
     if (!redirect) return undefined
     try {
       const gitDir = path.resolve(root, redirect)
-      if (path.basename(path.dirname(gitDir)) !== 'worktrees' || fs.realpathSync(gitDir) !== gitDir) return undefined
+      if (path.basename(path.dirname(gitDir)) !== 'worktrees' || !samePhysicalPath(fs.realpathSync(gitDir), gitDir)) return undefined
       const commonDir = path.dirname(path.dirname(gitDir))
       const localIdentity = fs.lstatSync(gitDir, { bigint: true })
       const commonIdentity = fs.lstatSync(commonDir, { bigint: true })
@@ -343,7 +352,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, 
       if (signal?.aborted || canonicalRoot !== root) return false
       try {
         const current = fs.lstatSync(root, { bigint: true })
-        return current.isDirectory() && sameIdentity(current, initial) && fs.realpathSync(root) === root
+        return current.isDirectory() && sameIdentity(current, initial) && samePhysicalPath(fs.realpathSync(root), root)
       } catch {
         return false
       }

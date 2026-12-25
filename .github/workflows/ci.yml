@@ -186,6 +186,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -196,7 +198,7 @@ jobs:
         working-directory: sdk
         run: bun run build
 
-      - name: Run TV-05a structured diagnostic handoff qualification
+      - name: Run structured diagnostic handoff qualification
         id: tv_05a
         run: >-
           bun --no-env-file --no-install scripts/verify-integration.ts
@@ -204,11 +206,11 @@ jobs:
           --json
           --receipt-out "${{ runner.temp }}/tv-05a-${{ matrix.platform }}.json"
 
-      - name: Upload TV-05a qualification receipt
+      - name: Upload structured diagnostic handoff receipt
         if: always() && steps.tv_05a.outcome != 'skipped' && steps.tv_05a.outcome != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tv-05a-${{ matrix.platform }}
+          name: structured-diagnostic-handoff-${{ matrix.platform }}
           path: ${{ runner.temp }}/tv-05a-${{ matrix.platform }}.json
           if-no-files-found: error
 
