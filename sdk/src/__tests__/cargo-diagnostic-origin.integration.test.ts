@@ -283,7 +283,7 @@ describe('host inferred Cargo diagnostic origin', () => {
       const row = rows.find(item => 'command' in item && item.command === clippy)
       expect(row).toMatchObject({ validationRoot: child, exitCode: 101 })
       if (!row || !('stdout' in row)) throw new Error('Missing clippy stdout')
-      expect(row.stdout).toContain('"file_name":"crates/member/src/lib.rs"')
+      expect(row.stdout.replaceAll('\\\\', '/')).toContain('"file_name":"crates/member/src/lib.rs"')
       expect(row.diagnostics?.find(item => item.code === 'E0308')).toMatchObject({
         file: `${child}/src/lib.rs`, pathProvenance: { basis: 'host-cargo-json', sourceRoot: '' },
       })

@@ -792,9 +792,13 @@ const cargoJsonParser: DiagnosticParser = {
       const origin = compilerStdout ? context?.cargoOrigin : undefined
       const target = recordAt(parsed, 'target')
       const base = origin?.workspaceRoot ?? origin?.executionRoot
-      const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(file) &&
-        !path.isAbsolute(file) && file.split('/').every(part => part && part !== '.' && part !== '..')
-      const absolute = base && safeRelative ? path.join(base, file) : file
+      // Cargo uses the host separator for `file_name`, including on Windows.
+      // Normalize only this producer spelling before applying the relative
+      // path checks and joining it to the host verified workspace.
+      const cargoFile = file.replace(/\\/g, '/')
+      const safeRelative = !/[\\:\u0000-\u001f\u007f<>]/.test(cargoFile) &&
+        !path.isAbsolute(cargoFile) && cargoFile.split('/').every(part => part && part !== '.' && part !== '..')
+      const absolute = base && safeRelative ? path.join(base, cargoFile) : file
       const relative = context && origin && input.cwd === origin.executionRoot &&
         primarySpan.is_primary === true && spans.filter(span => isRecord(span) && span.is_primary === true).length === 1 &&
         parsed.package_id === origin.packageId && parsed.manifest_path === origin.manifestPath && target &&
@@ -803,7 +807,7 @@ const cargoJsonParser: DiagnosticParser = {
         ? projectRelativePath(context.projectRoot, absolute) : undefined
       const diagnostic = toDiagnostic(
           {
-            file,
+            file: cargoFile,
             line: lineStart,
             column: columnStart,
             endLine: numberAt(primarySpan, 'line_end') ?? lineStart,
