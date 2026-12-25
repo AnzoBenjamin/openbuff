@@ -73,6 +73,31 @@ describe('verification lane evidence (injected children; no ambient native tools
     expect(runTestFiles(root, ['a.test.ts', 'b.test.ts'], { isFile: () => true,
       spawn: () => child(calls++ === 0 ? good : '0 pass\n0 fail\nRan 0 tests across 1 file.') }).passed).toBe(false)
   })
+  test('passes a bounded test-name pattern to the Bun child and records it', () => {
+    const result = runTestFiles(root, [{ file: 'owned.test.ts', testNamePattern: 'structured handoff|Cargo origin' }], {
+      isFile: () => true,
+      spawn: (exe, args) => {
+        expect(exe).toBe(process.execPath)
+        expect(args).toEqual([
+          '--no-env-file', '--no-install', 'test', '--isolate',
+          path.join(root, 'owned.test.ts'), '--test-name-pattern', 'structured handoff|Cargo origin',
+        ])
+        return child()
+      },
+    })
+    expect(result.passed).toBe(true)
+    expect(result.runs[0]).toMatchObject({ file: 'owned.test.ts', testNamePattern: 'structured handoff|Cargo origin', executed: 2 })
+  })
+  test('rejects empty, control-character and oversized test-name patterns before spawning', () => {
+    let calls = 0
+    const spawn = () => { calls++; return child() }
+    for (const testNamePattern of ['', ' \t ', 'bad\npattern', 'x'.repeat(513)]) {
+      const result = runTestFiles(root, [{ file: 'owned.test.ts', testNamePattern }], { isFile: () => true, spawn })
+      expect(result.passed).toBe(false)
+      expect(result.errors.join('\n')).toContain('test-name pattern')
+    }
+    expect(calls).toBe(0)
+  })
 })
 
 describe('strict arguments and metadata-only CLI', () => {
